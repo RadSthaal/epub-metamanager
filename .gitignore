@@ -1,0 +1,34 @@
+.venv/
+.dev_tmp/
+.test_config/
+.dev_cache/
+.test_data/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+release/
+*.tmp
+*.bak*
+*.log
+credentials.enc
+credentials.json
+metadata_cache.db
+settings.json
+portable.flag
+data/
+
+# Never commit commercial or user ebooks / PDFs, while allowing explicitly synthetic fixtures
+tests/fixtures/real.epub
+*.epub
+*.pdf
+!tests/fixtures/synthetic/
+!tests/fixtures/synthetic/**
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,44 @@
+# External Metadata Provider Terms & Compliance Notes
+
+> **Disclaimer:** This document summarizes technical integration findings and publicly documented API policies for the project owner's release review. It is **not legal advice**.
+
+All three metadata providers are **strictly optional** and contacted only when the user explicitly requests online lookup or opts in under Settings. No provider credentials are bundled in source code or release artifacts.
+
+---
+
+## 1. Open Library (Internet Archive)
+
+- **Official Documentation:** https://openlibrary.org/developers/api
+- **Terms of Service:** Internet Archive Terms of Use (https://archive.org/about/terms.php)
+- **Authentication:** None required (no API key or account needed).
+- **Integration Method:** Official public JSON APIs (`/search.json`, `/isbn/<isbn>.json`, `/works/<id>.json`, and Covers API `covers.openlibrary.org`). No scraping.
+- **Rate Limits & Usage Policy:** Respectful rate limiting and a descriptive `User-Agent` header are required. The application enforces per-provider request pacing, timeouts, and local caching.
+- **Attribution & Licensing:** Bibliographic records are generally CC0 / public domain where applicable; Open Library requests responsible use and attribution where displaying sourced records (the application shows `Open Library` as the source label).
+- **Caching & Redistribution:** Local per-user caching for metadata lookup performance is permitted with reasonable TTL (default 30 days, user-clearable). Bulk harvesting or redistributing Open Library datasets is NOT performed by this application.
+- **Cover Images:** Covers API images may be subject to publisher copyright; the application fetches covers only for the user's own local EPUB editing and never bundles or redistributes covers.
+- **Owner Decision Needed:** Low risk; ensure `User-Agent` contact/URL is updated in `providers.py` / `app_info.py` once the public repository URL is established.
+
+---
+
+## 2. Hardcover
+
+- **Official Documentation:** https://docs.hardcover.app/
+- **API Endpoint:** Official GraphQL API (`https://api.hardcover.app/v1/graphql`). No scraping.
+- **Authentication:** Requires each user to create their own Hardcover account and generate a personal Bearer API token at https://hardcover.app/account/api. No shared developer key is bundled.
+- **Rate Limits & Usage Policy:** Hardcover enforces per-token API rate limits and terms against bulk scraping/redistribution. The application performs single-book or user-initiated batch lookups with pacing and local caching.
+- **Attribution & Commercial/Non-Commercial Notes:** Hardcover API terms should be reviewed by the project owner before any commercial redistribution; in an open-source personal utility where each end user supplies their own personal token, usage is governed by each user's Hardcover account agreement.
+- **Cover Images:** Cover URLs returned by the API are downloaded directly by the user's client for preview/embedding into their personal EPUB; none are bundled or redistributed.
+- **Owner Decision Needed:** Verify whether Hardcover's current API Terms require explicit user-facing attribution text in the About dialog or README.
+
+---
+
+## 3. Google Books API
+
+- **Official Documentation:** https://developers.google.com/books/docs/v1/using
+- **Terms of Service:** Google APIs Terms of Service (https://developers.google.com/terms)
+- **Authentication:** Optional user-supplied Google Cloud API key restricted to the Books API (separate from Google AI / Gemini / Antigravity subscriptions or quotas). Disabled by default until configured.
+- **Integration Method:** Official REST API (`https://www.googleapis.com/books/v1/volumes`). No scraping.
+- **Rate Limits & Quotas:** Subject to Google Cloud project quotas (not guaranteed unlimited or permanently free).
+- **Caching & Attribution Requirements:** Google APIs Terms place restrictions on long-term caching/scraping of Google API content and require compliance with Google branding/attribution guidelines when displaying Google Books data. The application caches responses locally with a configurable TTL (users can clear cache anytime) and displays `Google Books` as the source provider.
+- **Cover Images:** Google Books thumbnails are subject to publisher copyright and Google Books Terms; the application downloads them only on explicit user action.
+- **Owner Decision Needed:** Confirm whether the default cache TTL (currently 30 days) should be shortened for Google Books responses or if Google Books should remain opt-in/disabled by default (currently disabled unless the user enables/configures it).
