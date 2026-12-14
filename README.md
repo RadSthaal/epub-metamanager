@@ -1,11 +1,19 @@
 <p align="center">
-  <img src="assets/app_icon.png" alt="Application Logo" width="112" height="112">
+  <img src="assets/app_icon.png" alt="EPUB MetaManager Logo" width="112" height="112">
 </p>
 
 <h1 align="center">EPUB MetaManager</h1>
+<h3 align="center">EPUB &amp; PDF Metadata Editor</h3>
 
 <p align="center">
-  <strong>Lightweight, offline-first, cross-platform desktop editor for EPUB 2/3 and PDF metadata.</strong><br>
+  <strong>A lightweight, open-source EPUB &amp; PDF metadata editor for Windows, Linux and macOS.</strong><br>
+  <em>Your books. Your metadata. Your way.</em>
+</p>
+
+<p align="center">
+  <strong>Version:</strong> <code>1.0.0-beta.1</code> ·
+  <strong>License:</strong> <a href="LICENSE">MIT</a> ·
+  <strong>Repository:</strong> <a href="https://github.com/RadSthaal/epub-metamanager">github.com/RadSthaal/epub-metamanager</a><br>
   No Calibre dependency · No database · No telemetry · Safe atomic saves with backups
 </p>
 
@@ -60,10 +68,10 @@ See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for the feasibility analysi
 ## Installation & Running
 
 ### Prebuilt Standalone Packages (Portable Archives)
-Download the portable archive for your platform from the GitHub Releases page (when published), verify its SHA-256 checksum against `SHA256SUMS.txt`, extract, and run:
-- **Windows (x64, `.zip`):** `EPUB MetaManager.exe`
-- **Linux (x64, `.tar.gz`):** `./EPUB MetaManager` *(optional local AppImage build script in `packaging/build_linux.sh`)*
-- **macOS (Apple Silicon `arm64` / Intel `x64`, `.zip`):** `EPUB MetaManager.app` *(if unsigned, right-click → Open on first launch; optional local DMG script in `packaging/build_macos.sh`)*
+Download the portable archive for your platform from the [GitHub Releases](https://github.com/RadSthaal/epub-metamanager/releases) page, verify its SHA-256 checksum against `SHA256SUMS.txt`, extract, and run:
+- **Windows (x64, `.zip`):** Extract and run `EPUB MetaManager.exe`. *(Unsigned beta build: Windows SmartScreen may show "Windows protected your PC" on first launch — click **More info → Run anyway**.)*
+- **Linux (x64, `.tar.gz`):** Extract and run `./EPUB MetaManager`. *(Optional local AppImage build script in `packaging/build_linux.sh`.)*
+- **macOS (Apple Silicon `arm64` / Intel `x64`, `.zip`):** Extract and move `EPUB MetaManager.app` to Applications. *(Unsigned/unnotarized beta build: macOS Gatekeeper may block double-click on first launch — right-click → **Open**, or allow in **System Settings → Privacy & Security**; optional local DMG script in `packaging/build_macos.sh`.)*
 
 ### Running from Source (Python 3.11+)
 
