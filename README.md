@@ -6,15 +6,39 @@
 <h3 align="center">Cross-platform EPUB and PDF metadata editor</h3>
 
 <p align="center">
-  <strong>A lightweight, open-source EPUB &amp; PDF metadata editor for Windows, Linux and macOS.</strong>
+  A lightweight, open-source desktop utility for viewing, editing, cleaning, batch-processing, and renaming EPUB and PDF files offline without a separate library database.
 </p>
 
 <p align="center">
-  <strong>Version:</strong> <code>1.0.0-beta.1</code> ·
-  <strong>License:</strong> <a href="LICENSE">MIT</a> ·
-  <strong>Repository:</strong> <a href="https://github.com/RadSthaal/epub-metamanager">github.com/RadSthaal/epub-metamanager</a><br>
-  No Calibre dependency · No database · No telemetry · Safe atomic saves with backups
+  <a href="https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml"><img src="https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.1"><img src="https://img.shields.io/github/v/release/RadSthaal/epub-metamanager?include_prereleases&label=release" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
+
+---
+
+## Download (`v1.0.0-beta.1`)
+
+Standalone portable archives are available on the [GitHub Release page](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.1) — no Python installation required:
+
+| Platform | Package | Direct Download |
+|---|---|---|
+| **Windows (x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.1-Windows-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-Windows-x64.zip) |
+| **Linux (x64)** | Portable `.tar.gz` | [EPUB-MetaManager-1.0.0-beta.1-Linux-x64.tar.gz](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-Linux-x64.tar.gz) |
+| **macOS (Apple Silicon, arm64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.1-macOS-arm64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-macOS-arm64.zip) |
+| **macOS (Intel, x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.1-macOS-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-macOS-x64.zip) |
+| **Checksums** | SHA-256 | [SHA256SUMS.txt](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/SHA256SUMS.txt) |
+
+*Note: `v1.0.0-beta.1` is an unsigned beta prerelease. Windows SmartScreen or macOS Gatekeeper may display a warning on first launch (see [Installation & Running](#installation--running) below). Full interactive desktop verification has been completed on Windows; Linux and macOS packages have passed automated CI tests and packaged build checks.*
+
+---
+
+## Quick Start
+
+1. **Download and extract** the portable archive for your operating system (or [run from source](#running-from-source-python-311)).
+2. **Launch** `EPUB MetaManager` and click **Add Files** or **Add Folder** (optionally including subfolders) to load EPUB or PDF books.
+3. **Edit metadata** in the right-hand panel — all changes remain in memory until you save.
+4. **Save** your edits with **Save** or **Save All**. By default, an automatic `.bak` backup is created before each file is atomically replaced.
 
 ---
 
@@ -32,24 +56,53 @@
 
 ---
 
-## Key Features
+## Features
 
-- **Offline-first & lightweight:** Built on Python 3.11+ and Tkinter/ttk. Opens, edits, cleans, validates, batch-processes, and renames books completely offline with zero mandatory accounts.
-- **EPUB 2 & EPUB 3 + PDF support:**
-  - **EPUB 2/3:** Full Dublin Core, OPF refinements, Calibre-compatible title sort / series / series index, multiple authors & subjects, cover preview & replacement, and preservation of unknown metadata and untouched archive entries byte-for-byte.
-  - **PDF:** Document Info + XMP metadata synchronization via pure-Python `pypdf`, preserving pages, annotations, bookmarks, forms, and unknown XMP namespaces. Encrypted PDFs are refused; digitally signed PDFs trigger an explicit warning and confirmation before saving.
-- **File integrity first:**
-  - All changes stay in memory until you click **Save** or **Save All**.
-  - Atomic temporary-file writes (`os.replace`), automatic non-overwriting backups (`.bak`, `.bak1`, …), external-change detection, and **Tools → Restore Backup…** with pre-restore safety copies.
-  - Safe, atomic no-replace file renaming with templates, collision policies, filesystem-aware case sensitivity, and UTF-8 byte-length limits (preserving `.epub` / `.pdf` extensions).
-  - Security hardening against ZIP bombs, path traversal, duplicate ZIP entries, ZIP symlinks, XML XXE/entity expansion, and oversized images.
-- **Simple File & Folder Loading:** Load single or multiple EPUB/PDF files via **Add Files**, scan folders (optionally recursive) via **Add Folder**, or open files directly from the command line / OS *Open With*, with an integrated status-bar progress indicator.
-- **Clickable Genre Selector & Catalog:** Alphabetical or Grouped view, favorites, aliases, parent/subgenre hierarchies, custom genres saved to `genres.json`, and optional online genre suggestions.
-- **Tools → Content Cleanup (EPUB):** General-purpose, namespace-aware XHTML/XML cleanup to remove unwanted promotional hyperlinks, standalone URLs, or download-site references for user-specified domains (with saved profiles, non-destructive scan, per-item review/toggle, backup, and atomic validation). Copyright notices, rights statements, DRM, internal anchors, footnotes, and navigation are never modified.
-- **Batch Editing & Smart Workflows:** Declarative rule-based batch edits with before/after preview, JSON presets, Smart Batch Workflows, Metadata Audit, Duplicate Detection, and Undo/Redo (zero `eval` or arbitrary scripting).
-- **Optional Online Enrichment & Cover Browser:** Works with **Open Library** (no key needed), **Hardcover** (personal API token), and **Google Books** (optional Google Cloud API key). Includes work vs. edition separation, Review Online Changes, and Cover Browser.
-- **Configurable Credential Security:** Choose **Session Only** (default), **PIN** (AES-256-GCM + Scrypt), **Password** (AES-256-GCM + Scrypt), or **Plaintext** under *Settings → Providers*.
-- **Portable Mode & Themes:** Light, Dark, and System theme detection (Windows, macOS, and Linux Freedesktop/GNOME/KDE/XFCE). Run portably via `--portable` or a `portable.flag` file beside the executable.
+### EPUB and PDF Compatibility
+- **EPUB 2 and EPUB 3:** Locates the OPF dynamically through `META-INF/container.xml`, supports Dublin Core elements, OPF refinements, Calibre-compatible `title_sort`, `series`, and `series_index`, multiple authors and subjects, and preserves unknown metadata elements by default.
+- **PDF metadata:** Edits core metadata fields via pure-Python `pypdf` and synchronizes Document Info and XMP packets (including alternative `xmpmeta` prefixes and standalone `rdf:RDF`), while preserving pages, bookmarks, hyperlinks, annotations, forms, embedded attachments, and unknown XMP namespaces.
+- **Format-aware safeguards:** Refuses DRM/encrypted EPUBs and encrypted PDFs; warns and requires explicit confirmation before saving digitally signed PDFs.
+
+### Metadata Editing
+- **Basic and advanced fields:** Edit Title, Title Sort (with automatic article-moving generation), Author(s) (preserving names containing commas), Author Sort (with one-click Swap and Generate tools), Series and Series Index, Language, Publisher, Publication Date, Description (Plain Text or Raw HTML with Strip HTML), ISBN, ASIN, Contributors, Translators, Rights, Source, Format, Type, and other identifiers.
+- **Clickable Genre Selector:** Alphabetical or grouped toggle buttons backed by a customizable `genres.json` catalog with aliases, parent/subgenre hierarchies, favorites, search filtering, and preservation of non-catalog EPUB subjects.
+- **Keep Checkboxes and Metadata Cleanup:** Each editable metadata field has a **Keep** checkbox beside it. These checkboxes do not restrict ordinary manual editing; they control which optional fields are retained when running **Clear unchecked fields** (for the current book, selected books, or all loaded books). Required metadata, primary identifiers, structural references, and unknown metadata remain protected during standard cleanup, and your Keep preferences are saved locally.
+- **Cover preview and replacement (EPUB):** Preview existing EPUB 2/3 covers, replace with local JPEG/PNG images (with EXIF normalization and MIME/extension consistency), or browse covers from configured online providers.
+- **Content Cleanup (EPUB):** **Tools → Content Cleanup** scans EPUB XHTML/XML for unwanted promotional hyperlinks or standalone URLs matching user-specified domains, with saved domain profiles, per-item review checkboxes, backups, and atomic saves. Copyright notices, rights statements, internal anchors, footnotes, and navigation are preserved.
+
+### File Safety and Integrity
+- **In-memory staging:** Edits, cleanups, and batch rules are staged in memory until you click **Save** or **Save All**.
+- **Atomic writes and automatic backups:** Saves write to a temporary file and swap into place with `os.replace`, creating non-overwriting `.bak` (`.bak1`, …) backups by default.
+- **Backup restoration and external-change protection:** Detects if a file was modified externally since loading and refuses silent overwrite. **Tools → Restore Backup…** validates `.bak` files and preserves the current file as `.pre-restore.bak` before restoring.
+- **Archive-entry preservation (EPUB):** Unmodified archive entries retain their original uncompressed content byte-for-byte with `mimetype` kept first and uncompressed (`ZIP_STORED`).
+- **Input hardening:** Enforces bounded ZIP/XML/image limits and rejects path traversal, duplicate ZIP entries, POSIX ZIP symlinks, and XML entity expansion (XXE).
+
+### Batch Editing and Organization
+- **Rule-based Batch Editor:** Apply sequential declarative rules (set, clear, append, prepend, find/replace, regex, trim, case conversion, author-sort swap/generate, copy field, and tag add/remove/replace without duplicates) with a before/after preview, undo support, and reusable JSON presets. No arbitrary scripting or `eval`.
+- **Safe file renaming:** Rename EPUB and PDF files from metadata templates with live preview, collision policies, atomic no-replace semantics, filesystem-aware case handling, and UTF-8 byte-length limits while preserving file extensions.
+- **Library tools:** Includes **Metadata Audit**, **Find Duplicates**, copy/paste metadata between books, filters (modified, EPUB/PDF only, missing genres, missing author sort), and an integrated status-bar progress indicator with safe cancellation.
+
+### Online Metadata Lookup
+- **Offline by default:** No network requests occur unless you explicitly trigger a lookup or enable automatic genre suggestions.
+- **Optional providers:** Supports **Open Library** (no API key required), **Hardcover** (personal API token), and **Google Books** (optional API key), with work/edition matching, field-level merge review, and cover lookup.
+- **RAM-only session cache:** Provider responses and temporary cover previews are cached in memory for the current session only (respecting RFC 9111 HTTP cache directives, with conservative no-cache defaults for Google Books) and are never written to disk.
+- **Configurable credential storage:** Choose **Session Only** (default), **PIN** (AES-256-GCM + Scrypt), **Password** (AES-256-GCM + Scrypt), or **Plaintext** under **Settings → Providers**.
+
+### Platform Support
+- **Cross-platform desktop GUI:** Built on Python 3.11+ and Tkinter/ttk for Windows, Linux, and macOS.
+- **Themes and high-DPI support:** Light, Dark, and System theme detection (Windows, macOS, and Linux Freedesktop/GNOME/KDE/XFCE) with font-metric Treeview row heights and **View → Reset Layout**.
+- **Portable mode:** Launch with `--portable` or place a `portable.flag` file beside the executable to store configuration and logs in a local `data/` folder.
+
+---
+
+## Testing and Verification
+
+- **Automated test suite:** 97 tests across 10 test modules (`pytest -v tests`) covering EPUB 2/3 and PDF round-trips, archive-entry integrity, atomic saves, backups, Content Cleanup, batch rules, credential encryption, RAM-only caching, safe renaming, and GUI layout/theme regressions.
+- **Cross-platform CI:** [GitHub Actions CI](https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml) runs the public suite (95 tests; 2 private-book integration tests skipped automatically) on Ubuntu, Windows, and macOS (Python 3.11 and 3.13) together with `pip-audit`.
+- **Real-world EPUB verification:** Tested locally and in independent headless Linux (Xvfb) verification against eight privately supplied EPUB 2 and EPUB 3 books on temporary copies without altering originals.
+- **Current verification scope:** Interactive desktop verification has been performed on Windows 11 x64. Linux x64 and macOS arm64/x64 standalone packages have passed automated CI builds and smoke checks, with full interactive desktop verification and CI EPUBCheck integration remaining pending.
+
+See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the detailed verification matrix, anonymized test-book profiles, and known limitations, and [ROADMAP.md](ROADMAP.md) for potential future improvements.
 
 ---
 
@@ -57,24 +110,24 @@
 
 | Format | Editable Fields | Cover Support | Notes |
 |---|---|---|---|
-| **EPUB 2 / EPUB 3** | All Basic & Advanced fields (Title, Sort, Authors, Tags, Series, ISBN, ASIN, Description, Publisher, Date, Language, Contributors, Translators, Rights, etc.) | Preview, Replace, Online Cover Browser | DRM/encrypted EPUBs are refused. Unmodified archive entries are preserved byte-for-byte. |
+| **EPUB 2 / EPUB 3** | All Basic & Advanced fields (Title, Sort, Authors, Tags, Series, ISBN, ASIN, Description, Publisher, Date, Language, Contributors, Translators, Rights, etc.) | Preview, Replace, Online Cover Browser | DRM/encrypted EPUBs are refused. Unmodified archive entries retain their original uncompressed content. |
 | **PDF** | Title, Author(s), Genre/Tags, Description, Date, Language, Publisher, ISBN, Rights (synced between Document Info & XMP) | Disabled (page 1 is document content, not an EPUB cover) | Encrypted PDFs refused; digitally signed PDFs require explicit confirmation before saving. |
 
-See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for the feasibility analysis of future formats (FB2, CBZ, CBR, MOBI, AZW3, M4B/MP3).
+See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for the feasibility analysis of additional formats (FB2, CBZ, CBR, MOBI, AZW3, M4B/MP3).
 
 ---
 
 ## Installation & Running
 
 ### Prebuilt Standalone Packages (Portable Archives)
-Download the portable archive for your platform from the [GitHub Releases](https://github.com/RadSthaal/epub-metamanager/releases) page, verify its SHA-256 checksum against `SHA256SUMS.txt`, extract, and run:
+Download the archive for your platform from the [v1.0.0-beta.1 release](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.1), verify its SHA-256 checksum against `SHA256SUMS.txt`, extract, and run:
 - **Windows (x64, `.zip`):** Extract and run `EPUB MetaManager.exe`. *(Unsigned beta build: Windows SmartScreen may show "Windows protected your PC" on first launch — click **More info → Run anyway**.)*
 - **Linux (x64, `.tar.gz`):** Extract and run `./EPUB MetaManager`. *(Optional local AppImage build script in `packaging/build_linux.sh`.)*
 - **macOS (Apple Silicon `arm64` / Intel `x64`, `.zip`):** Extract and move `EPUB MetaManager.app` to Applications. *(Unsigned/unnotarized beta build: macOS Gatekeeper may block double-click on first launch — right-click → **Open**, or allow in **System Settings → Privacy & Security**; optional local DMG script in `packaging/build_macos.sh`.)*
 
 ### Running from Source (Python 3.11+)
 
-Use the project virtual environment (or `start.bat` on Windows / `start.sh` on Linux and macOS, which automatically prefer `.venv`):
+Use a project virtual environment (or `start.bat` on Windows / `start.sh` on Linux and macOS, which automatically prefer `.venv`):
 
 ```bash
 python -m venv .venv
@@ -97,11 +150,11 @@ Launch with `python main.py --portable` (or place an empty file named `portable.
 
 ## Optional Online API Setup
 
-No API keys are required for offline editing or **Open Library**. Built-in step-by-step setup guides and *Test Connection* buttons are included under **Settings → Providers** (and **Help → Provider Setup Wizard…**):
+No API keys are required for offline editing or **Open Library**. Built-in setup guides and *Test Connection* buttons are included under **Settings → Providers** and **Help → Provider Setup Wizard…**:
 
 - **Open Library:** No account or API key required ([docs](https://openlibrary.org/developers/api)).
 - **Hardcover:** Create an account and copy your personal API token from `https://hardcover.app/account/api` ([docs](https://docs.hardcover.app/)).
-- **Google Books (optional):** Enable the Books API in Google Cloud Console, create an API key restricted to Books API, and paste it in *Settings → Providers* ([docs](https://developers.google.com/books/docs/v1/using)).
+- **Google Books (optional):** Enable the Books API in Google Cloud Console, create an API key restricted to Books API, and paste it in **Settings → Providers** ([docs](https://developers.google.com/books/docs/v1/using)).
 
 See [docs/PROVIDER_TERMS.md](docs/PROVIDER_TERMS.md) for provider attribution, caching, and policy notes.
 
@@ -121,7 +174,7 @@ Rebuilding platform icons from `icon.png`:
 python packaging/build_icons.py
 ```
 
-Running tests & dependency audit:
+Running tests and dependency audit:
 
 ```bash
 pip install -r requirements-dev.txt
@@ -139,11 +192,13 @@ pip-audit
 
 ---
 
-## Privacy, Security & Licenses
+## Documentation, Privacy & Licenses
 
+- [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) — Detailed feature verification matrix, test suite overview, and known limitations
+- [ROADMAP.md](ROADMAP.md) — Potential future improvements
 - [LICENSE](LICENSE) — MIT License (`Copyright (c) 2026 RadSthaal`)
-- [PRIVACY.md](PRIVACY.md) — Exact offline/online data flows, credential security, and local file locations
+- [PRIVACY.md](PRIVACY.md) — Offline/online data flows, credential security, and local file locations
 - [SECURITY.md](SECURITY.md) — Threat model, hardening controls, and vulnerability reporting
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Full dependency license inventory and CycloneDX SBOM reference
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Dependency license inventory and CycloneDX SBOM reference
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines
 - [CHANGELOG.md](CHANGELOG.md) — Version history
