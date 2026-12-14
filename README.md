@@ -6,8 +6,7 @@
 <h3 align="center">EPUB &amp; PDF Metadata Editor</h3>
 
 <p align="center">
-  <strong>A lightweight, open-source EPUB &amp; PDF metadata editor for Windows, Linux and macOS.</strong><br>
-  <em>Your books. Your metadata. Your way.</em>
+  <strong>A lightweight, open-source EPUB &amp; PDF metadata editor for Windows, Linux and macOS.</strong>
 </p>
 
 <p align="center">
