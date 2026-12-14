@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">EPUB MetaManager</h1>
-<h3 align="center">EPUB &amp; PDF Metadata Editor</h3>
+<h3 align="center">Cross-platform EPUB and PDF metadata editor</h3>
 
 <p align="center">
   <strong>A lightweight, open-source EPUB &amp; PDF metadata editor for Windows, Linux and macOS.</strong>
@@ -74,6 +74,8 @@ Download the portable archive for your platform from the [GitHub Releases](https
 
 ### Running from Source (Python 3.11+)
 
+Use the project virtual environment (or `start.bat` on Windows / `start.sh` on Linux and macOS, which automatically prefer `.venv`):
+
 ```bash
 python -m venv .venv
 # Windows PowerShell:
@@ -85,10 +87,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
+On Windows, you can also run directly without activating: `.\.venv\Scripts\python.exe main.py`.
 On Linux, ensure `python3-tk` is installed via your system package manager (e.g., `sudo apt install python3-tk`).
 
 ### Portable Mode
-Launch with `python main.py --portable` (or place an empty file named `portable.flag` beside the executable) to store `settings.json`, `genres.json`, credentials, cache, and logs inside a local `data/` directory.
+Launch with `python main.py --portable` (or place an empty file named `portable.flag` beside the executable) to store `settings.json`, `genres.json`, credentials, and logs inside a local `data/` directory. Provider response caches and temporary cover previews are held in RAM for the current session only and are never written to disk.
 
 ---
 

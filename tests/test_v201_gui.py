@@ -69,7 +69,7 @@ def test_geometry_clamping_and_scroll_units():
         assert gui._scroll_units_from_event(E(delta=60), acc) == -3
 
 
-def test_treeview_rowheight_themes_toolbar_and_scoped_wheel(tmp_path):
+def _run_treeview_and_theme_checks(tmp_path):
     cat = GenreCatalog(tmp_path / 'genres.json')
     store = CredentialStore(tmp_path, mode='session', scrypt_n=MIN_SCRYPT_N)
     cache = MetadataCache(tmp_path / 'cache')
@@ -128,3 +128,20 @@ def test_treeview_rowheight_themes_toolbar_and_scoped_wheel(tmp_path):
         app.tk.call('tk', 'scaling', orig_scaling)
         app.closing.set()
         app.destroy()
+
+
+def test_treeview_rowheight_themes_toolbar_and_scoped_wheel(tmp_path):
+    if sys.platform == 'win32':
+        # Isolate Windows Tcl/Tk 8.6 interpreter per test process to avoid Tcl_CreateInterp
+        # init.tcl/auto.tcl corruption after an earlier Tk() root was destroyed in the same process.
+        import subprocess
+        code = (
+            'import sys; from pathlib import Path; '
+            f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); '
+            'import test_v201_gui as m; '
+            f'm._run_treeview_and_theme_checks(Path({str(tmp_path)!r}))'
+        )
+        proc = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, f'Isolated GUI check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
+    else:
+        _run_treeview_and_theme_checks(tmp_path)

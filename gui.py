@@ -757,10 +757,7 @@ class App(tk.Tk):
         if self.cred_store.migrate_legacy_settings(self.settings):
             save_settings(self.settings)
         self.settings['credential_mode'] = self.cred_store.mode
-        self.cache = cache if cache is not None else MetadataCache(
-            cache_dir(), ttl_days=self.settings.get('cache_ttl_days', 30),
-            max_cover_mb=self.settings.get('cache_max_cover_mb', 100),
-        )
+        self.cache = cache if cache is not None else MetadataCache(cache_dir())
         self.provider = ProviderManager(self.settings, cred_store=self.cred_store, cache=self.cache)
         self.history = batch.HistoryStack(limit=60)
         self.clipboard_meta = None
@@ -3186,28 +3183,27 @@ class App(tk.Tk):
             ttk.Combobox(pgrid, textvariable=pol_vars[fk], state='readonly', width=12,
                          values=(TAG_POLICY_MODES if fk == 'tags' else POLICY_MODES)).grid(row=r_i, column=c_i * 2 + 1, padx=4, pady=2, sticky='w')
 
-        # Persistent Cache controls
-        cf_f = ttk.LabelFrame(ml, text='Persistent Metadata & Cover Cache')
+        # Session Cache controls (RAM only)
+        cf_f = ttk.LabelFrame(ml, text='Session Cache (RAM Only)')
         cf_f.pack(fill='x', padx=8, pady=4)
-        ttl_v = tk.StringVar(value=str(self.settings.get('cache_ttl_days', 30)))
-        max_c_v = tk.StringVar(value=str(self.settings.get('cache_max_cover_mb', 100)))
         crow = ttk.Frame(cf_f); crow.pack(fill='x', padx=6, pady=3)
-        ttk.Label(crow, text='Expiration (days):').pack(side='left')
-        ttk.Entry(crow, textvariable=ttl_v, width=6).pack(side='left', padx=4)
-        ttk.Label(crow, text='Max cover cache (MB):').pack(side='left', padx=(8, 0))
-        ttk.Entry(crow, textvariable=max_c_v, width=6).pack(side='left', padx=4)
+        ttk.Label(
+            crow,
+            text='Provider responses and temporary cover previews are cached in memory for the current session only.',
+            style='Muted.TLabel',
+        ).pack(side='left')
         cstats_lbl = ttk.Label(cf_f, text='', style='Muted.TLabel')
         cstats_lbl.pack(anchor='w', padx=6, pady=2)
 
         def refresh_cstats():
             st = self.cache.stats()
-            cstats_lbl.config(text=f'Metadata entries: {st["meta_entries"]} ({st["work_entries"]} work, {st["edition_entries"]} edition) · '
-                              f'Cached covers: {st["cover_files"]} ({st["cover_bytes"] / 1024:.0f} KB)')
+            cstats_lbl.config(text=f'In-memory entries: {st["meta_entries"]} ({st["work_entries"]} work, {st["edition_entries"]} edition) · '
+                              f'Temporary covers: {st["cover_files"]} ({st["cover_bytes"] / 1024:.0f} KB)')
         def clear_cache_btn():
             self.cache.clear_all()
             refresh_cstats()
-            messagebox.showinfo('Cache cleared', 'Metadata and cover cache cleared.', parent=d)
-        ttk.Button(crow, text='Clear Cache', command=clear_cache_btn).pack(side='right')
+            messagebox.showinfo('Cache cleared', 'In-memory session cache cleared.', parent=d)
+        ttk.Button(crow, text='Clear Session Cache', command=clear_cache_btn).pack(side='right')
         refresh_cstats()
 
         # ---- Tab 2: Providers & Credential Security
@@ -3569,14 +3565,6 @@ class App(tk.Tk):
         def ok():
             if self.cred_store.mode in ('session', 'plaintext') and mode_var.get() == self.cred_store.mode:
                 self.cred_store.set_credentials({pid: cred_vars[pid].get().strip() for pid in ('googlebooks', 'hardcover')})
-            try:
-                ttl_days = max(1, int(ttl_v.get()))
-            except ValueError:
-                ttl_days = 30
-            try:
-                max_cov = max(5, int(max_c_v.get()))
-            except ValueError:
-                max_cov = 100
             self.settings.update(
                 backup=bk.get(),
                 subfolders=sub.get(),
@@ -3593,8 +3581,6 @@ class App(tk.Tk):
                 lookup_strategy=strat_v.get(),
                 cover_policy=cov_pol_v.get(),
                 metadata_policies={k: v.get() for k, v in pol_vars.items()},
-                cache_ttl_days=ttl_days,
-                cache_max_cover_mb=max_cov,
                 providers=list(order),
                 enabled_providers={pid: en_vars[pid].get() for pid in PROVIDER_LABELS},
                 credential_mode=self.cred_store.mode,
@@ -3605,8 +3591,6 @@ class App(tk.Tk):
                 rename_space_mode=sp_var.get(),
                 rename_collision_policy=col_var.get(),
             )
-            self.cache.ttl_seconds = ttl_days * 86400
-            self.cache.max_cover_bytes = max_cov * 1024 * 1024
             self.provider.configure(self.settings)
             self.apply_theme()
             save_settings(self.settings)

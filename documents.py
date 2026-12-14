@@ -3,7 +3,7 @@
 PDF support uses pypdf (BSD-3-Clause, pure Python) with Document Info + XMP synchronization,
 encryption & digital-signature detection, backup creation, and atomic saving.
 """
-import copy, datetime, os, re, shutil, tempfile
+import copy, datetime, importlib.util, os, re, shutil, tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -309,6 +309,23 @@ def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date
     return b'<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>\n' + xml + b'\n<?xpacket end="w"?>'
 
 
+def pdf_supported():
+    """Return True if optional/runtime PDF dependency (pypdf) is available."""
+    return importlib.util.find_spec('pypdf') is not None
+
+
+def _require_pypdf():
+    try:
+        from pypdf import PdfReader, PdfWriter
+        return PdfReader, PdfWriter
+    except ImportError as e:
+        raise EpubError(
+            'PDF support requires the "pypdf" package, which is not installed in this Python environment. '
+            'Run the app using the project virtual environment (.venv) or install dependencies with: '
+            'pip install -r requirements.txt'
+        ) from e
+
+
 def validate_pdf(path):
     """Lightweight structural validation of a PDF using pypdf."""
     errors, warnings, version = [], [], ''
@@ -317,7 +334,7 @@ def validate_pdf(path):
         st = p.stat()
         if st.st_size > MAX_PDF_BYTES:
             return {'ok': False, 'errors': ['PDF exceeds safe size limit (250 MB)'], 'warnings': [], 'version': ''}
-        from pypdf import PdfReader
+        PdfReader, _ = _require_pypdf()
         reader = PdfReader(str(p), strict=False)
         version = str(getattr(reader, 'pdf_header', 'PDF') or 'PDF').lstrip('%')
         if reader.is_encrypted:
@@ -347,7 +364,7 @@ class PdfBook:
         st = self.path.stat()
         if st.st_size > MAX_PDF_BYTES:
             raise EpubError('PDF exceeds safe size limit (250 MB)')
-        from pypdf import PdfReader
+        PdfReader, _ = _require_pypdf()
         try:
             reader = PdfReader(str(self.path), strict=False)
         except Exception as e:
@@ -439,7 +456,7 @@ class PdfBook:
         if self.is_signed and not allow_signed:
             raise EpubError('PDF is digitally signed; modifying metadata will invalidate its signature.')
         self._check_unchanged()
-        from pypdf import PdfReader, PdfWriter
+        PdfReader, PdfWriter = _require_pypdf()
         from pypdf.generic import DecodedStreamObject, NameObject, TextStringObject
 
         now = datetime.datetime.now(datetime.timezone.utc)

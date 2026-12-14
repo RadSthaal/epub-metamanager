@@ -2,7 +2,7 @@
 Extended Batch Lookup, Audit, Duplicates, Smart Batch Workflows, Cleanup Profiles, Copy/Paste,
 Manual Search, Settings Export/Import, EPUB Validation, and Help/Diagnostics/About).
 """
-import copy, datetime, io, json, os, platform, re, subprocess, sys, threading, urllib.error, urllib.request, webbrowser
+import copy, datetime, io, json, logging, os, platform, re, subprocess, sys, threading, urllib.error, urllib.request, webbrowser
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -1248,27 +1248,49 @@ def open_content_cleanup(app):
         tv.column(c, width=w)
     tv.pack(fill='both', expand=True, padx=10, pady=4)
 
-    scan_state = {'items': [], 'domains': []}  # items: list of (iid, book, finding)
+    scan_state = {'items': [], 'domains': [], 'errors': []}  # items: list of (iid, book, finding)
 
     def toggle_row(_=None):
         sel = tv.selection()
         for iid in sel:
             for item in scan_state['items']:
                 if item[0] == iid:
-                    item[2].selected = not item[2].selected
+                    item[2].included = not item[2].included
                     vals = list(tv.item(iid, 'values'))
-                    vals[0] = '☑' if item[2].selected else '☐'
+                    vals[0] = '☑' if item[2].included else '☐'
                     tv.item(iid, values=vals)
 
     def set_all_rows(flag):
         for iid, _, fnd in scan_state['items']:
-            fnd.selected = flag
+            fnd.included = flag
             vals = list(tv.item(iid, 'values'))
             vals[0] = '☑' if flag else '☐'
             tv.item(iid, values=vals)
 
     tv.bind('<Double-Button-1>', toggle_row)
     tv.bind('<space>', toggle_row)
+
+    def show_scan_errors():
+        errs = scan_state.get('errors') or []
+        if not errs:
+            return
+        ed = _prep_dialog(app, 'Content Cleanup Scan Errors', 640, 360, parent=d)
+        ttk.Label(ed, text=f'{len(errs)} book(s) failed during Content Cleanup scan:').pack(anchor='w', padx=10, pady=(8, 4))
+        txt = tk.Text(ed, wrap='word', font='TkDefaultFont', padx=8, pady=6)
+        body = '\n'.join(errs)
+        txt.insert('1.0', body)
+        txt.config(state='disabled')
+        txt.pack(fill='both', expand=True, padx=10, pady=4)
+
+        def copy_errs():
+            ed.clipboard_clear()
+            ed.clipboard_append(body)
+            messagebox.showinfo('Copied', 'Scan error details copied to clipboard.', parent=ed)
+
+        eb = ttk.Frame(ed); eb.pack(fill='x', padx=10, pady=(2, 8))
+        ttk.Button(eb, text='Copy Errors', command=copy_errs).pack(side='left')
+        ttk.Button(eb, text='Close', command=ed.destroy).pack(side='right')
+        ed.bind('<Escape>', lambda _e: ed.destroy())
 
     def do_scan():
         doms = content_cleanup.normalize_domains(dom_var.get())
@@ -1281,30 +1303,64 @@ def open_content_cleanup(app):
         tv.delete(*tv.get_children())
         scan_state['items'] = []
         scan_state['domains'] = doms
+        scan_state['errors'] = []
         opts = {
             'clean_links': opt_links.get(), 'clean_text_urls': opt_text.get(),
             'clean_metadata': opt_meta.get(), 'remove_empty_containers': opt_empty.get(),
         }
-        skipped_fmt, errs = 0, []
+        skipped_fmt, ok_books, errs = 0, 0, []
+        epub_books = []
         for bk in books:
             caps = getattr(bk, 'capabilities', None)
             if caps is not None and not caps.supports_content_cleanup:
                 skipped_fmt += 1
-                continue
-            try:
-                findings = content_cleanup.scan_epub_content(bk, doms, options=opts)
-                for fnd in findings:
-                    iid = tv.insert('', 'end', values=(
-                        '☑' if fnd.selected else '☐', bk.fields['title'] or bk.path.name,
-                        fnd.location, fnd.kind, fnd.before[:140], fnd.after[:140],
-                    ))
-                    scan_state['items'].append((iid, bk, fnd))
-            except Exception as e:
-                errs.append(f'{bk.path.name}: {e}')
+            else:
+                epub_books.append(bk)
+
+        app.start_progress('Scanning EPUB content…', total=len(epub_books), cancellable=False, lock_ops=False)
+        try:
+            for idx, bk in enumerate(epub_books, 1):
+                app.update_progress(idx - 1, len(epub_books), 'Scanning EPUB content…')
+                try:
+                    findings = content_cleanup.scan_epub_content(bk, doms, options=opts)
+                    ok_books += 1
+                    for fnd in findings:
+                        iid = tv.insert('', 'end', values=(
+                            '☑' if fnd.included else '☐', bk.fields['title'] or bk.path.name,
+                            fnd.location, fnd.kind, fnd.before[:140], fnd.after[:140],
+                        ))
+                        scan_state['items'].append((iid, bk, fnd))
+                except Exception as e:
+                    logging.getLogger(__name__).exception('Content Cleanup scan failed for %s', bk.path.name)
+                    errs.append(f'{bk.path.name}: {type(e).__name__}: {e}')
+                app.update_progress(idx, len(epub_books), 'Scanning EPUB content…')
+        finally:
+            app.finish_progress(
+                f'Scan finished: {ok_books} book(s) scanned' + (f' · {len(errs)} failed' if errs else '')
+            )
+
+        scan_state['errors'] = errs
         n_f = len(scan_state['items'])
         extra = f' · {skipped_fmt} non-EPUB skipped' if skipped_fmt else ''
-        extra += f' · {len(errs)} scan error(s)' if errs else ''
-        status_lbl.config(text=f'Scan complete: {n_f} matching item(s) across domain(s) {", ".join(doms)}{extra}. Double-click or press Space to toggle.')
+        if errs:
+            status_lbl.config(
+                style='Err.TLabel',
+                text=f'Scan failed on {len(errs)} book(s) ({ok_books} scanned OK, {n_f} finding(s){extra}). Click "View Errors…" for details.',
+            )
+            err_btn.config(state='normal')
+            messagebox.showwarning(
+                'Content Cleanup Scan Errors',
+                f'Scanned OK: {ok_books}   Failed: {len(errs)}   Findings: {n_f}\n\n'
+                + '\n'.join(errs[:10])
+                + ('\n…' if len(errs) > 10 else ''),
+                parent=d,
+            )
+        else:
+            status_lbl.config(
+                style='TLabel',
+                text=f'Scan complete: {n_f} matching item(s) across {ok_books} book(s) for domain(s) {", ".join(doms)}{extra}. Double-click or press Space to toggle.',
+            )
+            err_btn.config(state='disabled')
         apply_btn.config(state='normal' if n_f else 'disabled')
 
     def do_apply():
@@ -1313,7 +1369,7 @@ def open_content_cleanup(app):
             return
         by_book = {}
         for _, bk, fnd in scan_state['items']:
-            if fnd.selected:
+            if fnd.included:
                 by_book.setdefault(bk, []).append(fnd)
         if not by_book:
             messagebox.showinfo('Content Cleanup', 'No items are checked for removal.', parent=d)
@@ -1357,6 +1413,7 @@ def open_content_cleanup(app):
                     bak_name = res['backup_path'].name if res.get('backup_path') else 'none'
                     ok_lines.append(f'{bk.path.name}: {res["applied"]} item(s) cleaned (backup: {bak_name})')
                 except Exception as e:
+                    logging.getLogger(__name__).exception('Content Cleanup apply failed for %s', bk.path.name)
                     fail_lines.append(f'{bk.path.name}: {e}')
                 app.update_progress(idx, len(items), 'Cleaning books…')
         finally:
@@ -1375,9 +1432,16 @@ def open_content_cleanup(app):
     ttk.Button(bt, text='Scan (Preview Only)', command=do_scan).pack(side='left', padx=2)
     ttk.Button(bt, text='Select All', command=lambda: set_all_rows(True)).pack(side='left', padx=2)
     ttk.Button(bt, text='Deselect All', command=lambda: set_all_rows(False)).pack(side='left', padx=2)
+    err_btn = ttk.Button(bt, text='View Errors…', command=show_scan_errors, state='disabled')
+    err_btn.pack(side='left', padx=(8, 2))
     apply_btn = ttk.Button(bt, text='Apply Selected Cleanup…', command=do_apply, state='disabled')
-    apply_btn.pack(side='left', padx=(10, 2))
+    apply_btn.pack(side='left', padx=(8, 2))
     ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
+    d._cleanup_hooks = {
+        'dom_var': dom_var, 'scope': scope, 'do_scan': do_scan, 'do_apply': do_apply,
+        'toggle_row': toggle_row, 'set_all_rows': set_all_rows, 'tv': tv,
+        'status_lbl': status_lbl, 'apply_btn': apply_btn, 'err_btn': err_btn, 'scan_state': scan_state,
+    }
     d.bind('<Escape>', lambda e: d.destroy())
 
 
@@ -1520,7 +1584,8 @@ def build_diagnostic_report(app):
         'Dependencies: '
         f'lxml={_dep_version("lxml")}, Pillow={_dep_version("Pillow")}, '
         f'cryptography={_dep_version("cryptography")}, pypdf={_dep_version("pypdf")}',
-        f'Cache entries: {cstats.get("meta_entries", 0)} metadata, {cstats.get("cover_files", 0)} covers',
+        f'Session cache (RAM): {cstats.get("meta_entries", 0)} metadata, '
+        f'{cstats.get("cover_files", 0)} covers ({cstats.get("cover_bytes", 0) / 1024:.0f} KB)',
         f'Credential mode: {app.cred_store.mode}  |  Locked: {app.cred_store.is_locked}',
         f'Loaded documents: {len(app.books)}  |  Modified: {sum(1 for b in app.books.values() if b.dirty)}',
         f'Log file active: {"yes" if app_logging.log_file_path() else "no"}',

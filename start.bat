@@ -9,9 +9,9 @@ if exist "%APP_DIR%.venv\Scripts\pythonw.exe" (
     where pythonw >nul 2>nul
     if %ERRORLEVEL%==0 (set "PY=pythonw") else (set "PY=python")
 )
-"%PY%" -c "import lxml, PIL, cryptography" >nul 2>nul
+"%PY%" -c "import lxml, PIL, cryptography, pypdf" >nul 2>nul
 if errorlevel 1 (
-    echo Missing required Python dependencies ^(lxml, Pillow, cryptography^).
+    echo Missing required Python dependencies ^(lxml, Pillow, cryptography, pypdf^).
     echo Run: packaging\setup_venv.ps1  or  pip install -r requirements.txt
     pause
     exit /b 1

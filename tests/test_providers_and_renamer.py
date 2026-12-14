@@ -179,3 +179,99 @@ def test_safe_rename_collisions_and_unsaved_state(tmp_path):
     assert b1.dirty  # unsaved edits preserved across rename!
     assert b1.save(backup=True)
     assert (tmp_path / 'Author One - Same Title.epub.bak').exists()
+
+
+def test_google_books_disables_caching_and_purges_legacy_cache(tmp_path):
+    """RAM-only session cache: RFC 9111 HTTP headers, conservative Google Books rules, credential isolation & cover headers."""
+    import io, json, providers
+    from PIL import Image
+    from cache import MetadataCache, compute_cache_ttl
+
+    # 1. RFC 9111 HTTP cache header parsing & precedence
+    base_now = 1700000000.0
+    assert compute_cache_ttl({'Cache-Control': 'no-store, max-age=600'}, 'googlebooks', now=base_now) == 0
+    assert compute_cache_ttl({'Cache-Control': 'no-cache, max-age=600'}, 'openlibrary', now=base_now) == 0
+    assert compute_cache_ttl({'Cache-Control': 'max-age=300', 'Age': '50'}, 'googlebooks', now=base_now) == 250
+    assert compute_cache_ttl({'Cache-Control': 'max-age=60', 'Age': '60'}, 'googlebooks', now=base_now) == 0
+    assert compute_cache_ttl({'Cache-Control': 'max-age=120', 'Expires': 'Thu, 01 Jan 1970 00:00:00 GMT'}, 'googlebooks', now=base_now) == 120
+    assert compute_cache_ttl({'Date': 'Tue, 14 Nov 2023 22:13:20 GMT', 'Expires': 'Tue, 14 Nov 2023 22:18:20 GMT'}, 'googlebooks', now=base_now) == 300
+    assert compute_cache_ttl({'Expires': '0'}, 'googlebooks', now=base_now) == 0
+    # Missing/malformed headers: conservative 0 for Google Books, bounded default for Open Library / Hardcover
+    assert compute_cache_ttl({}, 'googlebooks', now=base_now) == 0
+    assert compute_cache_ttl({'Cache-Control': 'max-age=bad'}, 'googlebooks', now=base_now) == 0
+    assert compute_cache_ttl({}, 'openlibrary', now=base_now) > 0
+    assert compute_cache_ttl({}, 'hardcover', now=base_now) > 0
+
+    class _BinResp:
+        def __init__(self, b, hdrs=None):
+            self._b = io.BytesIO(b)
+            self.headers = dict(hdrs or {})
+        def read(self, n=-1):
+            return self._b.read(n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    c = MetadataCache(tmp_path)
+    payload = json.dumps({
+        'items': [{
+            'id': 'gb1',
+            'volumeInfo': {
+                'title': 'Dune', 'authors': ['Frank Herbert'], 'categories': ['Science Fiction'],
+                'imageLinks': {'thumbnail': 'https://books.google.com/books/content?id=gb1&printsec=frontcover'},
+            },
+        }]
+    }).encode('utf-8')
+
+    # 2. Google Books WITHOUT cache headers -> never cached (hits network every time)
+    calls = []
+    def opener_no_hdr(req, timeout=10):
+        calls.append(req.full_url)
+        return _BinResp(payload, hdrs={})
+
+    gb_nc = providers.GoogleBooksProvider(api_key='KEY_A', min_interval=0, opener=opener_no_hdr, cache=c)
+    assert gb_nc.lookup('Dune', ['Frank Herbert'], ['9780441172719']).status == 'ok'
+    assert gb_nc.lookup('Dune', ['Frank Herbert'], ['9780441172719']).status == 'ok'
+    assert len(calls) == 2
+
+    # 3. Google Books WITH valid Cache-Control: max-age=300 -> reused in RAM for same key, isolated across different keys
+    calls_ma = []
+    def opener_ma(req, timeout=10):
+        calls_ma.append(req.full_url)
+        return _BinResp(payload, hdrs={'Cache-Control': 'public, max-age=300'})
+
+    gb_a = providers.GoogleBooksProvider(api_key='KEY_A', min_interval=0, opener=opener_ma, cache=c)
+    assert gb_a.lookup('Dune', ['Frank Herbert'], ['9780441172719']).status == 'ok'
+    assert gb_a.lookup('Dune', ['Frank Herbert'], ['9780441172719']).status == 'ok'
+    assert len(calls_ma) == 1  # cached in RAM within max-age
+    # Switching API key must NOT reuse KEY_A's cached entry
+    gb_b = providers.GoogleBooksProvider(api_key='KEY_B', min_interval=0, opener=opener_ma, cache=c)
+    assert gb_b.lookup('Dune', ['Frank Herbert'], ['9780441172719']).status == 'ok'
+    assert len(calls_ma) == 2
+    # New session starts empty and writes nothing to disk
+    assert not (tmp_path / 'metadata_cache.db').exists()
+    assert MetadataCache(tmp_path).stats()['meta_entries'] == 0
+
+    # 4. Cover caching respects HTTP headers and stores in RAM only (no disk files)
+    from PIL import ImageDraw
+    buf = io.BytesIO()
+    im = Image.new('RGB', (160, 240), (20, 80, 140))
+    ImageDraw.Draw(im).rectangle([20, 20, 140, 220], fill=(220, 180, 70))
+    im.save(buf, format='JPEG')
+    jpg = buf.getvalue()
+    cov_calls = []
+    def cov_opener_no_hdr(req, timeout=12):
+        cov_calls.append(req.full_url)
+        return _BinResp(jpg, hdrs={})
+
+    gb_cov_url = 'https://books.google.com/books/content?id=gb1&printsec=frontcover'
+    providers.download_cover(gb_cov_url, cache=c, opener=cov_opener_no_hdr, validate_net=False)
+    providers.download_cover(gb_cov_url, cache=c, opener=cov_opener_no_hdr, validate_net=False)
+    assert len(cov_calls) == 2 and c.get_cover(gb_cov_url) is None
+
+    ol_cov_url = 'https://covers.openlibrary.org/b/id/123-L.jpg'
+    providers.download_cover(ol_cov_url, cache=c, opener=cov_opener_no_hdr, validate_net=False)
+    providers.download_cover(ol_cov_url, cache=c, opener=cov_opener_no_hdr, validate_net=False)
+    assert len(cov_calls) == 3 and c.get_cover(ol_cov_url) is not None
+    assert not (tmp_path / 'covers').exists()

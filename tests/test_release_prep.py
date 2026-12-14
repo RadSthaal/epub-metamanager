@@ -607,6 +607,51 @@ def test_gui_multiformat_layout_progress_and_diagnostics(tmp_path, monkeypatch):
         assert 'PDF Smoke' not in diag
         assert 'tkinterdnd2' not in diag.lower()
         assert 'drag-and-drop' not in diag.lower()
+        assert 'Session cache (RAM)' in diag
+
+        # 7. Actual GUI Content Cleanup workflow (nested <div><p><a><i>Example.com</i></a></p></div> + error reporting)
+        nested_ep = tmp_path / 'nested_promo.epub'
+        make_cleanup_epub(nested_ep)
+        # Inject the exact nested div/p/a/i bare-domain pattern + prefixed XHTML namespace into a chapter
+        with zipfile.ZipFile(nested_ep, 'r') as zr:
+            items_map = {n: zr.read(n) for n in zr.namelist()}
+        ch1_txt = items_map['OEBPS/ch1.xhtml'].decode('utf-8').replace(
+            '</body>',
+            '<div style="float: none; margin: 10px 0px 10px 0px; text-align: center;">'
+            '<p><a href="https://promo-site.example"><i>Promo-Site.Example</i></a></p></div></body>',
+        )
+        items_map['OEBPS/ch1.xhtml'] = ch1_txt.encode('utf-8')
+        with zipfile.ZipFile(nested_ep, 'w') as zw:
+            zw.writestr('mimetype', items_map['mimetype'], compress_type=zipfile.ZIP_STORED)
+            for k, v in items_map.items():
+                if k != 'mimetype':
+                    zw.writestr(k, v)
+
+        broken_ep = make_epub(tmp_path / 'will_break.epub', EPUB3)
+        app.load_paths([nested_ep, broken_ep])
+        app.update_idletasks()
+        # Corrupt broken_ep on disk AFTER loading so Content Cleanup hits a real scan error on 1 of 2 books
+        broken_ep.write_bytes(b'corrupted-after-load')
+        monkeypatch.setattr(messagebox, 'askyesno', lambda *a, **k: True)
+        dialogs.open_content_cleanup(app)
+        cc_dlg = app._open_dialogs[-1]
+        h = cc_dlg._cleanup_hooks
+        h['scope'].set('all')
+        h['dom_var'].set('https://promo-site.example/downloads')
+        h['do_scan']()
+        assert len(h['scan_state']['items']) >= 5
+        assert len(h['scan_state']['errors']) == 1
+        assert 'will_break.epub' in h['scan_state']['errors'][0]
+        assert str(h['err_btn'].cget('state')) == 'normal'
+        assert 'failed' in h['status_lbl'].cget('text').lower()
+        assert not app.progress_bar.winfo_ismapped()
+        # Verify bare-domain nested <i>Promo-Site.Example</i> finding is marked (removed)
+        assert any('Promo-Site.Example' in f.before and f.after == '(removed)' for _, _, f in h['scan_state']['items'])
+        # Apply cleanup to unaffected book and verify reopened book has 0 remaining findings & backup created
+        h['do_apply']()
+        assert len(content_cleanup.scan_epub_content(documents.open_document(nested_ep), 'promo-site.example')) == 0
+        assert len(list_backups(nested_ep)) == 1
+        assert validate_epub(nested_ep)['ok']
     finally:
         import gc
         app.closing.set()

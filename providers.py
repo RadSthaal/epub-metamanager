@@ -527,10 +527,23 @@ def validate_and_inspect_cover(data, convert_webp=True):
     return out_bytes, w, h, fmt, hashlib.sha256(out_bytes).hexdigest(), dh
 
 
-def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True):
-    """Safely download and validate a cover image (with bounded local cache)."""
+def _is_google_books_url(url):
+    try:
+        host = (urllib.parse.urlparse(str(url or '')).hostname or '').lower()
+    except ValueError:
+        return False
+    return (
+        host in ('books.google.com', 'books.googleusercontent.com', 'www.googleapis.com', 'googleapis.com')
+        or host.endswith('.books.google.com')
+        or host.endswith('.googleusercontent.com')
+    )
+
+
+def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True, provider=''):
+    """Safely download and validate a cover image (using RAM-only session cache with HTTP header compliance)."""
     if validate_net:
         validate_cover_url(url)
+    prov = provider or ('googlebooks' if _is_google_books_url(url) else '')
     if cache is not None:
         cached = cache.get_cover(url)
         if cached:
@@ -539,6 +552,7 @@ def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True):
             except CoverError:
                 pass
     req = urllib.request.Request(url, headers={'User-Agent': MetadataProvider.UA})
+    resp_headers = {}
     try:
         if opener is not None:
             resp_ctx = opener(req, timeout=timeout)
@@ -546,6 +560,8 @@ def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True):
             op = urllib.request.build_opener(_SafeRedirectHandler())
             resp_ctx = op.open(req, timeout=timeout)
         with resp_ctx as resp:
+            if hasattr(resp, 'headers') and resp.headers is not None:
+                resp_headers = dict(resp.headers.items())
             chunks, total = [], 0
             while True:
                 chunk = resp.read(65536)
@@ -562,7 +578,7 @@ def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True):
         raise CoverError(f'Cover download failed: {redact_secrets(str(e))}') from e
     res = validate_and_inspect_cover(raw)
     if cache is not None:
-        cache.put_cover(url, res[0])
+        cache.put_cover(url, res[0], provider=prov, headers=resp_headers)
     return res
 
 
@@ -608,13 +624,22 @@ class MetadataProvider:
         self.timeout = timeout
         self.min_interval = min_interval
         self._opener = opener
+        if cache is None:
+            from cache import MetadataCache
+            cache = MetadataCache()
         self.cache = cache
         self._lock = threading.Lock()
         self._last_req = 0.0
-        self._mem_cache = {}
 
     def _secret_values(self):
         return ()
+
+    def _cred_scope(self):
+        """Return a non-reversible fingerprint of active credentials so cache entries are never shared across keys."""
+        vals = [str(v) for v in self._secret_values() if v]
+        if not vals:
+            return 'anon'
+        return hashlib.sha256('\x00'.join(vals).encode('utf-8')).hexdigest()[:12]
 
     def _redact(self, text):
         return redact_secrets(text, self._secret_values())
@@ -636,25 +661,22 @@ class MetadataProvider:
 
     def _request_json(self, url, data=None, headers=None, cache_key=None, cache_kind='search',
                       cancel_event=None, use_cache=True, force_refresh=False):
-        ck = cache_key or f'{self.provider_id}:{url}'
-        if use_cache and not force_refresh:
-            with self._lock:
-                if ck in self._mem_cache:
-                    return self._mem_cache[ck]
-            if self.cache is not None:
-                hit = self.cache.get(ck)
-                if hit is not None:
-                    with self._lock:
-                        self._mem_cache[ck] = hit
-                    return hit
+        ck = f'{cache_key or f"{self.provider_id}:{url}"}:{self._cred_scope()}'
+        if use_cache and not force_refresh and self.cache is not None:
+            hit = self.cache.get(ck)
+            if hit is not None:
+                return hit
         self._throttle(cancel_event)
         hdrs = {'User-Agent': self.UA, 'Accept': 'application/json'}
         if headers:
             hdrs.update(headers)
         req = urllib.request.Request(url, data=data, headers=hdrs)
+        resp_headers = {}
         try:
             open_fn = self._opener or urllib.request.urlopen
             with open_fn(req, timeout=self.timeout) as resp:
+                if hasattr(resp, 'headers') and resp.headers is not None:
+                    resp_headers = dict(resp.headers.items())
                 parsed = json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
             if e.code == 404:
@@ -667,11 +689,8 @@ class MetadataProvider:
                 raise ProviderError(self._redact(f'{self.name}: HTTP {e.code}')) from e
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise ProviderError(self._redact(f'{self.name}: network error ({e})')) from e
-        if use_cache:
-            with self._lock:
-                self._mem_cache[ck] = parsed
-            if parsed is not None and self.cache is not None:
-                self.cache.set(ck, self.provider_id, cache_kind, parsed)
+        if use_cache and parsed is not None and self.cache is not None:
+            self.cache.set(ck, self.provider_id, cache_kind, parsed, headers=resp_headers)
         return parsed
 
     def _classify_http_error(self, code, body=''):
@@ -980,6 +999,7 @@ class GoogleBooksProvider(MetadataProvider):
         url = f'{self.BASE}?{urllib.parse.urlencode(params)}'
         ck = f'gb:search:{_fold_text(q)}:{max_results}'
         try:
+            # RAM-only session cache strictly gated by HTTP Cache-Control / Expires headers (Google APIs ToS §5(e))
             data = self._request_json(url, cache_key=ck, cache_kind='search',
                                       cancel_event=cancel_event, force_refresh=force_refresh)
         except ProviderError as e:

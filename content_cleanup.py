@@ -67,6 +67,16 @@ def url_matches_domains(url, domains):
     return False
 
 
+def _text_is_matching_domain_or_url(text, domains):
+    """True when visible link text is itself a matching URL or bare matching domain (e.g. 'Example.com')."""
+    s = str(text or '').strip().strip('()[]<>.,;:!?')
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    if url_matches_domains(s, domains):
+        return True
+    return '.' in s and url_matches_domains('https://' + s, domains)
+
+
 def _strip_matching_urls(text, domains):
     if not text:
         return text, False
@@ -188,8 +198,8 @@ def _process_xhtml_bytes(raw_bytes, domains, opts, book, entry_name, fid_gen, dr
             if not url_matches_domains(href, domains) or _is_nav_or_footnote(el) or _is_in_copyright_block(el):
                 continue
             inner = ''.join(el.itertext()).strip()
-            # If the visible link text itself IS a matching URL, remove it even when keep_link_text=True
-            visible_is_url = bool(inner) and url_matches_domains(inner, domains)
+            # If the visible link text itself IS a matching URL or bare domain (e.g. <i>Example.com</i>), remove it
+            visible_is_url = bool(inner) and _text_is_matching_domain_or_url(inner, domains)
             keep_this = keep_link_text and not visible_is_url
             fid = next(fid_gen)
             after_preview = inner if keep_this else '(removed)'
@@ -328,7 +338,10 @@ def scan_epub_content(book, raw_domains, options=None):
     z, opf_name = _open(book.path)
     with z:
         for entry in _content_xhtml_entries(z, opf_name):
-            found, _ = _process_xhtml_bytes(z.read(entry), domains, opts, book, entry, fid_gen, dry_run=True)
+            try:
+                found, _ = _process_xhtml_bytes(z.read(entry), domains, opts, book, entry, fid_gen, dry_run=True)
+            except Exception as e:
+                raise EpubError(f'{entry}: {e}') from e
             findings.extend(found)
 
     # 2. Scan editable non-rights metadata fields

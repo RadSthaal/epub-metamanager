@@ -1,237 +1,347 @@
-"""Persistent SQLite metadata cache and bounded local cover image cache.
+"""Thread-safe, RAM-only session cache for metadata providers with RFC 9111 HTTP cache compliance.
 
-Never stores credentials, authorization headers, authenticated URLs, or temporary errors.
+Never persists provider API responses or temporary cover images to disk.
+Safely removes obsolete persistent cache files (metadata_cache.db and covers/*.img) from older versions
+only after verifying they contain no unrelated application data.
 """
-import contextlib, hashlib, json, os, shutil, sqlite3, threading, time
+import datetime, email.utils, json, logging, os, sqlite3, threading, time
+from collections import OrderedDict
 from pathlib import Path
 
-DEFAULT_TTL_DAYS = 30
-DEFAULT_MAX_META_ENTRIES = 2000
-DEFAULT_MAX_COVER_MB = 100
+_LOG = logging.getLogger(__name__)
+
+DEFAULT_SESSION_TTL = 1800      # 30 minutes default for Open Library / Hardcover when headers omit freshness
+MAX_SESSION_TTL = 3600          # Never hold any single entry longer than 1 hour in RAM
+DEFAULT_MAX_ENTRIES = 500
+DEFAULT_MAX_META_BYTES = 8 * 1024 * 1024    # 8 MB metadata JSON cap
+DEFAULT_MAX_COVER_MB = 50                   # 50 MB temporary cover image cap
+_KNOWN_LEGACY_TABLES = frozenset({'entries', 'sqlite_sequence'})
+
+
+def _headers_lower(headers):
+    if not headers:
+        return {}
+    if hasattr(headers, 'items'):
+        return {str(k).strip().lower(): str(v).strip() for k, v in headers.items() if k is not None and v is not None}
+    return {}
+
+
+def parse_cache_control(header_value):
+    """Parse an HTTP Cache-Control header into a lowercase dict of directives."""
+    out = {}
+    if not header_value:
+        return out
+    for part in str(header_value).split(','):
+        token = part.strip()
+        if not token:
+            continue
+        if '=' in token:
+            k, v = token.split('=', 1)
+            k = k.strip().lower()
+            v = v.strip().strip('"')
+            if k:
+                out[k] = v
+        else:
+            out[token.lower()] = True
+    return out
+
+
+def _parse_http_date(val):
+    if not val:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(str(val).strip())
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def compute_cache_ttl(headers, provider='', now=None, default_ttl=DEFAULT_SESSION_TTL, max_ttl=MAX_SESSION_TTL):
+    """Return permitted in-memory cache lifetime in seconds (0 means do not cache).
+
+    Follows RFC 9111 precedence:
+      1. Cache-Control: no-store / no-cache -> 0 (never cache/reuse without revalidation)
+      2. Cache-Control: max-age=<N> minus Age
+      3. Expires minus Date (or now) minus Age
+      4. Missing/invalid headers:
+         - Google Books: conservative 0 (Google APIs ToS §5(e) requires valid cache permission)
+         - Open Library / Hardcover: bounded session default_ttl
+    """
+    now_ts = time.time() if now is None else float(now)
+    prov = str(provider or '').strip().lower()
+    hdrs = _headers_lower(headers)
+
+    # Parse Age header conservatively
+    age = 0
+    if 'age' in hdrs and hdrs['age'] != '':
+        try:
+            age_val = int(hdrs['age'])
+            if age_val < 0:
+                return 0
+            age = age_val
+        except ValueError:
+            if prov == 'googlebooks':
+                return 0
+            age = 0
+
+    cc = parse_cache_control(hdrs.get('cache-control', ''))
+    if 'no-store' in cc or 'no-cache' in cc:
+        return 0
+
+    # 1. Cache-Control: max-age takes precedence over Expires (RFC 9111 §5.2.2.1)
+    if 'max-age' in cc:
+        raw_ma = cc['max-age']
+        if isinstance(raw_ma, str) and raw_ma.isdigit():
+            remaining = int(raw_ma) - age
+            if remaining <= 0:
+                return 0
+            return min(remaining, max_ttl)
+        return 0  # malformed max-age -> conservative no-cache
+
+    # 2. Expires header (relative to Date header if valid, otherwise current time)
+    if 'expires' in hdrs:
+        exp_ts = _parse_http_date(hdrs['expires'])
+        if exp_ts is None:
+            return 0  # e.g. Expires: 0 or invalid date means already expired (RFC 9111 §5.3)
+        base_ts = _parse_http_date(hdrs.get('date')) if 'date' in hdrs else None
+        if base_ts is None:
+            base_ts = now_ts
+        remaining = int(exp_ts - base_ts) - age
+        if remaining <= 0:
+            return 0
+        return min(remaining, max_ttl)
+
+    # 3. Missing freshness headers: conservative for Google Books, bounded session default for others
+    if prov == 'googlebooks':
+        return 0
+    return max(0, min(int(default_ttl), int(max_ttl)))
+
+
+def migrate_legacy_persistent_cache(legacy_dir):
+    """Safely remove obsolete disk cache files (metadata_cache.db, covers/*.img) without touching unrelated data."""
+    res = {'removed_db': False, 'removed_covers': 0, 'skipped_unrelated': False, 'errors': []}
+    if not legacy_dir:
+        return res
+    base = Path(legacy_dir)
+    if not base.exists():
+        return res
+
+    # 1. Verify and remove obsolete metadata_cache.db only if it has no unrelated tables
+    db_path = base / 'metadata_cache.db'
+    if db_path.is_file():
+        can_remove = False
+        try:
+            conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True, timeout=2.0)
+            try:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            finally:
+                conn.close()
+            if tables.issubset(_KNOWN_LEGACY_TABLES):
+                can_remove = True
+            else:
+                res['skipped_unrelated'] = True
+                _LOG.warning('Skipped removing %s because it contains unexpected tables: %s', db_path.name, sorted(tables))
+        except sqlite3.DatabaseError:
+            # Corrupt legacy cache DB file with our exact legacy filename -> safe to remove
+            can_remove = True
+        except OSError as e:
+            res['errors'].append(str(e))
+        if can_remove:
+            for side in (db_path, base / 'metadata_cache.db-wal', base / 'metadata_cache.db-shm',
+                         base / 'metadata_cache.db-journal', base / 'metadata_cache.db.corrupt'):
+                try:
+                    if side.is_file():
+                        side.unlink()
+                        if side == db_path:
+                            res['removed_db'] = True
+                except OSError as e:
+                    res['errors'].append(str(e))
+
+    # 2. Remove only our obsolete *.img / *.tmp files inside legacy covers/ directory
+    covers_dir = base / 'covers'
+    if covers_dir.is_dir():
+        try:
+            for p in list(covers_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() in ('.img', '.tmp'):
+                    try:
+                        p.unlink()
+                        res['removed_covers'] += 1
+                    except OSError as e:
+                        res['errors'].append(str(e))
+            if not any(covers_dir.iterdir()):
+                covers_dir.rmdir()
+        except OSError as e:
+            res['errors'].append(str(e))
+    return res
 
 
 class MetadataCache:
-    """Thread-safe SQLite cache for provider work/edition lookups and bounded cover images."""
-    def __init__(self, cache_dir, ttl_days=DEFAULT_TTL_DAYS, max_entries=DEFAULT_MAX_META_ENTRIES,
-                 max_cover_mb=DEFAULT_MAX_COVER_MB):
-        self.root = Path(cache_dir).resolve()
-        self.db_path = self.root / 'metadata_cache.db'
-        self.covers_dir = self.root / 'covers'
-        self.ttl_seconds = max(60, int(ttl_days) * 86400)
-        self.max_entries = max(50, int(max_entries))
-        self.max_cover_bytes = max(1, int(max_cover_mb)) * 1024 * 1024
-        self._lock = threading.Lock()
+    """Unified, thread-safe, RAM-only session cache for metadata responses and temporary covers."""
+
+    def __init__(self, legacy_cache_dir=None, ttl_days=None, max_entries=DEFAULT_MAX_ENTRIES,
+                 max_meta_bytes=DEFAULT_MAX_META_BYTES, max_cover_mb=DEFAULT_MAX_COVER_MB,
+                 default_ttl=DEFAULT_SESSION_TTL, max_ttl=MAX_SESSION_TTL):
         self.available = True
-        self._init_db()
+        self.default_ttl = int(default_ttl)
+        self.max_ttl = int(max_ttl)
+        self.max_entries = max(1, int(max_entries))
+        self.max_meta_bytes = max(64 * 1024, int(max_meta_bytes))
+        self.max_cover_bytes = max(1024 * 1024, int(max_cover_mb) * 1024 * 1024)
+        self._lock = threading.RLock()
+        self._entries = OrderedDict()   # key -> dict(provider, kind, payload, size, expires_at)
+        self._meta_bytes = 0
+        self._covers = OrderedDict()    # url -> dict(data, provider, size, expires_at)
+        self._cover_bytes = 0
+        self.migration_result = migrate_legacy_persistent_cache(legacy_cache_dir) if legacy_cache_dir else None
 
-    @contextlib.contextmanager
-    def _conn(self):
-        self.root.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=5)
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
-
-    def _init_db(self):
+    def get(self, key, now=None):
+        now_ts = time.time() if now is None else float(now)
         with self._lock:
-            try:
-                with self._conn() as conn:
-                    conn.execute(
-                        'CREATE TABLE IF NOT EXISTS entries ('
-                        '  key TEXT PRIMARY KEY,'
-                        '  provider TEXT NOT NULL,'
-                        '  kind TEXT NOT NULL,'
-                        '  payload TEXT NOT NULL,'
-                        '  created_at REAL NOT NULL,'
-                        '  accessed_at REAL NOT NULL'
-                        ')'
-                    )
-                    conn.execute('CREATE INDEX IF NOT EXISTS idx_accessed ON entries(accessed_at)')
-                self.covers_dir.mkdir(parents=True, exist_ok=True)
-                self.available = True
-            except (sqlite3.Error, OSError):
-                try:
-                    if self.db_path.exists():
-                        bak = self.db_path.with_suffix('.db.corrupt')
-                        if bak.exists():
-                            bak.unlink()
-                        self.db_path.rename(bak)
-                    with self._conn() as conn:
-                        conn.execute(
-                            'CREATE TABLE IF NOT EXISTS entries ('
-                            '  key TEXT PRIMARY KEY,'
-                            '  provider TEXT NOT NULL,'
-                            '  kind TEXT NOT NULL,'
-                            '  payload TEXT NOT NULL,'
-                            '  created_at REAL NOT NULL,'
-                            '  accessed_at REAL NOT NULL'
-                            ')'
-                        )
-                    self.covers_dir.mkdir(parents=True, exist_ok=True)
-                    self.available = True
-                except (sqlite3.Error, OSError):
-                    self.available = False
-
-    def get(self, key):
-        if not self.available:
-            return None
-        now = time.time()
-        with self._lock:
-            try:
-                with self._conn() as conn:
-                    row = conn.execute('SELECT payload, created_at FROM entries WHERE key = ?', (key,)).fetchone()
-                    if not row:
-                        return None
-                    payload, created = row
-                    if now - created > self.ttl_seconds:
-                        conn.execute('DELETE FROM entries WHERE key = ?', (key,))
-                        return None
-                    conn.execute('UPDATE entries SET accessed_at = ? WHERE key = ?', (now, key))
-                    return json.loads(payload)
-            except (sqlite3.Error, OSError, ValueError):
+            item = self._entries.get(key)
+            if item is None:
                 return None
+            if now_ts >= item['expires_at']:
+                self._remove_entry_locked(key)
+                return None
+            self._entries.move_to_end(key)
+            return item['payload']
 
-    def set(self, key, provider, kind, value):
-        """Store a JSON-serializable payload. Callers must not pass credentials or transient errors."""
-        if not self.available or value is None:
-            return
-        now = time.time()
+    def set(self, key, provider, kind, value, headers=None, ttl_seconds=None, now=None):
+        """Store a JSON-serializable response in RAM if permitted by HTTP cache headers / provider rules."""
+        if value is None:
+            return False
+        now_ts = time.time() if now is None else float(now)
+        if ttl_seconds is not None:
+            ttl = max(0, min(int(ttl_seconds), self.max_ttl))
+        else:
+            ttl = compute_cache_ttl(headers, provider=provider, now=now_ts,
+                                    default_ttl=self.default_ttl, max_ttl=self.max_ttl)
+        if ttl <= 0:
+            return False
         try:
-            raw = json.dumps(value, ensure_ascii=False)
+            raw_size = len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
         except (TypeError, ValueError):
-            return
+            return False
+        if raw_size > self.max_meta_bytes:
+            return False
         with self._lock:
-            try:
-                with self._conn() as conn:
-                    conn.execute(
-                        'INSERT OR REPLACE INTO entries(key, provider, kind, payload, created_at, accessed_at) '
-                        'VALUES (?, ?, ?, ?, ?, ?)',
-                        (key, str(provider), str(kind), raw, now, now),
-                    )
-                    # Evict expired and oldest beyond max_entries
-                    conn.execute('DELETE FROM entries WHERE ? - created_at > ?', (now, self.ttl_seconds))
-                    cnt = conn.execute('SELECT COUNT(*) FROM entries').fetchone()[0]
-                    if cnt > self.max_entries:
-                        drop = cnt - self.max_entries
-                        conn.execute(
-                            'DELETE FROM entries WHERE key IN ('
-                            '  SELECT key FROM entries ORDER BY accessed_at ASC LIMIT ?'
-                            ')',
-                            (drop,),
-                        )
-            except (sqlite3.Error, OSError):
-                pass
+            self._purge_expired_locked(now_ts)
+            if key in self._entries:
+                self._remove_entry_locked(key)
+            self._entries[key] = {
+                'provider': str(provider),
+                'kind': str(kind),
+                'payload': value,
+                'size': raw_size,
+                'expires_at': now_ts + ttl,
+            }
+            self._meta_bytes += raw_size
+            while len(self._entries) > self.max_entries or self._meta_bytes > self.max_meta_bytes:
+                oldest = next(iter(self._entries))
+                self._remove_entry_locked(oldest)
+        return True
+
+    def _remove_entry_locked(self, key):
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self._meta_bytes = max(0, self._meta_bytes - old['size'])
+
+    def _remove_cover_locked(self, url_key):
+        old = self._covers.pop(url_key, None)
+        if old is not None:
+            self._cover_bytes = max(0, self._cover_bytes - old['size'])
+
+    def _purge_expired_locked(self, now_ts):
+        for k in [k for k, v in self._entries.items() if now_ts >= v['expires_at']]:
+            self._remove_entry_locked(k)
+        for k in [k for k, v in self._covers.items() if now_ts >= v['expires_at']]:
+            self._remove_cover_locked(k)
+
+    def purge_expired(self, now=None):
+        now_ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._purge_expired_locked(now_ts)
+
+    def purge_provider(self, provider):
+        prov = str(provider)
+        with self._lock:
+            for k in [k for k, v in self._entries.items() if v['provider'] == prov]:
+                self._remove_entry_locked(k)
+            for k in [k for k, v in self._covers.items() if v['provider'] == prov]:
+                self._remove_cover_locked(k)
 
     def invalidate(self, prefix=''):
-        if not self.available:
-            return
         with self._lock:
-            try:
-                with self._conn() as conn:
-                    if prefix:
-                        conn.execute('DELETE FROM entries WHERE key LIKE ?', (prefix + '%',))
-                    else:
-                        conn.execute('DELETE FROM entries')
-            except (sqlite3.Error, OSError):
-                pass
+            if not prefix:
+                self._entries.clear()
+                self._meta_bytes = 0
+            else:
+                for k in [k for k in self._entries if str(k).startswith(prefix)]:
+                    self._remove_entry_locked(k)
 
-    # ---- bounded cover image cache (stored only inside verified self.covers_dir)
-    def _cover_file(self, url_key):
-        h = hashlib.sha256(str(url_key).encode('utf-8')).hexdigest()
-        return self.covers_dir / f'{h}.img'
-
-    def get_cover(self, url_key):
-        p = self._cover_file(url_key)
-        try:
-            if not p.exists():
+    def get_cover(self, url_key, now=None):
+        now_ts = time.time() if now is None else float(now)
+        with self._lock:
+            item = self._covers.get(url_key)
+            if item is None:
                 return None
-            st = p.stat()
-            if time.time() - st.st_mtime > self.ttl_seconds:
-                p.unlink(missing_ok=True)
+            if now_ts >= item['expires_at']:
+                self._remove_cover_locked(url_key)
                 return None
-            os.utime(p, None)
-            return p.read_bytes()
-        except OSError:
-            return None
+            self._covers.move_to_end(url_key)
+            return item['data']
 
-    def put_cover(self, url_key, data):
+    def put_cover(self, url_key, data, provider='', headers=None, ttl_seconds=None, now=None):
         if not data or len(data) > self.max_cover_bytes:
-            return
-        try:
-            self.covers_dir.mkdir(parents=True, exist_ok=True)
-            p = self._cover_file(url_key)
-            tmp = p.with_suffix('.tmp')
-            tmp.write_bytes(data)
-            os.replace(tmp, p)
-            self._evict_covers()
-        except OSError:
-            pass
-
-    def _evict_covers(self):
-        try:
-            files = []
-            total = 0
-            for p in self.covers_dir.iterdir():
-                if p.is_file() and p.suffix == '.img' and p.resolve().parent == self.covers_dir.resolve():
-                    st = p.stat()
-                    files.append((st.st_mtime, st.st_size, p))
-                    total += st.st_size
-            if total <= self.max_cover_bytes:
-                return
-            files.sort(key=lambda x: x[0])  # oldest first
-            for _, sz, p in files:
-                if total <= self.max_cover_bytes:
-                    break
-                try:
-                    p.unlink()
-                    total -= sz
-                except OSError:
-                    pass
-        except OSError:
-            pass
+            return False
+        now_ts = time.time() if now is None else float(now)
+        if ttl_seconds is not None:
+            ttl = max(0, min(int(ttl_seconds), self.max_ttl))
+        else:
+            ttl = compute_cache_ttl(headers, provider=provider, now=now_ts,
+                                    default_ttl=self.default_ttl, max_ttl=self.max_ttl)
+        if ttl <= 0:
+            return False
+        sz = len(data)
+        with self._lock:
+            self._purge_expired_locked(now_ts)
+            if url_key in self._covers:
+                self._remove_cover_locked(url_key)
+            self._covers[url_key] = {
+                'data': data,
+                'provider': str(provider),
+                'size': sz,
+                'expires_at': now_ts + ttl,
+            }
+            self._cover_bytes += sz
+            while self._cover_bytes > self.max_cover_bytes and self._covers:
+                oldest = next(iter(self._covers))
+                self._remove_cover_locked(oldest)
+        return True
 
     def clear_all(self):
-        """Delete all metadata entries and cached cover images owned by this cache directory."""
-        self.invalidate('')
-        try:
-            if self.covers_dir.exists():
-                cd_real = self.covers_dir.resolve()
-                for p in list(self.covers_dir.iterdir()):
-                    if p.is_file() and p.suffix in ('.img', '.tmp') and p.resolve().parent == cd_real:
-                        p.unlink(missing_ok=True)
-        except OSError:
-            pass
+        with self._lock:
+            self._entries.clear()
+            self._meta_bytes = 0
+            self._covers.clear()
+            self._cover_bytes = 0
 
-    def stats(self):
-        meta_count, work_count, edition_count = 0, 0, 0
-        if self.available:
-            with self._lock:
-                try:
-                    with self._conn() as conn:
-                        meta_count = conn.execute('SELECT COUNT(*) FROM entries').fetchone()[0]
-                        work_count = conn.execute("SELECT COUNT(*) FROM entries WHERE kind='work'").fetchone()[0]
-                        edition_count = conn.execute("SELECT COUNT(*) FROM entries WHERE kind='edition'").fetchone()[0]
-                except (sqlite3.Error, OSError):
-                    pass
-        cover_count, cover_bytes = 0, 0
-        try:
-            if self.covers_dir.exists():
-                for p in self.covers_dir.iterdir():
-                    if p.is_file() and p.suffix == '.img':
-                        cover_count += 1
-                        cover_bytes += p.stat().st_size
-        except OSError:
-            pass
-        db_bytes = self.db_path.stat().st_size if self.db_path.exists() else 0
-        return {
-            'available': self.available,
-            'meta_entries': meta_count,
-            'work_entries': work_count,
-            'edition_entries': edition_count,
-            'db_bytes': db_bytes,
-            'cover_files': cover_count,
-            'cover_bytes': cover_bytes,
-            'cache_dir': str(self.root),
-        }
+    def stats(self, now=None):
+        now_ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._purge_expired_locked(now_ts)
+            work_n = sum(1 for v in self._entries.values() if v['kind'] == 'work')
+            ed_n = sum(1 for v in self._entries.values() if v['kind'] == 'edition')
+            return {
+                'storage': 'memory',
+                'meta_entries': len(self._entries),
+                'work_entries': work_n,
+                'edition_entries': ed_n,
+                'meta_bytes': self._meta_bytes,
+                'cover_files': len(self._covers),
+                'cover_bytes': self._cover_bytes,
+            }

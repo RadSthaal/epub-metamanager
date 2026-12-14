@@ -13,11 +13,11 @@ This document describes what data **EPUB MetaManager** processes locally, when o
 
 Network requests are sent **only** when you explicitly trigger an online action (such as *Suggest Genres*, *Fetch Metadata*, *Batch Metadata Lookup*, *Find Covers*, *Test Connection*, or opt-in automatic lookup in Settings).
 
-| Provider | Endpoints Contacted | Data Sent | Auth Required | Local Caching | Cover Downloads |
+| Provider | Endpoints Contacted | Data Sent | Auth Required | Session Caching (RAM Only) | Cover Downloads |
 |---|---|---|---|---|---|
-| **Open Library** | `https://openlibrary.org/search.json`, `https://openlibrary.org/isbn/...`, `https://openlibrary.org/works/...`, `https://covers.openlibrary.org/...` | Book ISBN, title, and/or author only | No | Yes (`metadata_cache.db`, configurable TTL) | Optional (user-initiated or configured cover policy) |
-| **Hardcover** | `https://api.hardcover.app/v1/graphql` + cover image HTTPS URLs returned by API | Book ISBN, title, and/or author only | Yes (personal API token) | Yes (`metadata_cache.db`, configurable TTL) | Optional |
-| **Google Books** | `https://www.googleapis.com/books/v1/volumes` + cover image HTTPS URLs returned by API | Book ISBN, title, and/or author only | Optional API key (recommended for quota) | Yes (`metadata_cache.db`, configurable TTL) | Optional |
+| **Open Library** | `https://openlibrary.org/search.json`, `https://openlibrary.org/isbn/...`, `https://openlibrary.org/works/...`, `https://covers.openlibrary.org/...` | Book ISBN, title, and/or author only | No | RAM-only session cache (RFC 9111 headers respected; discarded on exit) | Optional (user-initiated or configured cover policy) |
+| **Hardcover** | `https://api.hardcover.app/v1/graphql` + cover image HTTPS URLs returned by API | Book ISBN, title, and/or author only | Yes (personal API token) | RAM-only session cache, isolated per credential (RFC 9111 headers respected; discarded on exit) | Optional |
+| **Google Books** | `https://www.googleapis.com/books/v1/volumes` + cover image HTTPS URLs returned by API | Book ISBN, title, and/or author only | Optional API key (recommended for quota) | RAM-only session cache strictly gated by valid HTTP `Cache-Control` / `Expires` headers per Google APIs ToS §5(e); not cached when headers omit permission; discarded on exit | Optional |
 
 ### Optional Manual Update Check
 
@@ -44,8 +44,9 @@ In Standard Mode, files are stored in your OS per-user application data director
 - `settings.json` — Non-secret UI and application preferences.
 - `genres.json` — Local genre catalog, aliases, hierarchy, and favorites.
 - `credentials.enc` or `credentials.json` — API credentials (only if persisted; absent in Session Only mode).
-- `metadata_cache.db` and `covers/` — Cached online metadata responses and downloaded cover thumbnails (clearable in Settings).
 - `logs/app.log` — Rotating application log (max 1 MB × 3 backups; credentials automatically redacted).
+
+Provider metadata responses and temporary cover previews are held in RAM only for the current session and discarded when the application exits. Obsolete persistent cache files (`metadata_cache.db` and `covers/*.img`) from older pre-release versions are safely removed on startup after verifying they contain no unrelated data. Metadata already saved into EPUB or PDF files is not affected.
 
 ## Diagnostics
 

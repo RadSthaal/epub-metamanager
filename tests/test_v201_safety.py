@@ -132,7 +132,7 @@ def test_settings_validation_and_persistence(tmp_path):
     assert s['keep'] == {}
     assert s['geometry'] == DEFAULTS['geometry']
     assert s['theme'] == 'system'
-    assert s['cache_ttl_days'] == DEFAULTS['cache_ttl_days']
+    assert 'cache_ttl_days' not in s  # obsolete persistent-cache key ignored cleanly
     assert s['tree_col_widths']['title'] == 260
     assert s['tree_col_widths']['author'] == DEFAULTS['tree_col_widths']['author']
 

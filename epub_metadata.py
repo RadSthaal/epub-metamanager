@@ -889,8 +889,6 @@ DEFAULTS = {
     'rename_collision_policy': 'skip',        # 'skip', 'disambiguate', 'ask'
     'auto_next_after_save': False,
     'theme': 'system',                        # 'system', 'light', 'dark'
-    'cache_ttl_days': 30,
-    'cache_max_cover_mb': 100,
     'auto_select_parent_genres': False,
     'genre_display_mode': 'alphabetical',     # 'alphabetical', 'grouped'
     'title_sort_articles': {
@@ -954,12 +952,6 @@ def validate_settings(raw):
         m = _GEOM_RE.match(raw['geometry'].strip())
         if m and int(m.group(1)) >= 300 and int(m.group(2)) >= 200:
             s['geometry'] = raw['geometry'].strip()
-    if isinstance(raw.get('cache_ttl_days'), int) and not isinstance(raw.get('cache_ttl_days'), bool):
-        if 1 <= raw['cache_ttl_days'] <= 3650:
-            s['cache_ttl_days'] = raw['cache_ttl_days']
-    if isinstance(raw.get('cache_max_cover_mb'), int) and not isinstance(raw.get('cache_max_cover_mb'), bool):
-        if 5 <= raw['cache_max_cover_mb'] <= 2048:
-            s['cache_max_cover_mb'] = raw['cache_max_cover_mb']
     if isinstance(raw.get('pane_sash'), int) and not isinstance(raw.get('pane_sash'), bool) and 0 <= raw['pane_sash'] <= 4000:
         s['pane_sash'] = raw['pane_sash']
     if raw.get('sort_col') in (None, 'mod', 'fmt', 'title', 'author'):

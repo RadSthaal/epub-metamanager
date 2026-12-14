@@ -180,23 +180,58 @@ def test_cover_validation_security_and_dedupe(tmp_path):
     assert len(deduped) == 2 and any(c.width == 400 for c in deduped) and any(c.url == 'https://a/d.png' for c in deduped)
 
 
-# ---- Stage 3: Persistent cache, genre hierarchy, auto-rename on save
+# ---- Stage 3: RAM-only session cache, legacy disk migration, genre hierarchy, auto-rename on save
 def test_persistent_cache_ttl_eviction_and_corrupt_recovery(tmp_path):
+    import sqlite3
     cdir = tmp_path / 'cache'
-    cache = MetadataCache(cdir, ttl_days=1, max_entries=50, max_cover_mb=1)
-    cache.set('ol:work:1', 'openlibrary', 'work', {'title': 'A'})
-    assert cache.get('ol:work:1') == {'title': 'A'}
-    st = cache.stats()
-    assert st['work_entries'] == 1 and st['available']
+    cdir.mkdir()
+    # 1. Legacy obsolete metadata_cache.db (only 'entries' table) and covers/*.img are safely removed
+    legacy_db = cdir / 'metadata_cache.db'
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.execute('CREATE TABLE entries (key TEXT PRIMARY KEY, provider TEXT, kind TEXT, payload TEXT, created_at REAL, accessed_at REAL)')
+        conn.execute("INSERT INTO entries VALUES ('gb:old', 'googlebooks', 'search', '{}', 1, 1)")
+        conn.commit()
+    finally:
+        conn.close()
+    cov_dir = cdir / 'covers'
+    cov_dir.mkdir()
+    (cov_dir / 'old.img').write_bytes(b'oldcover')
+    # Unrelated files (e.g. settings/credentials/user notes) must NEVER be removed
+    keep_file = cdir / 'keep_user_file.txt'
+    keep_file.write_text('do not delete', encoding='utf-8')
 
-    # Corrupt DB recovers gracefully
-    (cdir / 'metadata_cache.db').write_bytes(b'not a sqlite file')
-    cache2 = MetadataCache(cdir)
-    assert cache2.available and cache2.get('ol:work:1') is None
-    cache2.set('k2', 'hardcover', 'edition', {'id': 2})
-    assert cache2.get('k2') == {'id': 2}
-    cache2.clear_all()
-    assert cache2.stats()['meta_entries'] == 0
+    cache = MetadataCache(cdir, max_entries=2, max_cover_mb=1)
+    assert not legacy_db.exists()
+    assert not cov_dir.exists()
+    assert keep_file.exists()
+
+    # 2. RAM-only storage + LRU eviction + TTL expiration (zero disk files created)
+    t0 = 1000.0
+    assert cache.set('ol:work:1', 'openlibrary', 'work', {'title': 'A'}, ttl_seconds=60, now=t0)
+    assert cache.set('ol:work:2', 'openlibrary', 'work', {'title': 'B'}, ttl_seconds=60, now=t0)
+    assert cache.set('ol:work:3', 'openlibrary', 'work', {'title': 'C'}, ttl_seconds=60, now=t0)
+    assert cache.get('ol:work:1', now=t0 + 1) is None  # evicted by max_entries=2
+    assert cache.get('ol:work:2', now=t0 + 1) == {'title': 'B'}
+    assert cache.get('ol:work:2', now=t0 + 61) is None  # expired
+    assert not legacy_db.exists()
+    st = cache.stats(now=t0 + 1)
+    assert st['storage'] == 'memory'
+
+    # 3. Unrelated SQLite DB with unknown tables is NEVER deleted
+    other_dir = tmp_path / 'other_cache'
+    other_dir.mkdir()
+    unrelated_db = other_dir / 'metadata_cache.db'
+    conn2 = sqlite3.connect(str(unrelated_db))
+    try:
+        conn2.execute('CREATE TABLE user_custom_data (id INTEGER PRIMARY KEY)')
+        conn2.commit()
+    finally:
+        conn2.close()
+    c2 = MetadataCache(other_dir)
+    assert unrelated_db.exists() and c2.migration_result['skipped_unrelated'] is True
+    c2.clear_all()
+    assert c2.stats()['meta_entries'] == 0
 
 
 def test_genre_hierarchy_cycles_ignored_and_bisac_normalization(tmp_path):
