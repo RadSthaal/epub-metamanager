@@ -1,4 +1,4 @@
 -r requirements.txt
-pytest>=8.0
+pytest>=9.2.0
 pip-audit>=2.7
 pyinstaller>=6.0
