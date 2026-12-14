@@ -101,7 +101,7 @@ No API keys are required for offline editing or **Open Library**. Built-in step-
 
 - **Open Library:** No account or API key required ([docs](https://openlibrary.org/developers/api)).
 - **Hardcover:** Create an account and copy your personal API token from `https://hardcover.app/account/api` ([docs](https://docs.hardcover.app/)).
-- **Google Books (optional):** Enable the Books API in Google Cloud Console, create an API key restricted to Books API, and paste it in *Settings → Providers* ([docs](https://developers.google.com/books/docs/v1/using)). Note that Google Books quotas are separate from Google AI / Gemini subscriptions.
+- **Google Books (optional):** Enable the Books API in Google Cloud Console, create an API key restricted to Books API, and paste it in *Settings → Providers* ([docs](https://developers.google.com/books/docs/v1/using)).
 
 See [docs/PROVIDER_TERMS.md](docs/PROVIDER_TERMS.md) for provider attribution, caching, and policy notes.
 
