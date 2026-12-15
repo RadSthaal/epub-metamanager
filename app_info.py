@@ -8,7 +8,7 @@ import re
 APP_NAME = 'EPUB MetaManager'
 APP_ID = 'epub-metamanager'
 APP_ARTIFACT_NAME = 'EPUB-MetaManager'
-APP_VERSION = '1.0.0-beta.1'
+APP_VERSION = '1.0.0-beta.2'
 APP_DESCRIPTION = 'Lightweight, offline-first cross-platform desktop editor for EPUB and PDF metadata.'
 CONFIG_DIR_NAME = 'EPUBMetaManager'
 LEGACY_CONFIG_DIR_NAMES = ('EPUBMetadataEditor', 'EPUBMetaManager')

@@ -11,25 +11,25 @@
 
 <p align="center">
   <a href="https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml"><img src="https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.1"><img src="https://img.shields.io/github/v/release/RadSthaal/epub-metamanager?include_prereleases&label=release" alt="Release"></a>
+  <a href="https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.2"><img src="https://img.shields.io/github/v/release/RadSthaal/epub-metamanager?include_prereleases&label=release" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
 ---
 
-## Download (`v1.0.0-beta.1`)
+## Download (`v1.0.0-beta.2`)
 
-Standalone portable archives are available on the [GitHub Release page](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.1) — no Python installation required:
+Standalone portable archives are available on the [GitHub Release page](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.2) — no Python installation required:
 
 | Platform | Package | Direct Download |
 |---|---|---|
-| **Windows (x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.1-Windows-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-Windows-x64.zip) |
-| **Linux (x64)** | Portable `.tar.gz` | [EPUB-MetaManager-1.0.0-beta.1-Linux-x64.tar.gz](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-Linux-x64.tar.gz) |
-| **macOS (Apple Silicon, arm64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.1-macOS-arm64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-macOS-arm64.zip) |
-| **macOS (Intel, x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.1-macOS-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/EPUB-MetaManager-1.0.0-beta.1-macOS-x64.zip) |
-| **Checksums** | SHA-256 | [SHA256SUMS.txt](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.1/SHA256SUMS.txt) |
+| **Windows (x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.2-Windows-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.2/EPUB-MetaManager-1.0.0-beta.2-Windows-x64.zip) |
+| **Linux (x64)** | Portable `.tar.gz` | [EPUB-MetaManager-1.0.0-beta.2-Linux-x64.tar.gz](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.2/EPUB-MetaManager-1.0.0-beta.2-Linux-x64.tar.gz) |
+| **macOS (Apple Silicon, arm64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.2-macOS-arm64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.2/EPUB-MetaManager-1.0.0-beta.2-macOS-arm64.zip) |
+| **macOS (Intel, x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-beta.2-macOS-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.2/EPUB-MetaManager-1.0.0-beta.2-macOS-x64.zip) |
+| **Checksums** | SHA-256 | [SHA256SUMS.txt](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-beta.2/SHA256SUMS.txt) |
 
-*Note: `v1.0.0-beta.1` is an unsigned beta prerelease. Windows SmartScreen or macOS Gatekeeper may display a warning on first launch (see [Installation & Running](#installation--running) below). Full interactive desktop verification has been completed on Windows; Linux and macOS packages have passed automated CI tests and packaged build checks.*
+*Note: `v1.0.0-beta.2` is an unsigned beta prerelease. Windows SmartScreen or macOS Gatekeeper may display a warning on first launch (see [Installation & Running](#installation--running) below). Full interactive desktop verification has been completed on Windows; Linux and macOS packages have passed automated CI tests and packaged build checks.*
 
 ---
 
@@ -97,12 +97,16 @@ Standalone portable archives are available on the [GitHub Release page](https://
 
 ## Testing and Verification
 
-- **Automated test suite:** 97 tests across 10 test modules (`pytest -v tests`) covering EPUB 2/3 and PDF round-trips, archive-entry integrity, atomic saves, backups, Content Cleanup, batch rules, credential encryption, RAM-only caching, safe renaming, and GUI layout/theme regressions.
-- **Cross-platform CI:** [GitHub Actions CI](https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml) runs the public suite (95 tests; 2 private-book integration tests skipped automatically) on Ubuntu, Windows, and macOS (Python 3.11 and 3.13) together with `pip-audit`.
-- **Real-world EPUB verification:** Tested locally and in independent headless Linux (Xvfb) verification against eight privately supplied EPUB 2 and EPUB 3 books on temporary copies without altering originals.
-- **Current verification scope:** Interactive desktop verification has been performed on Windows 11 x64. Linux x64 and macOS arm64/x64 standalone packages have passed automated CI builds and smoke checks, with full interactive desktop verification and CI EPUBCheck integration remaining pending.
+- **Automated test suite:** 107 tests across 11 modules (`pytest -v tests`) covering EPUB 2/3 and PDF round-trips, archive-entry content preservation, atomic saves, fault-injection file-safety tests (interrupted writes, `ENOSPC`, permission errors, corrupt/failed backup restores), Content Cleanup, batch rules, credential encryption, RAM-only caching, safe renaming, and GUI layout/theme regressions.
+- **Cross-platform CI:** [GitHub Actions CI](https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml) runs the public suite (105 tests; 2 optional local-fixture tests skipped when absent) on Ubuntu, Windows, and macOS (Python 3.11 and 3.13) with pinned dependency constraints (`requirements-constraints.txt`) and `pip-audit`.
+- **Real-world EPUB compatibility audit (W3C EPUBCheck `v5.4.0`):** Tested on temporary copies against 303 real-world EPUB files (302 DRM-free EPUB 2/3 files tested: 178 EPUB 2, 124 EPUB 3; 1 structurally invalid file missing `META-INF/container.xml` safely refused):
+  - **302/302** passed all checks across **604** metadata editing operations (**604/604** round-trips) and **299/299** cover replacements.
+  - **0** newly introduced EPUBCheck errors or warnings (some original files contained pre-existing validation issues; none were introduced by editing).
+  - **302/302** preserved unrelated archive-entry contents and `mimetype` rules; **302/302** backups restored byte-for-byte; **303/303** original files verified unchanged via SHA-256.
+  - Note: Unmodified archive entries retain their original uncompressed content byte-for-byte while the outer ZIP container is rewritten atomically on save.
+- **Current verification scope:** Full interactive desktop verification has been completed on Windows x64. Linux x64 and macOS `arm64`/`x64` standalone packages have passed automated CI builds and packaged binary smoke tests, with full native interactive desktop verification and CI EPUBCheck integration remaining planned.
 
-See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the detailed verification matrix, anonymized test-book profiles, and known limitations, and [ROADMAP.md](ROADMAP.md) for potential future improvements.
+See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix, audit methodology, reproduction instructions, and known limitations, and [ROADMAP.md](ROADMAP.md) for potential future improvements.
 
 ---
 
@@ -120,7 +124,7 @@ See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for the feasibility analysi
 ## Installation & Running
 
 ### Prebuilt Standalone Packages (Portable Archives)
-Download the archive for your platform from the [v1.0.0-beta.1 release](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.1), verify its SHA-256 checksum against `SHA256SUMS.txt`, extract, and run:
+Download the archive for your platform from the [v1.0.0-beta.2 release](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.2), verify its SHA-256 checksum against `SHA256SUMS.txt`, extract, and run:
 - **Windows (x64, `.zip`):** Extract and run `EPUB MetaManager.exe`. *(Unsigned beta build: Windows SmartScreen may show "Windows protected your PC" on first launch — click **More info → Run anyway**.)*
 - **Linux (x64, `.tar.gz`):** Extract and run `./EPUB MetaManager`. *(Optional local AppImage build script in `packaging/build_linux.sh`.)*
 - **macOS (Apple Silicon `arm64` / Intel `x64`, `.zip`):** Extract and move `EPUB MetaManager.app` to Applications. *(Unsigned/unnotarized beta build: macOS Gatekeeper may block double-click on first launch — right-click → **Open**, or allow in **System Settings → Privacy & Security**; optional local DMG script in `packaging/build_macos.sh`.)*

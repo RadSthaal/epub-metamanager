@@ -142,7 +142,16 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
             "messages": [],
             "id_counts": {},
         }
-    data = json.loads(json_out.read_text(encoding="utf-8", errors="replace"))
+    try:
+        data = json.loads(json_out.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"EPUBCheck produced malformed JSON output: {exc}",
+            "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
+            "messages": [],
+            "id_counts": {},
+        }
     counts = {"FATAL": 0, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0}
     id_counts: dict[str, int] = collections.Counter()
     messages = []

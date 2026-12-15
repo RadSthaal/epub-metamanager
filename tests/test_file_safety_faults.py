@@ -405,9 +405,18 @@ def test_save_succeeds_when_original_opf_has_duplicate_subjects_or_creators(tmp_
         z.writestr("OEBPS/ch1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
 
     book = em.Book(p)
-    book.fields["tags"] = list(book.fields["tags"]) + ["Thriller"]
-    book.fields["authors"] = list(book.fields["authors"]) + ["Second Author"]
-    assert book.save(backup=True)
+    # Editing only an unrelated field (title) must preserve untouched duplicate authors/subjects
+    book.fields["title"] = "Dup Meta Renamed"
+    assert book.save(backup=False)
+    reopened_title_only = em.Book(p)
+    assert reopened_title_only.fields["title"] == "Dup Meta Renamed"
+    assert reopened_title_only.fields["authors"] == ["Same Author", "Same Author"]
+    assert reopened_title_only.fields["tags"] == ["Fiction", "Fiction", "Mystery"]
+
+    # Editing tags/authors intentionally deduplicates only those edited fields
+    reopened_title_only.fields["tags"] = list(reopened_title_only.fields["tags"]) + ["Thriller"]
+    reopened_title_only.fields["authors"] = list(reopened_title_only.fields["authors"]) + ["Second Author"]
+    assert reopened_title_only.save(backup=True)
 
     reopened = em.Book(p)
     assert reopened.fields["tags"] == ["Fiction", "Mystery", "Thriller"]
