@@ -276,3 +276,140 @@ def test_partial_batch_operation_failures_report_errors_and_preserve_undo(tmp_pa
     # Undo restores in-memory staged state cleanly
     batch.undo(snap)
     assert "BatchSafeTag" not in b2.fields["tags"]
+
+
+def test_restore_backup_allows_structurally_valid_epub_missing_dc_language_and_uid(tmp_path):
+    """Real-world EPUBs lacking dc:language or unique-identifier must still restore cleanly from .bak."""
+    p = tmp_path / "missing_lang.epub"
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        '</rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:title>No Lang Original</dc:title>'
+        '<dc:creator>Author</dc:creator>'
+        '</metadata>'
+        '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    ch1 = '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>C</title></head><body><p>Hi</p></body></html>'
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/ch1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
+
+    orig_sha = _sha256(p)
+    # Full spec validation still flags the missing metadata
+    assert not em.validate_epub(p)["ok"]
+    assert em.validate_epub(p, structural_only=True)["ok"]
+
+    book = em.Book(p)
+    book.fields["title"] = "Edited Title"
+    assert book.save(backup=True)
+
+    bak = tmp_path / "missing_lang.epub.bak"
+    assert bak.is_file()
+    em.restore_backup(p, bak)
+    assert _sha256(p) == orig_sha
+
+
+def test_cover_replacement_fixes_mismatched_png_href_with_jpeg_media_type(tmp_path):
+    """If an EPUB declares href='images/cover.png' with media-type='image/jpeg', replacement must write PNG bytes and fix media-type."""
+    import io
+    from PIL import Image
+
+    p = tmp_path / "mismatched_cover.epub"
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        '</rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb</dc:identifier>'
+        '<dc:title>Mismatched Cover</dc:title><dc:language>en</dc:language>'
+        '<meta name="cover" content="cover-image"/>'
+        '</metadata>'
+        '<manifest>'
+        '<item id="cover-image" href="images/cover.png" media-type="image/jpeg"/>'
+        '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    buf_orig = io.BytesIO()
+    Image.new("RGB", (60, 90), (200, 50, 50)).save(buf_orig, format="JPEG")
+    ch1 = '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>C</title></head><body><p>Hi</p></body></html>'
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/images/cover.png", buf_orig.getvalue(), compress_type=zipfile.ZIP_STORED)
+        z.writestr("OEBPS/ch1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
+
+    buf_new = io.BytesIO()
+    Image.new("RGBA", (80, 120), (20, 120, 200, 255)).save(buf_new, format="PNG")
+    book = em.Book(p)
+    book.set_cover(buf_new.getvalue())
+    assert book.save(backup=False)
+
+    reopened = em.Book(p)
+    assert reopened.cover_path.endswith(".png")
+    assert Image.open(io.BytesIO(reopened.cover_bytes())).format == "PNG"
+    with zipfile.ZipFile(p, "r") as z:
+        opf_after = em.Opf(z.read(reopened.opf_name))
+        assert opf_after.cover_item().get("media-type") == "image/png"
+
+
+def test_save_succeeds_when_original_opf_has_duplicate_subjects_or_creators(tmp_path):
+    """Real-world EPUBs with duplicate dc:subject or dc:creator elements must save and deduplicate cleanly."""
+    p = tmp_path / "dup_meta.epub"
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        '</rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:cccccccc-cccc-4ccc-8ccc-cccccccccccc</dc:identifier>'
+        '<dc:title>Dup Meta</dc:title>'
+        '<dc:creator>Same Author</dc:creator>'
+        '<dc:creator>Same Author</dc:creator>'
+        '<dc:language>en</dc:language>'
+        '<dc:subject>Fiction</dc:subject>'
+        '<dc:subject>Fiction</dc:subject>'
+        '<dc:subject>Mystery</dc:subject>'
+        '</metadata>'
+        '<manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    ch1 = '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>C</title></head><body><p>Hi</p></body></html>'
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/ch1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
+
+    book = em.Book(p)
+    book.fields["tags"] = list(book.fields["tags"]) + ["Thriller"]
+    book.fields["authors"] = list(book.fields["authors"]) + ["Second Author"]
+    assert book.save(backup=True)
+
+    reopened = em.Book(p)
+    assert reopened.fields["tags"] == ["Fiction", "Mystery", "Thriller"]
+    assert reopened.fields["authors"] == ["Same Author", "Second Author"]
+

@@ -559,7 +559,7 @@ def find_documents(folder, recursive=True, extensions=SUPPORTED_EXTENSIONS):
     return sorted(p for p in it if p.is_file() and p.suffix.lower() in exts)
 
 
-def validate_document(path):
+def validate_document(path, structural_only=False):
     """Validate an EPUB or PDF file (including .bak/.tmp backup copies via PDF header detection)."""
     p = Path(path)
     if p.suffix.lower() == '.pdf':
@@ -571,4 +571,4 @@ def validate_document(path):
                     return validate_pdf(p)
         except OSError:
             pass
-    return validate_epub(p)
+    return validate_epub(p, structural_only=structural_only)

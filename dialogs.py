@@ -1144,7 +1144,10 @@ def open_restore_backup(app, book=None):
         ):
             return
         try:
-            pre = restore_backup(b.path, info['path'], validator=documents.validate_document)
+            pre = restore_backup(
+                b.path, info['path'],
+                validator=lambda p: documents.validate_document(p, structural_only=True),
+            )
             reloaded = documents.open_document(b.path)
             app.replace_loaded_book(b, reloaded)
             app.status_var.set(f'Restored backup {info["name"]}')

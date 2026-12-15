@@ -558,15 +558,24 @@ class Book:
 
     @staticmethod
     def _target_cover_format(opf):
-        """Return 'JPEG' or 'PNG' if an existing cover resource has a known target format, else None."""
+        """Return 'JPEG' or 'PNG' if an existing cover resource has a known target format, else None.
+
+        Checks the filename extension first so a manifest item with a mismatched media-type
+        (e.g. href="cover.png" with media-type="image/jpeg") is encoded to match its extension
+        and has its media-type corrected on save.
+        """
         it = opf.cover_item()
         if it is None:
             return None
         href = (it.get('href') or '').lower()
-        mt = (it.get('media-type') or '').lower()
-        if href.endswith(('.jpg', '.jpeg')) or mt == 'image/jpeg':
+        if href.endswith(('.jpg', '.jpeg')):
             return 'JPEG'
-        if href.endswith('.png') or mt == 'image/png':
+        if href.endswith('.png'):
+            return 'PNG'
+        mt = (it.get('media-type') or '').lower()
+        if mt == 'image/jpeg':
+            return 'JPEG'
+        if mt == 'image/png':
             return 'PNG'
         return None
 
@@ -650,8 +659,10 @@ class Book:
                 new_opf = opf.tobytes()
                 back, _ = Opf(new_opf).read()
                 for k in KEYS:
-                    if self.fields[k] != self.orig[k] and back[k] != self.fields[k]:
-                        raise EpubError(f'Verification failed for "{k}"; file not modified')
+                    if self.fields[k] != self.orig[k]:
+                        expected = list(dict.fromkeys(self.fields[k])) if k in LISTS else self.fields[k]
+                        if back[k] != expected:
+                            raise EpubError(f'Verification failed for "{k}"; file not modified')
                 fd, tmp = tempfile.mkstemp(suffix='.tmp', prefix='.epubedit-', dir=self.path.parent)
                 os.close(fd)
                 self._write_zip(z, tmp, new_opf, cover_name, cover_data)
@@ -748,8 +759,12 @@ def strip_html(text):
     return re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
 
 
-def validate_epub(path):
+def validate_epub(path, structural_only=False):
     """Lightweight built-in EPUB structural check (not a substitute for full EPUBCheck).
+
+    When structural_only=True (used during backup restoration), verifies ZIP, container,
+    and OPF XML integrity without rejecting real-world EPUBs for pre-existing metadata
+    omissions such as a missing dc:language or unique-identifier.
 
     Returns {'ok': bool, 'errors': [...], 'warnings': [...], 'version': str}.
     """
@@ -806,12 +821,13 @@ def validate_epub(path):
         except Exception as e:
             errors.append(f'Invalid OPF XML: {e}')
             return {'ok': False, 'errors': errors, 'warnings': warnings, 'version': version}
-        if not fields['title']:
-            errors.append('Missing required dc:title')
-        if not fields['language']:
-            errors.append('Missing required dc:language')
-        if not info['primary']:
-            errors.append('Missing primary identifier referenced by unique-identifier')
+        if not structural_only:
+            if not fields['title']:
+                errors.append('Missing required dc:title')
+            if not fields['language']:
+                errors.append('Missing required dc:language')
+            if not info['primary']:
+                errors.append('Missing primary identifier referenced by unique-identifier')
         if opf.v3 and not info['modified']:
             warnings.append('EPUB 3 OPF missing dcterms:modified timestamp')
         man = opf.manifest()
@@ -1075,7 +1091,7 @@ def restore_backup(target_path, backup_path, validator=None):
     backup = Path(backup_path).resolve()
     if not backup.is_file():
         raise EpubError(f'Backup file not found: {backup.name}')
-    val_fn = validator or validate_epub
+    val_fn = validator or (lambda p: validate_epub(p, structural_only=True))
     res = val_fn(backup)
     if not res.get('ok'):
         errs = '; '.join(res.get('errors') or ['validation failed'])

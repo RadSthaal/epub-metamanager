@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Reusable local EPUBCheck compatibility test runner for EPUB MetaManager.
+"""Reusable local EPUBCheck compatibility and integrity test runner for EPUB MetaManager.
 
 Validates a directory of EPUB files (recursively) using official W3C EPUBCheck
-before and after EPUB MetaManager metadata edits, verifying:
+before and after individual and combined EPUB MetaManager metadata edits, verifying:
 - Read-only handling of originals (SHA-256 verified before and after)
-- Safe handling of DRM-protected / unsupported files without bypassing protection
-- EPUBCheck validation before and after editing (detecting newly introduced
-  FATAL, ERROR, and WARNING diagnostics)
-- Metadata round-trip persistence and unknown-metadata preservation
-- Byte-for-byte archive-entry content preservation for all non-OPF entries
+- Safe refusal of DRM-protected / unsupported files without bypassing protection
+- Pre-edit and post-edit EPUBCheck JSON validation (detecting newly introduced
+  FATAL, ERROR, and WARNING diagnostics separately from pre-existing issues)
+- Pass 1 (individual title + tag edit) and Pass 2 (combined multi-author,
+  series/series_index, publisher, description, and cover replacement where supported)
+- Byte-for-byte archive-entry content preservation for all unrelated archive entries
   and EPUB mimetype storage rules
-- Backup creation and restoration via epub_metadata.restore_backup()
+- Backup creation and byte-for-byte restoration via epub_metadata.restore_backup()
 - EPUB 2 and EPUB 3 breakdown
+- Parallel execution (--workers) and incremental JSONL checkpointing (--resume)
 
-Outputs two separate reports into --output-dir (default: .epubcheck_reports/<ts>/):
-1. anonymized_summary.json & anonymized_summary.md (safe to share; no filenames,
+Outputs two separate report sets into --output-dir (default: .epubcheck_reports/<ts>/):
+1. anonymized_summary.json & anonymized_summary.md (safe to share; zero filenames,
    paths, titles, authors, or ISBNs)
-2. private_failures.json & private_failures.md (local-only; contains full paths
-   and diagnostic details for failures/regressions/unsupported files)
+2. private_failures.json & private_failures.md (local-only; full paths and
+   diagnostic details for failures, regressions, and skipped/DRM files)
 
 EPUBCheck and Java are development/testing tools only; they are NOT runtime
 dependencies of EPUB MetaManager.
@@ -27,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import datetime
 import hashlib
+import io
 import json
 import os
 import platform
@@ -36,10 +40,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import traceback
 import zipfile
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -51,6 +59,18 @@ import epub_metadata as em  # noqa: E402
 DEFAULT_JAR_CANDIDATES = [
     REPO_ROOT / ".tools" / "epubcheck" / "epubcheck-5.4.0" / "epubcheck.jar",
 ]
+
+_SYNTH_COVER_BYTES: bytes | None = None
+
+
+def synthetic_cover_png() -> bytes:
+    global _SYNTH_COVER_BYTES
+    if _SYNTH_COVER_BYTES is None:
+        im = Image.new("RGBA", (180, 270), (42, 118, 188, 220))
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        _SYNTH_COVER_BYTES = buf.getvalue()
+    return _SYNTH_COVER_BYTES
 
 
 def discover_epubcheck_jar(explicit: str | None) -> Path:
@@ -173,7 +193,7 @@ def diff_epubcheck_regressions(before: dict[str, Any], after: dict[str, Any]) ->
     return regressions
 
 
-def non_opf_entry_hashes(epub_path: Path, opf_name: str) -> tuple[dict[str, str], bool]:
+def archive_entry_hashes(epub_path: Path, exclude: set[str]) -> tuple[dict[str, str], bool]:
     with zipfile.ZipFile(epub_path, "r") as z:
         infos = z.infolist()
         mimetype_ok = bool(
@@ -183,12 +203,13 @@ def non_opf_entry_hashes(epub_path: Path, opf_name: str) -> tuple[dict[str, str]
         )
         hashes = {}
         for info in infos:
-            if info.filename != opf_name:
+            if info.filename not in exclude:
                 hashes[info.filename] = hashlib.sha256(z.read(info.filename)).hexdigest()
     return hashes, mimetype_ok
 
 
 def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    t0 = time.monotonic()
     book_id = f"Book-{index:04d}"
     orig_size = orig_path.stat().st_size
     orig_sha_before = sha256_file(orig_path)
@@ -199,18 +220,26 @@ def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tu
         "epub_version": "unknown",
         "zip_entries": 0,
         "status": "unknown",
+        "edit_ops": 0,
         "pre_epubcheck": {},
         "post_epubcheck": {},
+        "pre_id_counts": {},
         "new_regressions": [],
-        "roundtrip_ok": False,
+        "pass1_roundtrip_ok": False,
+        "pass2_roundtrip_ok": False,
+        "cover_tested": False,
+        "cover_ok": True,
         "archive_hashes_ok": False,
         "mimetype_ok": False,
-        "backup_restore_ok": False,
+        "backup_created": False,
+        "backup_restore_exact_ok": False,
         "original_unchanged": False,
+        "elapsed_s": 0.0,
     }
     private_detail: dict[str, Any] = {
         "book_id": book_id,
         "source_path": str(orig_path),
+        "status": "unknown",
         "issues": [],
     }
 
@@ -219,17 +248,19 @@ def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tu
         work_copy = tmp / f"work_{index:04d}.epub"
         shutil.copy2(orig_path, work_copy)
 
-        # 1. Inspect archive entry count
+        # 1. Inspect ZIP archive
         try:
             with zipfile.ZipFile(work_copy, "r") as z:
                 anon["zip_entries"] = len(z.namelist())
         except Exception as exc:
             anon["status"] = "unsupported_or_invalid"
+            private_detail["status"] = anon["status"]
             private_detail["issues"].append(f"Invalid ZIP archive: {exc}")
             anon["original_unchanged"] = sha256_file(orig_path) == orig_sha_before
+            anon["elapsed_s"] = round(time.monotonic() - t0, 2)
             return anon, private_detail
 
-        # 2. Load via EPUB MetaManager (must refuse DRM/encrypted cleanly without bypassing)
+        # 2. Load via EPUB MetaManager (refuse DRM/encrypted cleanly without bypassing)
         try:
             book = em.Book(work_copy)
         except em.EpubError as exc:
@@ -239,79 +270,165 @@ def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tu
                 anon["status"] = "drm_refused"
             else:
                 anon["status"] = "unsupported_or_invalid"
+            private_detail["status"] = anon["status"]
             private_detail["issues"].append(f"Book load refused ({anon['status']}): {msg}")
             anon["original_unchanged"] = sha256_file(orig_path) == orig_sha_before
+            anon["elapsed_s"] = round(time.monotonic() - t0, 2)
             return anon, private_detail
         except Exception as exc:
             anon["status"] = "load_error"
+            private_detail["status"] = anon["status"]
             private_detail["issues"].append(f"Unexpected load exception: {exc}\n{traceback.format_exc()}")
             anon["original_unchanged"] = sha256_file(orig_path) == orig_sha_before
+            anon["elapsed_s"] = round(time.monotonic() - t0, 2)
             return anon, private_detail
 
         anon["epub_version"] = str(book.version or "unknown")
         orig_title = book.fields.get("title", "")
-        orig_tags = list(book.fields.get("tags", []))
         orig_authors = list(book.fields.get("authors", []))
         orig_unknown_count = len(book.unknown)
+        orig_opf = book.opf_name
+        orig_cover_path = book.cover_path
 
         # 3. Pre-edit EPUBCheck
         pre_ec = run_epubcheck_json(jar, work_copy, tmp / "pre.json", timeout)
         anon["pre_epubcheck"] = pre_ec["counts"]
+        anon["pre_id_counts"] = pre_ec.get("id_counts", {})
         if not pre_ec["ok"]:
             private_detail["issues"].append(f"Pre-edit EPUBCheck failure: {pre_ec.get('error')}")
 
-        # 4. Snapshot non-OPF archive entry hashes
+        # 4. Snapshot all non-OPF archive entry hashes
         try:
-            before_hashes, _ = non_opf_entry_hashes(work_copy, book.opf_name)
+            before_non_opf, _ = archive_entry_hashes(work_copy, {orig_opf})
         except Exception as exc:
             anon["status"] = "error"
+            private_detail["status"] = anon["status"]
             private_detail["issues"].append(f"Hash snapshot failed: {exc}")
             anon["original_unchanged"] = sha256_file(orig_path) == orig_sha_before
+            anon["elapsed_s"] = round(time.monotonic() - t0, 2)
             return anon, private_detail
 
-        # 5. Apply reversible metadata edit and save with backup
-        test_title = (orig_title + " [CompatTest]").strip()
-        test_tag = "EPUBCheckCompatTestTag"
+        # 5. Pass 1 — Individual metadata edit (title + subject tag) with backup=True
+        test_title = (orig_title + " [Audit]").strip()
+        test_tag = "CompatAuditTag"
         book.fields["title"] = test_title
         if test_tag not in book.fields["tags"]:
             book.fields["tags"] = list(book.fields["tags"]) + [test_tag]
+        anon["edit_ops"] += 1
         try:
-            saved = book.save(backup=True)
-            if not saved:
-                raise RuntimeError("Book.save(backup=True) returned False despite staged edits")
+            saved1 = book.save(backup=True)
+            if not saved1:
+                raise RuntimeError("Pass 1 Book.save(backup=True) returned False")
         except Exception as exc:
             anon["status"] = "save_error"
-            private_detail["issues"].append(f"Save failed: {exc}\n{traceback.format_exc()}")
+            private_detail["status"] = anon["status"]
+            private_detail["issues"].append(f"Pass 1 save failed: {exc}\n{traceback.format_exc()}")
             anon["original_unchanged"] = sha256_file(orig_path) == orig_sha_before
+            anon["elapsed_s"] = round(time.monotonic() - t0, 2)
             return anon, private_detail
 
-        # 6. Verify round-trip metadata & archive hashes
         try:
-            reopened = em.Book(work_copy)
-            rt_ok = (
-                reopened.fields.get("title") == test_title
-                and test_tag in reopened.fields.get("tags", [])
-                and list(reopened.fields.get("authors", [])) == orig_authors
-                and len(reopened.unknown) == orig_unknown_count
+            reopened1 = em.Book(work_copy)
+            p1_rt = (
+                reopened1.fields.get("title") == test_title
+                and test_tag in reopened1.fields.get("tags", [])
+                and list(reopened1.fields.get("authors", [])) == orig_authors
+                and len(reopened1.unknown) == orig_unknown_count
             )
-            anon["roundtrip_ok"] = rt_ok
-            if not rt_ok:
-                private_detail["issues"].append("Metadata round-trip verification mismatch after save/reopen")
-
-            after_hashes, mimetype_ok = non_opf_entry_hashes(work_copy, reopened.opf_name)
-            anon["mimetype_ok"] = mimetype_ok
-            anon["archive_hashes_ok"] = before_hashes == after_hashes
-            if not mimetype_ok:
-                private_detail["issues"].append("Post-save EPUB mimetype entry is missing, not first, or compressed")
-            if before_hashes != after_hashes:
-                changed = sorted(set(before_hashes) ^ set(after_hashes)) + sorted(
-                    k for k in before_hashes if k in after_hashes and before_hashes[k] != after_hashes[k]
+            anon["pass1_roundtrip_ok"] = p1_rt
+            if not p1_rt:
+                private_detail["issues"].append("Pass 1 metadata round-trip mismatch")
+            after1_hashes, mime1_ok = archive_entry_hashes(work_copy, {reopened1.opf_name})
+            if not mime1_ok:
+                private_detail["issues"].append("Pass 1 post-save mimetype missing, not first, or compressed")
+            if before_non_opf != after1_hashes:
+                changed = sorted(set(before_non_opf) ^ set(after1_hashes)) + sorted(
+                    k for k in before_non_opf if k in after1_hashes and before_non_opf[k] != after1_hashes[k]
                 )
-                private_detail["issues"].append(f"Non-OPF archive entries modified: {changed[:10]}")
+                private_detail["issues"].append(f"Pass 1 non-OPF archive entries modified: {changed[:10]}")
         except Exception as exc:
-            private_detail["issues"].append(f"Reopen/hash check failed: {exc}\n{traceback.format_exc()}")
+            private_detail["issues"].append(f"Pass 1 reopen/hash check failed: {exc}\n{traceback.format_exc()}")
+            reopened1 = None
 
-        # 7. Post-edit EPUBCheck & regression diff
+        # 6. Pass 2 — Combined edit (multiple authors, series/index, publisher, description, + cover replacement if present)
+        p2_hashes_ok = False
+        p2_mime_ok = False
+        if reopened1 is not None:
+            co_author = "Audit, Co-Author"
+            new_authors = list(reopened1.fields.get("authors", [])) + [co_author]
+            reopened1.fields["authors"] = new_authors
+            reopened1.fields["series"] = "Compat Audit Series"
+            reopened1.fields["series_index"] = "2"
+            reopened1.fields["publisher"] = "Compat Audit Press"
+            reopened1.fields["description"] = "Combined metadata compatibility audit description."
+
+            exclude_after_p2 = {reopened1.opf_name}
+            cover_replaced = False
+            if reopened1.cover_path:
+                anon["cover_tested"] = True
+                try:
+                    reopened1.set_cover(synthetic_cover_png())
+                    cover_replaced = True
+                    exclude_after_p2.add(reopened1.cover_path)
+                except Exception as exc:
+                    anon["cover_ok"] = False
+                    private_detail["issues"].append(f"Cover set_cover failed: {exc}")
+
+            anon["edit_ops"] += 1
+            try:
+                saved2 = reopened1.save(backup=False)
+                if not saved2:
+                    raise RuntimeError("Pass 2 Book.save(backup=False) returned False")
+                reopened2 = em.Book(work_copy)
+                if reopened2.cover_path and cover_replaced:
+                    exclude_after_p2.add(reopened2.cover_path)
+                p2_rt = (
+                    reopened2.fields.get("title") == test_title
+                    and test_tag in reopened2.fields.get("tags", [])
+                    and co_author in reopened2.fields.get("authors", [])
+                    and len(reopened2.fields.get("authors", [])) == len(list(dict.fromkeys(new_authors)))
+                    and reopened2.fields.get("series") == "Compat Audit Series"
+                    and reopened2.fields.get("series_index") == "2"
+                    and reopened2.fields.get("publisher") == "Compat Audit Press"
+                    and "compatibility audit" in reopened2.fields.get("description", "").lower()
+                    and len(reopened2.unknown) == orig_unknown_count
+                )
+                anon["pass2_roundtrip_ok"] = p2_rt
+                if not p2_rt:
+                    private_detail["issues"].append("Pass 2 combined metadata round-trip mismatch")
+
+                if cover_replaced:
+                    cov_bytes = reopened2.cover_bytes()
+                    if not cov_bytes:
+                        anon["cover_ok"] = False
+                        private_detail["issues"].append("Replaced cover bytes empty after reopen")
+                    else:
+                        cov_fmt = Image.open(io.BytesIO(cov_bytes)).format
+                        ext = Path(reopened2.cover_path or "").suffix.lower()
+                        if ext in (".jpg", ".jpeg") and cov_fmt != "JPEG":
+                            anon["cover_ok"] = False
+                            private_detail["issues"].append(f"Cover format mismatch: ext={ext}, bytes={cov_fmt}")
+                        elif ext == ".png" and cov_fmt != "PNG":
+                            anon["cover_ok"] = False
+                            private_detail["issues"].append(f"Cover format mismatch: ext={ext}, bytes={cov_fmt}")
+
+                before_unrelated = {k: v for k, v in before_non_opf.items() if k not in exclude_after_p2}
+                after2_unrelated, p2_mime_ok = archive_entry_hashes(work_copy, exclude_after_p2)
+                p2_hashes_ok = before_unrelated == after2_unrelated
+                if not p2_mime_ok:
+                    private_detail["issues"].append("Pass 2 post-save mimetype missing, not first, or compressed")
+                if not p2_hashes_ok:
+                    changed = sorted(set(before_unrelated) ^ set(after2_unrelated)) + sorted(
+                        k for k in before_unrelated if k in after2_unrelated and before_unrelated[k] != after2_unrelated[k]
+                    )
+                    private_detail["issues"].append(f"Pass 2 unrelated archive entries modified: {changed[:10]}")
+            except Exception as exc:
+                private_detail["issues"].append(f"Pass 2 save/reopen failed: {exc}\n{traceback.format_exc()}")
+
+        anon["archive_hashes_ok"] = p2_hashes_ok
+        anon["mimetype_ok"] = p2_mime_ok
+
+        # 7. Post-edit EPUBCheck (after Pass 1 + Pass 2) & regression diff
         post_ec = run_epubcheck_json(jar, work_copy, tmp / "post.json", timeout)
         anon["post_epubcheck"] = post_ec["counts"]
         if not post_ec["ok"]:
@@ -327,24 +444,22 @@ def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tu
                 + ", ".join(f"{r['severity']}:{r['id']}(+{r['delta']})" for r in regressions)
             )
 
-        # 8. Backup creation & restoration check
+        # 8. Backup creation & byte-for-byte restoration verification
         try:
             backups = em.list_backups(work_copy)
             if not backups:
                 private_detail["issues"].append("No .bak backup found after save(backup=True)")
             else:
+                anon["backup_created"] = True
                 em.restore_backup(work_copy, backups[0]["path"])
-                restored = em.Book(work_copy)
-                restored_hashes, restored_mime_ok = non_opf_entry_hashes(work_copy, restored.opf_name)
-                bak_ok = (
-                    restored.fields.get("title") == orig_title
-                    and list(restored.fields.get("tags", [])) == orig_tags
-                    and restored_hashes == before_hashes
-                    and restored_mime_ok
-                )
-                anon["backup_restore_ok"] = bak_ok
-                if not bak_ok:
-                    private_detail["issues"].append("Backup restoration did not match pre-edit metadata/hashes")
+                restored_sha = sha256_file(work_copy)
+                pre_restore_exists = any(".pre-restore.bak" in b["name"] for b in em.list_backups(work_copy))
+                exact_ok = (restored_sha == orig_sha_before) and pre_restore_exists
+                anon["backup_restore_exact_ok"] = exact_ok
+                if not exact_ok:
+                    private_detail["issues"].append(
+                        f"Backup restoration mismatch (exact_sha={restored_sha == orig_sha_before}, pre_restore_bak={pre_restore_exists})"
+                    )
         except Exception as exc:
             private_detail["issues"].append(f"Backup restoration failed: {exc}\n{traceback.format_exc()}")
 
@@ -355,17 +470,33 @@ def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tu
         private_detail["issues"].append("CRITICAL: Original file SHA-256 changed!")
 
     all_ok = (
-        anon["roundtrip_ok"]
+        anon["pass1_roundtrip_ok"]
+        and anon["pass2_roundtrip_ok"]
+        and anon["cover_ok"]
         and anon["archive_hashes_ok"]
         and anon["mimetype_ok"]
-        and anon["backup_restore_ok"]
+        and anon["backup_created"]
+        and anon["backup_restore_exact_ok"]
         and anon["original_unchanged"]
         and not anon["new_regressions"]
         and pre_ec["ok"]
         and post_ec["ok"]
     )
     anon["status"] = "pass" if all_ok else "fail"
+    private_detail["status"] = anon["status"]
+    anon["elapsed_s"] = round(time.monotonic() - t0, 2)
     return anon, (private_detail if not all_ok else None)
+
+
+def select_pilot_subset(epubs: list[Path], n: int) -> list[Path]:
+    """Select n technically varied EPUBs (stratified by file size and EPUB version)."""
+    if len(epubs) <= n:
+        return epubs
+    sized = sorted(epubs, key=lambda p: p.stat().st_size)
+    # Pick evenly spaced indices across the size spectrum
+    step = (len(sized) - 1) / max(1, n - 1)
+    idxs = sorted({round(i * step) for i in range(n)})
+    return [sized[i] for i in idxs]
 
 
 def build_synthetic_fixtures(target_dir: Path) -> list[Path]:
@@ -378,8 +509,6 @@ def build_synthetic_fixtures(target_dir: Path) -> list[Path]:
         '  </rootfiles>\n'
         '</container>\n'
     )
-
-    # EPUB 2.0
     p2 = target_dir / "synthetic_epub2.epub"
     opf2 = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -428,7 +557,6 @@ def build_synthetic_fixtures(target_dir: Path) -> list[Path]:
         z.writestr("OEBPS/toc.ncx", ncx2, compress_type=zipfile.ZIP_DEFLATED)
         z.writestr("OEBPS/ch1.xhtml", ch2, compress_type=zipfile.ZIP_DEFLATED)
 
-    # EPUB 3.0
     p3 = target_dir / "synthetic_epub3.epub"
     opf3 = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -480,14 +608,23 @@ def write_reports(
     env_info: dict[str, str],
     anon_results: list[dict[str, Any]],
     private_failures: list[dict[str, Any]],
+    total_wall_s: float,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    anon_results = sorted(anon_results, key=lambda r: r["book_id"])
+    private_failures = sorted(private_failures, key=lambda r: r["book_id"])
 
     status_counts = collections.Counter(r["status"] for r in anon_results)
     version_breakdown: dict[str, dict[str, int]] = {}
+    pre_diag_totals = collections.Counter()
+    pre_books_with_diag = 0
+    new_reg_ids = collections.Counter()
+
     for r in anon_results:
         v = r["epub_version"]
-        b = version_breakdown.setdefault(v, {"total": 0, "pass": 0, "fail": 0, "drm_or_unsupported": 0, "new_regressions": 0})
+        b = version_breakdown.setdefault(
+            v, {"total": 0, "pass": 0, "fail": 0, "drm_or_unsupported": 0, "new_regressions": 0}
+        )
         b["total"] += 1
         if r["status"] == "pass":
             b["pass"] += 1
@@ -497,44 +634,78 @@ def write_reports(
             b["fail"] += 1
         if r["new_regressions"]:
             b["new_regressions"] += 1
+            for reg in r["new_regressions"]:
+                new_reg_ids[f"{reg['severity']}:{reg['id']}"] += 1
 
+        pre = r.get("pre_epubcheck") or {}
+        if pre.get("FATAL", 0) or pre.get("ERROR", 0) or pre.get("WARNING", 0):
+            pre_books_with_diag += 1
+        for k in ("FATAL", "ERROR", "WARNING"):
+            pre_diag_totals[k] += int(pre.get(k, 0))
+
+    tested_books = [r for r in anon_results if r["status"] not in ("drm_refused", "unsupported_or_invalid")]
+    skipped_books = [r for r in anon_results if r["status"] in ("drm_refused", "unsupported_or_invalid")]
+
+    totals = {
+        "discovered": len(anon_results),
+        "tested": len(tested_books),
+        "skipped": len(skipped_books),
+        "passed": status_counts["pass"],
+        "failed": status_counts["fail"] + status_counts["load_error"] + status_counts["save_error"] + status_counts["error"],
+        "drm_refused": status_counts["drm_refused"],
+        "unsupported_or_invalid": status_counts["unsupported_or_invalid"],
+        "total_edit_operations": sum(int(r.get("edit_ops", 0)) for r in anon_results),
+        "pass1_roundtrip_ok": sum(1 for r in tested_books if r["pass1_roundtrip_ok"]),
+        "pass2_roundtrip_ok": sum(1 for r in tested_books if r["pass2_roundtrip_ok"]),
+        "covers_tested": sum(1 for r in tested_books if r["cover_tested"]),
+        "covers_ok": sum(1 for r in tested_books if r["cover_tested"] and r["cover_ok"]),
+        "archive_hashes_ok": sum(1 for r in tested_books if r["archive_hashes_ok"] and r["mimetype_ok"]),
+        "unexpected_archive_changes": sum(1 for r in tested_books if not (r["archive_hashes_ok"] and r["mimetype_ok"])),
+        "backups_created": sum(1 for r in tested_books if r["backup_created"]),
+        "backup_restore_exact_ok": sum(1 for r in tested_books if r["backup_restore_exact_ok"]),
+        "pre_existing_books_with_diagnostics": pre_books_with_diag,
+        "pre_existing_diagnostics": dict(pre_diag_totals),
+        "books_with_new_epubcheck_regressions": sum(1 for r in anon_results if r["new_regressions"]),
+        "new_regression_id_counts": dict(new_reg_ids),
+        "all_originals_unchanged": all(r["original_unchanged"] for r in anon_results),
+        "wall_time_seconds": round(total_wall_s, 2),
+    }
+
+    # Strip pre_id_counts from per-book JSON if large, keep compact summary
     summary = {
         "environment": env_info,
-        "totals": {
-            "discovered": len(anon_results),
-            "passed": status_counts["pass"],
-            "failed": status_counts["fail"] + status_counts["load_error"] + status_counts["save_error"] + status_counts["error"],
-            "drm_refused": status_counts["drm_refused"],
-            "unsupported_or_invalid": status_counts["unsupported_or_invalid"],
-            "with_new_epubcheck_regressions": sum(1 for r in anon_results if r["new_regressions"]),
-            "all_originals_unchanged": all(r["original_unchanged"] for r in anon_results),
-        },
+        "totals": totals,
         "by_epub_version": version_breakdown,
-        "books": anon_results,
+        "books": [{k: v for k, v in r.items() if k != "pre_id_counts"} for r in anon_results],
     }
 
     (out_dir / "anonymized_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    # Anonymized Markdown report
-    t = summary["totals"]
     lines = [
-        "# EPUBCheck Compatibility Run — Anonymized Summary",
+        "# EPUBCheck Compatibility & Integrity Audit — Anonymized Summary",
         "",
         f"- **EPUBCheck:** `{env_info['epubcheck_version']}`",
         f"- **Java:** `{env_info['java_version']}`",
         f"- **Git commit:** `{env_info['git_commit']}` (clean worktree: `{env_info['git_worktree_clean']}`)",
         f"- **Python / OS:** `{env_info['python_version']}` on `{env_info['os']}`",
         f"- **Timestamp (UTC):** `{env_info['timestamp_utc']}`",
+        f"- **Total execution time:** `{totals['wall_time_seconds']:.2f}s`",
         "",
         "## Aggregate Totals",
         "",
-        f"- Discovered EPUB files: **{t['discovered']}**",
-        f"- Passed: **{t['passed']}**",
-        f"- Failed: **{t['failed']}**",
-        f"- DRM-protected (safely refused): **{t['drm_refused']}**",
-        f"- Unsupported / invalid archives: **{t['unsupported_or_invalid']}**",
-        f"- Books with newly introduced EPUBCheck errors/warnings: **{t['with_new_epubcheck_regressions']}**",
-        f"- All original files verified unchanged (SHA-256): **{t['all_originals_unchanged']}**",
+        f"- Discovered EPUB files: **{totals['discovered']}**",
+        f"- Tested EPUB files: **{totals['tested']}**",
+        f"- Skipped (DRM / unsupported / invalid): **{totals['skipped']}** (DRM refused: **{totals['drm_refused']}**, unsupported/invalid: **{totals['unsupported_or_invalid']}**)",
+        f"- Passed all checks: **{totals['passed']}** / **{totals['tested']}** tested",
+        f"- Failed: **{totals['failed']}**",
+        f"- Total editing operations executed: **{totals['total_edit_operations']}**",
+        f"- Metadata round-trips passed: Pass 1 (individual) **{totals['pass1_roundtrip_ok']}/{totals['tested']}**, Pass 2 (combined) **{totals['pass2_roundtrip_ok']}/{totals['tested']}**",
+        f"- Cover replacements tested & verified: **{totals['covers_ok']}/{totals['covers_tested']}**",
+        f"- Unrelated archive-entry hashes + `mimetype` preserved: **{totals['archive_hashes_ok']}/{totals['tested']}** (unexpected changes: **{totals['unexpected_archive_changes']}**)",
+        f"- Backups created & restored byte-for-byte: **{totals['backup_restore_exact_ok']}/{totals['tested']}**",
+        f"- Pre-existing EPUBCheck diagnostics: **{totals['pre_existing_books_with_diagnostics']}** book(s) (FATAL={pre_diag_totals['FATAL']}, ERROR={pre_diag_totals['ERROR']}, WARNING={pre_diag_totals['WARNING']})",
+        f"- Books with newly introduced EPUBCheck errors/warnings: **{totals['books_with_new_epubcheck_regressions']}**",
+        f"- All original files verified unchanged (SHA-256): **{totals['all_originals_unchanged']}**",
         "",
         "## Breakdown by EPUB Version",
         "",
@@ -545,38 +716,27 @@ def write_reports(
         lines.append(
             f"| {ver} | {st['total']} | {st['pass']} | {st['fail']} | {st['drm_or_unsupported']} | {st['new_regressions']} |"
         )
-    lines += [
-        "",
-        "## Per-Book Anonymized Results",
-        "",
-        "| ID | Version | Size (MB) | Entries | Status | Pre (F/E/W) | Post (F/E/W) | New Regressions | Round-Trip | Hashes | Backup Restore |",
-        "|---|---|---:|---:|---|---|---|---|---|---|---|",
-    ]
-    for r in anon_results:
-        pre = r["pre_epubcheck"]
-        post = r["post_epubcheck"]
-        pre_s = f"{pre.get('FATAL', 0)}/{pre.get('ERROR', 0)}/{pre.get('WARNING', 0)}" if pre else "-"
-        post_s = f"{post.get('FATAL', 0)}/{post.get('ERROR', 0)}/{post.get('WARNING', 0)}" if post else "-"
-        reg_s = ", ".join(f"{x['severity']}:{x['id']}(+{x['delta']})" for x in r["new_regressions"]) or "None"
-        lines.append(
-            f"| {r['book_id']} | {r['epub_version']} | {r['size_mb']:.2f} | {r['zip_entries']} | {r['status']} | "
-            f"{pre_s} | {post_s} | {reg_s} | {r['roundtrip_ok']} | {r['archive_hashes_ok'] and r['mimetype_ok']} | {r['backup_restore_ok']} |"
-        )
+
+    if new_reg_ids:
+        lines += ["", "## Newly Introduced EPUBCheck Diagnostic IDs", ""]
+        for k, cnt in new_reg_ids.most_common():
+            lines.append(f"- `{k}`: {cnt} book(s)")
+
     (out_dir / "anonymized_summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Private failure report (local only — gitignored)
+    # Private failure & skipped report (local only — gitignored)
     (out_dir / "private_failures.json").write_text(
-        json.dumps({"environment": env_info, "failures": private_failures}, indent=2),
+        json.dumps({"environment": env_info, "totals": totals, "failures_and_skipped": private_failures}, indent=2),
         encoding="utf-8",
     )
     plines = [
-        "# EPUBCheck Compatibility Run — Private Failure Details (DO NOT PUBLISH)",
+        "# EPUBCheck Compatibility Audit — Private Failure & Skipped Report (DO NOT PUBLISH)",
         "",
-        f"Total non-passing / refused entries: **{len(private_failures)}**",
+        f"Total non-passing / skipped entries: **{len(private_failures)}**",
         "",
     ]
     for item in private_failures:
-        plines.append(f"## {item['book_id']} — `{item['source_path']}`")
+        plines.append(f"## {item['book_id']} [{item.get('status')}] — `{item['source_path']}`")
         for iss in item.get("issues", []):
             plines.append(f"- {iss}")
         for reg in item.get("new_regressions", []):
@@ -588,13 +748,16 @@ def write_reports(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="EPUBCheck compatibility runner for EPUB MetaManager")
+    parser = argparse.ArgumentParser(description="EPUBCheck compatibility and integrity audit runner")
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--input-dir", type=Path, help="Directory of EPUB files to scan recursively (read-only)")
     src.add_argument("--synthetic", action="store_true", help="Self-test using generated synthetic EPUB 2 & EPUB 3 fixtures")
     parser.add_argument("--epubcheck-jar", type=str, default=None, help="Path to epubcheck.jar")
-    parser.add_argument("--output-dir", type=Path, default=None, help="Directory for reports (default: .epubcheck_reports/<timestamp>)")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Directory for reports & checkpoints")
+    parser.add_argument("--pilot", type=int, default=0, help="Run a stratified pilot subset of N books")
     parser.add_argument("--limit", type=int, default=0, help="Optional maximum number of EPUB files to process")
+    parser.add_argument("--workers", type=int, default=min(6, max(1, (os.cpu_count() or 2) // 2)), help="Parallel worker threads")
+    parser.add_argument("--resume", action="store_true", help="Resume from checkpoint.jsonl in --output-dir")
     parser.add_argument("--timeout", type=int, default=120, help="Per-book EPUBCheck timeout in seconds")
     args = parser.parse_args(argv)
 
@@ -602,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
     env_info = detect_tool_versions(jar)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = args.output_dir or (REPO_ROOT / ".epubcheck_reports" / ts)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / "checkpoint.jsonl"
 
     tmp_synth_ctx = None
     if args.synthetic:
@@ -613,26 +778,75 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: Input directory does not exist: {in_dir}", file=sys.stderr)
             return 2
         epubs = sorted(p for p in in_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".epub")
-        if args.limit > 0:
+        if args.pilot > 0:
+            epubs = select_pilot_subset(epubs, args.pilot)
+        elif args.limit > 0:
             epubs = epubs[: args.limit]
+
+    # Load existing checkpoint if --resume
+    completed_by_path: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+    if args.resume and ckpt_path.is_file():
+        for line in ckpt_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            completed_by_path[rec["source_path"]] = (rec["anon"], rec.get("private"))
+        print(f"Resumed {len(completed_by_path)} previously completed book(s) from {ckpt_path}")
+
+    t_start = time.monotonic()
+    lock = threading.Lock()
+    anon_results: list[dict[str, Any]] = []
+    private_failures: list[dict[str, Any]] = []
+
+    todo: list[tuple[int, Path]] = []
+    for idx, p in enumerate(epubs, 1):
+        key = str(p)
+        if key in completed_by_path:
+            a, pr = completed_by_path[key]
+            anon_results.append(a)
+            if pr is not None:
+                private_failures.append(pr)
+        else:
+            todo.append((idx, p))
 
     try:
         print(f"EPUBCheck: {env_info['epubcheck_version']} | Java: {env_info['java_version']}")
-        print(f"Git commit: {env_info['git_commit']} | Discovered {len(epubs)} EPUB file(s)")
-        anon_results = []
-        private_failures = []
-        for idx, epub_path in enumerate(epubs, 1):
-            anon, priv = test_single_epub(epub_path, idx, jar, args.timeout)
-            anon_results.append(anon)
-            if priv is not None:
-                private_failures.append(priv)
-            print(
-                f"  [{idx}/{len(epubs)}] {anon['book_id']} (EPUB {anon['epub_version']}): {anon['status']} "
-                f"| new_regressions={len(anon['new_regressions'])}"
-            )
+        print(
+            f"Git commit: {env_info['git_commit']} | Total={len(epubs)} | Pending={len(todo)} | Workers={args.workers}",
+            flush=True,
+        )
 
-        write_reports(out_dir, env_info, anon_results, private_failures)
-        print(f"Reports written to: {out_dir}")
+        done_count = len(anon_results)
+
+        def _worker(item: tuple[int, Path]) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+            idx, path = item
+            a, pr = test_single_epub(path, idx, jar, args.timeout)
+            return str(path), a, pr
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            futs = [pool.submit(_worker, item) for item in todo]
+            for fut in concurrent.futures.as_completed(futs):
+                src_key, a, pr = fut.result()
+                with lock:
+                    anon_results.append(a)
+                    if pr is not None:
+                        private_failures.append(pr)
+                    with ckpt_path.open("a", encoding="utf-8") as cf:
+                        cf.write(json.dumps({"source_path": src_key, "anon": a, "private": pr}) + "\n")
+                    done_count += 1
+                    if done_count % 10 == 0 or done_count == len(epubs) or a["status"] != "pass":
+                        elapsed = time.monotonic() - t_start
+                        rate = done_count / max(0.1, elapsed)
+                        eta = (len(epubs) - done_count) / max(0.01, rate)
+                        print(
+                            f"  [{done_count}/{len(epubs)}] {a['book_id']} (EPUB {a['epub_version']}): {a['status']} "
+                            f"| new_reg={len(a['new_regressions'])} | elapsed={elapsed:.1f}s | eta={eta:.0f}s",
+                            flush=True,
+                        )
+
+        total_wall = time.monotonic() - t_start
+        write_reports(out_dir, env_info, anon_results, private_failures, total_wall)
+        print(f"Completed {len(anon_results)} book(s) in {total_wall:.1f}s. Reports written to: {out_dir}", flush=True)
         failed = sum(1 for r in anon_results if r["status"] not in ("pass", "drm_refused", "unsupported_or_invalid"))
         return 0 if failed == 0 else 1
     finally:
