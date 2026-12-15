@@ -1,0 +1,57 @@
+# Verified dependency constraints for reproducible CI and official release builds.
+#
+# Source installations continue to use the compatibility ranges in requirements.txt
+# and requirements-dev.txt. Official CI and release workflows install with:
+#   python -m pip install -r requirements-dev.txt -c requirements-constraints.txt
+#
+# Verified on Python 3.11 & 3.13 across Windows, Linux, and macOS (pip-audit: 0 vulnerabilities).
+
+# Direct runtime dependencies
+cryptography==51.0.1
+lxml==6.2.1
+pillow==13.0.0
+pypdf==7.3.1
+
+# Direct development, audit, and packaging dependencies
+pip-audit==2.10.1
+pyinstaller==6.22.3
+pytest==9.2.0
+
+# Verified transitive dependencies
+altgraph==0.17.5
+boolean.py==5.0
+CacheControl==0.15.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cyclonedx-python-lib==11.14.0
+defusedxml==0.7.1
+filelock==4.5.3
+idna==3.22
+iniconfig==2.3.1
+license-expression==30.4.4
+markdown-it-py==4.3.0
+mdurl==0.1.2
+msgpack==1.2.4
+packageurl-python==0.17.6
+packaging==26.4
+pip-api==0.0.35
+pip-requirements-parser==32.0.1
+platformdirs==4.14.10
+pluggy==1.7.0
+py-serializable==2.2.0
+pycparser==3.12
+Pygments==2.21.0
+pyinstaller-hooks-contrib==2026.11
+pyparsing==3.3.3
+requests==2.34.2
+rich==15.0.0
+sortedcontainers==2.4.0
+tomli==2.5.0
+tomli_w==1.2.0
+urllib3==2.8.0
+
+# Platform-specific transitive dependencies (Windows)
+colorama==0.4.6; sys_platform == "win32"
+pefile==2024.8.26; sys_platform == "win32"
+pywin32-ctypes==0.2.3; sys_platform == "win32"

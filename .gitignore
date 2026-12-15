@@ -1,4 +1,6 @@
 .venv/
+.tools/
+.epubcheck_reports/
 .dev_tmp/
 .test_config/
 .dev_cache/

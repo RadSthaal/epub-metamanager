@@ -1,0 +1,278 @@
+"""Focused failure-injection and file-safety regression tests.
+
+Exercises interrupted writes, disk-full (ENOSPC), permission errors, external
+file modifications, corrupt backups, failed backup restoration, and partial
+batch-operation failures on disposable temporary files only.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+from pypdf import PdfWriter
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import batch
+import documents
+import epub_metadata as em
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _make_minimal_epub(path: Path, title: str = "Fault Test Book") -> Path:
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        '</rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa</dc:identifier>'
+        f'<dc:title>{title}</dc:title>'
+        '<dc:creator>Sample Author</dc:creator>'
+        '<dc:language>en</dc:language>'
+        '<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>'
+        '</metadata>'
+        '<manifest>'
+        '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+        '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest>'
+        '<spine><itemref idref="ch1"/></spine>'
+        '</package>'
+    )
+    nav = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        '<head><title>Nav</title></head><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Ch 1</a></li></ol></nav></body></html>'
+    )
+    ch1 = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch 1</title></head><body><p>Body</p></body></html>'
+    )
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/nav.xhtml", nav, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/ch1.xhtml", ch1, compress_type=zipfile.ZIP_DEFLATED)
+    return path
+
+
+def _make_minimal_pdf(path: Path, title: str = "Fault Test PDF") -> Path:
+    w = PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    w.add_metadata({"/Title": title, "/Author": "Sample Author"})
+    with path.open("wb") as f:
+        w.write(f)
+    return path
+
+
+def test_interrupted_write_preserves_original_epub_and_cleans_temp(tmp_path, monkeypatch):
+    p = _make_minimal_epub(tmp_path / "book.epub")
+    orig_sha = _sha256(p)
+    book = em.Book(p)
+    book.fields["title"] = "Updated Title"
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Simulated mid-write interruption")
+
+    monkeypatch.setattr(em.Book, "_write_zip", _boom)
+    with pytest.raises(RuntimeError, match="mid-write interruption"):
+        book.save(backup=True)
+
+    assert _sha256(p) == orig_sha
+    assert not list(tmp_path.glob("*.tmp"))
+    assert em.Book(p).fields["title"] == "Fault Test Book"
+
+
+def test_disk_full_enospc_preserves_original_epub_and_pdf(tmp_path, monkeypatch):
+    epub_p = _make_minimal_epub(tmp_path / "diskfull.epub")
+    pdf_p = _make_minimal_pdf(tmp_path / "diskfull.pdf")
+    epub_sha = _sha256(epub_p)
+    pdf_sha = _sha256(pdf_p)
+
+    epub_book = em.Book(epub_p)
+    epub_book.fields["title"] = "No Space EPUB"
+    pdf_book = documents.PdfBook(pdf_p)
+    pdf_book.fields["title"] = "No Space PDF"
+
+    def _enospc(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", _enospc)
+
+    with pytest.raises(OSError) as exc_epub:
+        epub_book.save(backup=False)
+    assert exc_epub.value.errno == errno.ENOSPC
+    assert _sha256(epub_p) == epub_sha
+    assert not list(tmp_path.glob("*.tmp"))
+
+    with pytest.raises(OSError) as exc_pdf:
+        pdf_book.save(backup=False)
+    assert exc_pdf.value.errno == errno.ENOSPC
+    assert _sha256(pdf_p) == pdf_sha
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_permission_failure_during_save_and_backup_preserves_original(tmp_path, monkeypatch):
+    epub_p = _make_minimal_epub(tmp_path / "perm.epub")
+    pdf_p = _make_minimal_pdf(tmp_path / "perm.pdf")
+    epub_sha = _sha256(epub_p)
+    pdf_sha = _sha256(pdf_p)
+
+    epub_book = em.Book(epub_p)
+    epub_book.fields["title"] = "Blocked EPUB"
+    pdf_book = documents.PdfBook(pdf_p)
+    pdf_book.fields["title"] = "Blocked PDF"
+
+    def _deny_copy(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(shutil, "copy2", _deny_copy)
+
+    with pytest.raises(PermissionError):
+        epub_book.save(backup=True)
+    assert _sha256(epub_p) == epub_sha
+    assert not list(tmp_path.glob("*.tmp"))
+
+    with pytest.raises(PermissionError):
+        pdf_book.save(backup=True)
+    assert _sha256(pdf_p) == pdf_sha
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_external_file_modification_refuses_silent_overwrite_epub_and_pdf(tmp_path):
+    epub_p = _make_minimal_epub(tmp_path / "ext.epub")
+    pdf_p = _make_minimal_pdf(tmp_path / "ext.pdf")
+
+    epub_book = em.Book(epub_p)
+    pdf_book = documents.PdfBook(pdf_p)
+
+    epub_book.fields["title"] = "Stale EPUB Edit"
+    pdf_book.fields["title"] = "Stale PDF Edit"
+
+    # Simulate external modification to both files after load
+    _make_minimal_epub(epub_p, title="Externally Modified EPUB Title Much Longer")
+    _make_minimal_pdf(pdf_p, title="Externally Modified PDF Title Much Longer")
+    ext_epub_sha = _sha256(epub_p)
+    ext_pdf_sha = _sha256(pdf_p)
+
+    with pytest.raises(em.EpubError, match="changed on disk"):
+        epub_book.save(backup=True)
+    assert _sha256(epub_p) == ext_epub_sha
+
+    with pytest.raises(em.EpubError, match="changed on disk"):
+        pdf_book.save(backup=True)
+    assert _sha256(pdf_p) == ext_pdf_sha
+
+
+def test_corrupt_backups_refused_without_modifying_live_files(tmp_path):
+    epub_p = _make_minimal_epub(tmp_path / "live.epub")
+    pdf_p = _make_minimal_pdf(tmp_path / "live.pdf")
+    epub_sha = _sha256(epub_p)
+    pdf_sha = _sha256(pdf_p)
+
+    bad_epub_bak = tmp_path / "live.epub.bak"
+    bad_epub_bak.write_bytes(b"not a valid zip archive at all")
+
+    bad_pdf_bak = tmp_path / "live.pdf.bak"
+    bad_pdf_bak.write_bytes(b"%PDF-1.7\ncorrupted truncated payload")
+
+    with pytest.raises(em.EpubError, match="Backup validation failed"):
+        em.restore_backup(epub_p, bad_epub_bak, validator=documents.validate_document)
+    assert _sha256(epub_p) == epub_sha
+    assert not (tmp_path / "live.epub.pre-restore.bak").exists()
+
+    with pytest.raises(em.EpubError, match="Backup validation failed"):
+        em.restore_backup(pdf_p, bad_pdf_bak, validator=documents.validate_document)
+    assert _sha256(pdf_p) == pdf_sha
+    assert not (tmp_path / "live.pdf.pre-restore.bak").exists()
+
+
+def test_failed_backup_restoration_preserves_live_file_and_pre_restore_copy(tmp_path, monkeypatch):
+    epub_p = _make_minimal_epub(tmp_path / "restore_fail.epub", title="Original V1")
+    book = em.Book(epub_p)
+    book.fields["title"] = "Edited V2"
+    assert book.save(backup=True)
+
+    bak = tmp_path / "restore_fail.epub.bak"
+    assert bak.is_file()
+    v2_sha = _sha256(epub_p)
+
+    def _fail_replace(src, dst):
+        raise PermissionError(errno.EACCES, "Cannot replace target during restore")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(PermissionError):
+        em.restore_backup(epub_p, bak, validator=documents.validate_document)
+
+    # Live file remains intact, pre-restore safety copy exists, temp cleaned up
+    assert _sha256(epub_p) == v2_sha
+    assert (tmp_path / "restore_fail.epub.pre-restore.bak").is_file()
+    assert not list(tmp_path.glob(".restore-*.tmp"))
+
+
+def test_partial_batch_operation_failures_report_errors_and_preserve_undo(tmp_path, monkeypatch):
+    p1 = _make_minimal_epub(tmp_path / "b1.epub", title="Alpha")
+    p2 = _make_minimal_epub(tmp_path / "b2.epub", title="Beta")
+    p3 = _make_minimal_pdf(tmp_path / "b3.pdf", title="Gamma PDF")
+    b1, b2, b3 = em.Book(p1), em.Book(p2), documents.PdfBook(p3)
+    books = [b1, b2, b3]
+
+    # 1. Mixed-format batch with one unsupported field (series on PDF) + one valid tag add
+    rules = [
+        {"field": "tags", "op": "add_tags", "a": "BatchSafeTag", "b": ""},
+        {"field": "series", "op": "set", "a": "Test Series", "b": ""},
+    ]
+    preview_rows = batch.preview(books, rules)
+    all_notes = [n for _, _, notes in preview_rows for n in notes]
+    assert any("unsupported" in w.lower() and "series" in w.lower() for w in all_notes)
+    assert preview_rows
+
+    snap = batch.apply(books, rules)
+    assert "BatchSafeTag" in b1.fields["tags"]
+    assert "BatchSafeTag" in b2.fields["tags"]
+    assert "BatchSafeTag" in b3.fields["tags"]
+    assert b1.fields["series"] == "Test Series"
+    assert b3.fields["series"] == ""  # PDF does not support series
+
+    # 2. Simulate save failing on book #2 only: book #1 and #3 save cleanly, book #2 stays intact
+    orig_p2_sha = _sha256(p2)
+    real_replace = os.replace
+
+    def _fail_only_b2(src, dst):
+        if Path(dst).name == "b2.epub":
+            raise OSError(errno.ENOSPC, "Disk full on b2")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_only_b2)
+    saved_ok, save_errs = [], []
+    for bk in books:
+        try:
+            bk.save(backup=True)
+            saved_ok.append(bk.path.name)
+        except OSError as exc:
+            save_errs.append((bk.path.name, str(exc)))
+
+    assert saved_ok == ["b1.epub", "b3.pdf"]
+    assert len(save_errs) == 1 and save_errs[0][0] == "b2.epub"
+    assert _sha256(p2) == orig_p2_sha
+    assert "BatchSafeTag" in em.Book(p1).fields["tags"]
+    assert "BatchSafeTag" in documents.PdfBook(p3).fields["tags"]
+
+    # Undo restores in-memory staged state cleanly
+    batch.undo(snap)
+    assert "BatchSafeTag" not in b2.fields["tags"]
