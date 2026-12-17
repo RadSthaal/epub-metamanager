@@ -422,3 +422,122 @@ def test_save_succeeds_when_original_opf_has_duplicate_subjects_or_creators(tmp_
     assert reopened.fields["tags"] == ["Fiction", "Mystery", "Thriller"]
     assert reopened.fields["authors"] == ["Same Author", "Second Author"]
 
+
+def test_make_tk_photo_handles_cmyk_and_imagetk_fallback():
+    """Cover rendering must handle CMYK/palette images and fall back to Tk PNG if ImageTk fails."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    code = (
+        "import sys, tkinter as tk\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "from PIL import Image\n"
+        "import PIL.ImageTk as _itk, gui\n"
+        "root = tk.Tk(); root.withdraw()\n"
+        "try:\n"
+        "    for mode in ('RGB', 'RGBA', 'CMYK', 'P'):\n"
+        "        im = Image.new('RGB', (40, 60), (40, 120, 200)).convert(mode)\n"
+        "        ph = gui.make_tk_photo(root, im)\n"
+        "        assert ph.width() == 40 and ph.height() == 60\n"
+        "    def _broken(*a, **k): raise ImportError('Simulated _imagingtk failure on Linux')\n"
+        "    _itk.PhotoImage = _broken\n"
+        "    im_cmyk = Image.new('CMYK', (32, 48), (10, 20, 30, 0))\n"
+        "    ph_fb = gui.make_tk_photo(root, im_cmyk)\n"
+        "    assert ph_fb.width() == 32 and ph_fb.height() == 48\n"
+        "finally:\n"
+        "    root.destroy()\n"
+    )
+    cp = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert cp.returncode == 0, f"stdout={cp.stdout}\nstderr={cp.stderr}"
+
+
+def test_gui_smoke_test_loads_synthetic_epub_cover_and_dialogs(tmp_path):
+    """Packaged --gui-smoke-test flow must load a synthetic EPUB, render its cover, and open/close dialogs cleanly."""
+    import io, subprocess
+    from PIL import Image
+
+    p = tmp_path / "smoke_cover.epub"
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 150), (35, 115, 205)).save(buf, format="PNG")
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        '</rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:dddddddd-dddd-4ddd-8ddd-dddddddddddd</dc:identifier>'
+        '<dc:title>Smoke Cover Book</dc:title><dc:creator>Test Author</dc:creator><dc:language>en</dc:language>'
+        '<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>'
+        '</metadata>'
+        '<manifest>'
+        '<item id="cov" href="cover.png" media-type="image/png" properties="cover-image"/>'
+        '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest><spine><itemref idref="ch1"/></spine></package>'
+    )
+    ch1 = '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hi</p></body></html>'
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container)
+        z.writestr("OEBPS/content.opf", opf)
+        z.writestr("OEBPS/cover.png", buf.getvalue())
+        z.writestr("OEBPS/ch1.xhtml", ch1)
+
+    cfg = tmp_path / "cfg"
+    repo_root = Path(__file__).resolve().parent.parent
+    cp = subprocess.run(
+        [sys.executable, str(repo_root / "main.py"), "--config-dir", str(cfg), "--gui-smoke-test", str(p)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert cp.returncode == 0, f"stdout={cp.stdout}\nstderr={cp.stderr}"
+    assert "cover_ok=True" in cp.stdout
+
+
+def test_release_archive_hygiene_rejects_secrets_and_env_files(tmp_path):
+    """verify_archive() must reject .env files and embedded JWT / API-key patterns."""
+    import importlib.util
+
+    pr_path = Path(__file__).resolve().parent.parent / "packaging" / "package_release.py"
+    spec = importlib.util.spec_from_file_location("package_release", pr_path)
+    package_release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package_release)
+
+    z_env = tmp_path / "bad_env.zip"
+    with zipfile.ZipFile(z_env, "w") as z:
+        z.writestr("app/.env", "SECRET=1")
+    with pytest.raises(ValueError, match="Forbidden file"):
+        package_release.verify_archive(z_env)
+
+    z_jwt = tmp_path / "bad_jwt.zip"
+    fake_jwt = ".".join((
+        "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "eyJ" + "zdWIiOiIxMjM0NTY3ODkwMTIzNDU2Nzg5MCJ9",
+        "abcdefghijklmno",
+    ))
+    with zipfile.ZipFile(z_jwt, "w") as z:
+        z.writestr("app/config.txt", f"token={fake_jwt}")
+    with pytest.raises(ValueError, match="Potential secret"):
+        package_release.verify_archive(z_jwt)
+
+
+def test_provider_cred_scope_uses_keyed_hmac():
+    """Credential cache scope tags must be non-reversible keyed HMAC digests."""
+    import providers
+
+    class _Dummy(providers.MetadataProvider):
+        def __init__(self, tok):
+            super().__init__()
+            self._tok = tok
+        def _secret_values(self):
+            return (self._tok,) if self._tok else ()
+
+    assert _Dummy("")._cred_scope() == "anon"
+    s1 = _Dummy("tok_alpha_12345")._cred_scope()
+    s2 = _Dummy("tok_beta_67890")._cred_scope()
+    assert len(s1) == 12 and s1 != s2
+    assert "tok_alpha" not in s1
+
+

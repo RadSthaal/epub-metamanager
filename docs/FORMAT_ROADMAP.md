@@ -1,33 +1,49 @@
-# Multi-Format Expansion — Feasibility Report & Roadmap
+# Multi-Format Support & Future Format Assessment
 
-EPUB MetaManager now uses a capability-driven document adapter architecture (`documents.py`) supporting **EPUB 2/3** and **PDF** side by side. This report evaluates additional ebook and audiobook formats for future releases.
+**EPUB MetaManager** uses a capability-driven document adapter architecture (`documents.py`) that separates metadata serialization from archive/compression container handling.
 
-## Summary Matrix
+## Currently Supported Formats (`v1.0.0-beta.3`)
 
-| Format | Container / Metadata Standard | Recommended Library & License | Read/Write Complexity | Cover Support | Main Risks / Licensing Caveats | Recommended Phase |
-|---|---|---|---|---|---|---|
-| **EPUB 2 / 3** | ZIP + OPF XML (Dublin Core + Calibre meta) | `zipfile` + `lxml` (BSD-3-Clause) | Implemented | Yes (JPEG/PNG) | DRM/encrypted archives refused | **Implemented** |
-| **PDF** | PDF Document Info + XMP XML | `pypdf` (BSD-3-Clause, pure Python) | Implemented | No (page 1 is content, not cover metadata) | Encrypted PDFs refused; digitally signed PDFs warned/guarded | **Implemented** |
-| **FB2 / FB2.ZIP** | Single UTF-8/CP1251 XML `<description><title-info>` (optionally zipped) | `lxml` + `zipfile` (already bundled — zero new deps!) | **Low** | Yes (`<coverpage>` + base64 `<binary>`) | Legacy Cyrillic encodings (windows-1251) must be preserved on write; strict XSD element ordering inside `<title-info>` | **Phase 1 (Best Next)** |
-| **CBZ** | ZIP archive + `ComicInfo.xml` (Anansi/ComicRack standard) | `zipfile` + `lxml` (already bundled — zero new deps!) | **Low–Medium** | Read-only preview (first image); avoid rewriting page order | No universal embedded metadata standard other than `ComicInfo.xml`; adding/updating `ComicInfo.xml` is safe and non-destructive to comic pages | **Phase 1 (Best Next)** |
-| **CBR** | RAR archive + `ComicInfo.xml` | `rarfile` (ISC) + external proprietary `unrar` / `rar` binary | **High (Write)** | Read-only (with external tool) | **Licensing & binary blocker:** Creating/modifying RAR archives requires proprietary WinRAR/`rar` CLI; cannot cleanly bundle cross-platform standalone writers. Read-only inspection or explicit CBZ conversion only. | **Defer / Read-Only Only** |
-| **DRM-free MOBI** | PalmDOC / MOBI binary header + EXTH records | Custom pure-Python EXTH reader/writer or Calibre-derived logic | **High** | Complex (binary PDB record offsets) | **High corruption risk:** Rebuilding PalmDB record offset tables and EXTH padding bugs can corrupt Kindle files. Legacy format deprecated by Amazon. | **Phase 3 (Read-only first)** |
-| **DRM-free AZW3 (KF8)** | PalmDB + KF8 EXTH + internal HTML/OPF | Custom binary container writer | **High** | Complex | Same PalmDB/EXTH binary risks as MOBI; DRM-protected files must be refused cleanly. | **Phase 3 (Read-only first)** |
-| **M4B / MP3 (Audiobooks)** | MP4 atoms (`©nam`, `©ART`, `covr`, iTunes atoms) / ID3v2.3 & ID3v2.4 tags | `mutagen` (GPL-2.0-or-later) | **Medium** | Yes (`covr` / `APIC` frames) | **License compatibility warning:** `mutagen` is **GPL-2.0+**, which is incompatible with distributing a permissive MIT-only standalone bundle unless the whole app is GPL-compatible or a permissive tagger (`tinytag` MIT for read-only, or custom MP4/ID3 writer) is used! Also large files (hundreds of MB–GB) require streaming/in-place atom padding to avoid huge temp copies. | **Phase 2 (Resolve license first)** |
+| Format | Container & Metadata Standard | Library & License | Cover Support | Notes & Safety Guarantees |
+|---|---|---|---|---|
+| **EPUB 2 / 3** | ZIP + OPF XML (Dublin Core + OPF3 refinements + Calibre meta) | `zipfile` + `lxml` (BSD-3-Clause) | Preview, Replace, Online Cover Browser | DRM/encrypted archives refused; unmodified entries preserved byte-for-byte; `mimetype` stored first uncompressed. |
+| **PDF** | PDF Document Info + XMP XML | `pypdf` (BSD-3-Clause, pure Python) | Disabled (page 1 is document content) | Encrypted PDFs refused; digitally signed PDFs require explicit confirmation; preserves pages, bookmarks, links, annotations, forms, attachments, and unknown XMP namespaces. |
+| **FB2 / FB2.ZIP / FBZ / FB2.GZ** | FictionBook 2.0 XML (`<description><title-info>`, `<publish-info>`), optionally in ZIP or GZIP | `lxml` + stdlib `zipfile` / `gzip` (zero new deps) | Preview, Replace, Online Cover Browser (`<coverpage>` + base64 `<binary>`) | Validates actual file signature; preserves body text, custom XML namespaces, unrelated binaries, and unrelated ZIP entries; refuses ambiguous multi-FB2 archives; blocks XXE and bounded against GZIP decompression bombs. |
+| **CBZ / CBT** | ZIP (`.cbz`) or TAR (`.cbt`, uncompressed or gzip/bzip2/xz) + `ComicInfo.xml` | `lxml` + stdlib `zipfile` / `tarfile` (zero new deps) | Read-only preview (first comic page); replacement disabled | Validates actual ZIP/TAR signatures; preserves all comic page images byte-for-byte, archive ordering, and unrelated entries; creates `ComicInfo.xml` only on explicit save; refuses TAR symlinks, hard links, devices/FIFOs, path traversal, and oversized streams. |
 
 ---
 
-## Detailed Notes by Format
+## Evaluated Future Formats (Not Yet Implemented)
 
-### Phase 1 — High Value, Zero New Dependencies
-1. **FB2 & FB2.ZIP:** Uses `lxml` and `zipfile` already in the application. Standard `<title-info>` maps cleanly to Title, Authors, Genres, Series (`<sequence name="..." number="..."/>`), Language, Annotation (Description), Date, and base64 cover `<binary>`. Careful preservation of original encoding and `<title-info>` element order keeps files valid for FictionBook readers.
-2. **CBZ (`ComicInfo.xml`):** Uses `zipfile` and `lxml`. Maps Title, Series, Number (Series index), Writer/Penciller (Authors/Contributors), Summary (Description), Publisher, Year/Month/Day, LanguageISO, and Genre/Tags. Preserves all comic page images byte-for-byte.
+The formats below have been evaluated for dependency footprint, licensing, security, and write reliability. None are implemented in `v1.0.0-beta.3`.
 
-### Phase 2 — Careful License & Performance Design
-3. **Audiobooks (M4B / MP3):** Very popular alongside ebooks, but requires solving two concrete issues first:
-   - **License:** Avoid GPL-2.0 `mutagen` if keeping a permissive MIT license; evaluate permissive alternatives or a clean, well-tested minimal MP4/ID3v2.4 tagger.
-   - **File size:** Audiobooks are commonly 200 MB–2 GB; atomic copy-on-save must verify free disk space and run asynchronously with progress + cancellation so the UI never freezes.
+### 1. CB7 (7-Zip Comic Book Archive) — via `py7zr`
+- **Metadata standard:** `ComicInfo.xml` (can reuse `_ComicBookBase` and `_parse_comicinfo_xml` / `_build_comicinfo_xml`).
+- **Dependency & licensing:** `py7zr` is licensed under **LGPL-2.1-or-later** and pulls in native/compiled helper codecs (`pybcj`, `pyppmd`, `pyzstd`, `inflate64`, `brotli`/`pycryptodomex`). While LGPL is compatible with an MIT application if distributed according to LGPL terms, bundling compiled extensions inside PyInstaller standalone archives increases build complexity, binary size, and LGPL relinking/notice obligations.
+- **Security & resource limits:** Solid 7z archives require decompressing entire solid blocks to read or update a single entry (`ComicInfo.xml`), creating high RAM/CPU/decompression-bomb risks unless strict per-entry and total-uncompressed limits are enforced during extraction.
+- **Write-support limitations:** `py7zr` does not support in-place entry updates; adding or editing `ComicInfo.xml` requires full archive extraction and re-compression, which is slower and risks changing compression settings on large comic archives.
+- **Assessment:** Feasible as a future optional format if solid-archive limits and LGPL bundling notices are reviewed and approved.
 
-### Phase 3 — High Risk / Declining Formats
-4. **CBR:** Recommend **not** implementing RAR write support due to proprietary `rar` licensing. If ever added, support read-only viewing only (or user-approved non-destructive conversion to CBZ).
-5. **DRM-free MOBI / AZW3:** Binary PalmDB + EXTH header rewriting is error-prone and MOBI is deprecated in favor of EPUB. If pursued, implement **read-only metadata inspection first** before any write path, with strict refusal of DRM-encrypted records.
+### 2. CBR (RAR Comic Book Archive) — via `rarfile` + external tool
+- **Metadata standard:** `ComicInfo.xml`.
+- **Dependency & licensing:** Python's `rarfile` (ISC license) is a wrapper only; it requires an external binary (`unrar`, `unar`, `bsdtar`, or `7z`) on the user's system. RAR creation/modification (`rar`) is **proprietary commercial software** and cannot be bundled in an open-source MIT standalone release.
+- **Security & write-support limitations:**
+  - **No open-source write support:** Editing `ComicInfo.xml` directly inside `.cbr` is not feasible with free/open-source libraries.
+  - **External binary risks:** Invoking external extraction binaries introduces platform-dependent PATH discovery, subprocess argument hardening, and archive-extraction vulnerability exposure (path traversal, symlink handling, resource exhaustion).
+- **Assessment:** Do **not** implement native `.cbr` write support. If pursued in a future release, limit `.cbr` to read-only inspection or opt-in lossless conversion to `.cbz` (see below).
+
+### 3. Lossless CBR-to-CBZ Conversion (Without Re-encoding Pages)
+- **Design:** Extract comic page images and any existing `ComicInfo.xml` from a `.cbr` using a user-configured or verified external tool (`unar` / `bsdtar` / `unrar`) into a bounded temporary staging directory (with strict symlink, traversal, entry-count, and size checks), then pack the exact untouched page bytes into a new `.cbz` archive (`ZIP_STORED` or `ZIP_DEFLATED`, never re-encoding JPEG/PNG/WebP images).
+- **Safety rules:** Never delete or overwrite the original `.cbr` file; create the new `.cbz` alongside it atomically without replacing existing files; clearly document that an external RAR extraction utility is required.
+- **Assessment:** Practical, safe future utility that avoids proprietary RAR writing while allowing users to manage comic metadata in standard `.cbz`.
+
+### 4. FB2.BZ2 and FB2.XZ (Bzip2 / LZMA-Compressed FictionBook)
+- **Metadata standard:** Identical FictionBook 2.0 XML (`Fb2Book`).
+- **Dependency & licensing:** Zero new dependencies — Python's standard library provides `bz2` and `lzma`.
+- **Security & write-support limitations:** Both formats can have extremely high compression ratios, so bounded streaming decompression (matching `_read_gzip_bounded()` with `MAX_FB2_BYTES`) is mandatory to defend against decompression bombs. Because `Fb2Book` now separates metadata from container I/O (`_fb2_container_read` / `_fb2_container_write`), adding `bzip2` and `xz` containers in a future release would be small and self-contained.
+- **Assessment:** Low-risk future extension if user demand warrants it.
+
+### 5. Formats Explicitly Out of Scope or Deferred
+- **CBA (ACE Comic Book Archive):** Explicitly **not planned**. The ACE archive format is obsolete, lacks maintained cross-platform open-source libraries, and historical `unace` parsers have a poor security track record.
+- **DRM-free MOBI / AZW3 (KF8):** High corruption risk when rewriting PalmDB record tables and EXTH headers; deprecated legacy formats. Deferred (read-only inspection would be required before considering any write path).
+- **M4B / MP3 (Audiobooks):** Common tagger `mutagen` is GPL-2.0-or-later (incompatible with an MIT-only standalone bundle without relicensing or choosing a permissive library), and large multi-hundred-MB files require specialized streaming/in-place atom handling. Deferred.

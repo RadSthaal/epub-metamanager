@@ -4,10 +4,12 @@ This document describes what data **EPUB MetaManager** processes locally, when o
 
 ## Offline-First Operation
 
-- All core editing features (opening, viewing, editing, cleaning, validating, batch-editing, content cleanup, backup restoration, and renaming EPUB and PDF files) work **100% offline**.
+- All core editing features (opening, viewing, editing, cleaning, previewing, validating, batch-editing, content cleanup, backup restoration, and renaming EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT files) work **100% offline**.
+- The Visual Content Cleanup Preview renders XHTML locally without JavaScript execution, network requests, or external file loading.
+- Optional **Tools → Validate EPUB with EPUBCheck…** executes a user-configured local `epubcheck.jar` and Java runtime strictly read-only on disk; EPUB MetaManager never downloads EPUBCheck automatically or transmits EPUB files to an online validator.
 - The application contains **no telemetry, analytics, crash-reporting uploads, advertising, or user tracking**.
 - No user account is required to use the application.
-- **No EPUB files, PDF files, book contents, local paths, or configuration files are ever uploaded** to external services.
+- **No ebook files (EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, CBT), book contents, local paths, or configuration files are ever uploaded** to external services.
 
 ## Optional External Metadata Providers
 
@@ -41,7 +43,7 @@ Notes and limitations:
 
 In Standard Mode, files are stored in your OS per-user application data directory (or in `./data/` beside the executable in Portable Mode):
 
-- `settings.json` — Non-secret UI and application preferences.
+- `settings.json` — Non-secret UI and application preferences, including recently opened folder paths (clearable anytime via **File → Recent Folders → Clear Recent Locations** or **Settings → General → Clear Recent Locations**) and optional local EPUBCheck/Java tool paths.
 - `genres.json` — Local genre catalog, aliases, hierarchy, and favorites.
 - `credentials.enc` or `credentials.json` — API credentials (only if persisted; absent in Session Only mode).
 - `logs/app.log` — Rotating application log (max 1 MB × 3 backups; credentials automatically redacted).
