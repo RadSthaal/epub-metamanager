@@ -1,18 +1,28 @@
-"""Multi-format document adapter layer (EPUB + PDF).
+"""Multi-format document adapter layer (EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT).
 
-PDF support uses pypdf (BSD-3-Clause, pure Python) with Document Info + XMP synchronization,
-encryption & digital-signature detection, backup creation, and atomic saving.
+- EPUB 2/3 via epub_metadata.Book
+- PDF via pypdf (Document Info + XMP synchronization)
+- FB2, FB2.ZIP, FBZ & FB2.GZ via secure lxml XML + stdlib zipfile/gzip containers
+- CBZ & CBT via ComicInfo.xml + stdlib zipfile/tarfile containers (preserving all comic pages byte-for-byte)
 """
-import copy, datetime, importlib.util, os, re, shutil, tempfile
+import base64, copy, datetime, gzip, importlib.util, io, os, re, shutil, tarfile, tempfile, zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from lxml import etree
 
-from epub_metadata import Book, EpubError, ExternalChange, KEYS, LISTS, empty_fields, validate_epub
+from epub_metadata import (
+    Book, EpubError, ExternalChange, KEYS, LISTS, MAX_ARCHIVE_ENTRIES, MAX_COVER_BYTES,
+    MAX_ENTRY_BYTES as MAX_SINGLE_ENTRY, MAX_TOTAL_UNCOMPRESSED, MAX_XML_BYTES, _parse_xml_safe,
+    _read_bounded, empty_fields, is_safe_archive_path, validate_epub,
+)
 
-SUPPORTED_EXTENSIONS = ('.epub', '.pdf')
+SUPPORTED_EXTENSIONS = ('.epub', '.pdf', '.fb2', '.fb2.zip', '.fbz', '.fb2.gz', '.cbz', '.cbt')
 MAX_PDF_BYTES = 250 * 1024 * 1024
+MAX_FB2_BYTES = 100 * 1024 * 1024
+_CBZ_IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
+FB2_NS = 'http://www.gribuser.ru/xml/fictionbook/2.0'
+XLINK_NS = 'http://www.w3.org/1999/xlink'
 
 X_NS = 'adobe:ns:meta/'
 RDF_NS = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'
@@ -30,6 +40,7 @@ class FormatCapabilities:
     readable_fields: frozenset
     writable_fields: frozenset
     supports_cover: bool = False
+    supports_cover_replace: bool = False
     supports_content_cleanup: bool = False
     supports_unknown_strip: bool = False
     limitations: tuple = ()
@@ -42,6 +53,7 @@ EPUB_CAPS = FormatCapabilities(
     readable_fields=frozenset(KEYS),
     writable_fields=frozenset(KEYS),
     supports_cover=True,
+    supports_cover_replace=True,
     supports_content_cleanup=True,
     supports_unknown_strip=True,
     limitations=('DRM/encrypted EPUBs are refused.',),
@@ -55,6 +67,7 @@ PDF_CAPS = FormatCapabilities(
     readable_fields=PDF_WRITABLE,
     writable_fields=PDF_WRITABLE,
     supports_cover=False,
+    supports_cover_replace=False,
     supports_content_cleanup=False,
     supports_unknown_strip=False,
     limitations=(
@@ -64,6 +77,232 @@ PDF_CAPS = FormatCapabilities(
         'Fields without standard PDF/XMP equivalents (title sort, author sort, series, ASIN, translators) are disabled.',
     ),
 )
+
+FB2_WRITABLE = frozenset({
+    'title', 'authors', 'tags', 'description', 'date', 'language',
+    'publisher', 'isbn', 'series', 'series_index', 'translators',
+})
+FB2_CAPS = FormatCapabilities(
+    format_id='fb2',
+    label='FB2',
+    extensions=('.fb2', '.fb2.zip', '.fbz', '.fb2.gz'),
+    readable_fields=FB2_WRITABLE,
+    writable_fields=FB2_WRITABLE,
+    supports_cover=True,
+    supports_cover_replace=True,
+    supports_content_cleanup=False,
+    supports_unknown_strip=False,
+    limitations=(
+        'Supports FictionBook 2.0 metadata and embedded cover binary replacement (.fb2, .fb2.zip, .fbz, .fb2.gz).',
+        'Unrelated XML elements, namespaces, embedded binaries, and ZIP archive entries are preserved.',
+        'Ambiguous ZIP archives containing multiple .fb2 files are refused.',
+    ),
+)
+
+CBZ_WRITABLE = frozenset({
+    'title', 'authors', 'contributors', 'tags', 'description', 'date',
+    'language', 'publisher', 'series', 'series_index', 'format',
+})
+CBZ_CAPS = FormatCapabilities(
+    format_id='cbz',
+    label='CBZ',
+    extensions=('.cbz',),
+    readable_fields=CBZ_WRITABLE,
+    writable_fields=CBZ_WRITABLE,
+    supports_cover=True,
+    supports_cover_replace=False,
+    supports_content_cleanup=False,
+    supports_unknown_strip=False,
+    limitations=(
+        'Uses ComicInfo.xml for metadata (Format field maps to ComicInfo Volume; Series Index maps to Issue Number).',
+        'Cover preview displays the first comic page; cover replacement is disabled to preserve original comic pages.',
+        'ComicInfo.xml is created only when saving explicit metadata edits.',
+    ),
+)
+
+CBT_CAPS = FormatCapabilities(
+    format_id='cbt',
+    label='CBT',
+    extensions=('.cbt',),
+    readable_fields=CBZ_WRITABLE,
+    writable_fields=CBZ_WRITABLE,
+    supports_cover=True,
+    supports_cover_replace=False,
+    supports_content_cleanup=False,
+    supports_unknown_strip=False,
+    limitations=(
+        'TAR-based comic archive using ComicInfo.xml (Format maps to Volume; Series Index maps to Issue Number).',
+        'Cover preview displays the first comic page; cover replacement is disabled to preserve original comic pages.',
+        'ComicInfo.xml is created only when saving explicit metadata edits; symlinks, hard links, and special TAR entries are refused.',
+    ),
+)
+
+
+def document_extension(path):
+    """Return normalized extension including compound '.fb2.zip' and '.fb2.gz'."""
+    name = Path(path).name.lower()
+    if name.endswith('.fb2.zip'):
+        return '.fb2.zip'
+    if name.endswith('.fb2.gz'):
+        return '.fb2.gz'
+    return Path(path).suffix.lower()
+
+
+def _detect_magic(path):
+    """Inspect leading file signature bytes rather than trusting filename extensions alone."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(512)
+    except OSError:
+        return 'unknown'
+    if head.startswith((b'PK\x03\x04', b'PK\x05\x06')):
+        return 'zip'
+    if head.startswith(b'\x1f\x8b'):
+        return 'gzip'
+    if head.startswith(b'BZh'):
+        return 'bzip2'
+    if head.startswith(b'\xfd7zXZ\x00'):
+        return 'xz'
+    if head.startswith(b'%PDF-'):
+        return 'pdf'
+    if len(head) >= 265 and head[257:262] == b'ustar':
+        return 'tar'
+    if len(head) == 512 and any(head):
+        # Classic V7 TAR without ustar magic: verify standard header checksum
+        try:
+            chk_raw = head[148:156].rstrip(b'\x00 ').decode('ascii')
+            if chk_raw:
+                expected = int(chk_raw, 8)
+                unsigned = sum(head[:148]) + 8 * 32 + sum(head[156:])
+                if expected == unsigned:
+                    return 'tar'
+        except (ValueError, UnicodeDecodeError):
+            pass
+    # Detect UTF-16 LE / BE XML (with or without BOM) and UTF-8 XML
+    if head.startswith(b'\xff\xfe'):
+        try:
+            if head[2:].decode('utf-16-le', errors='ignore').lstrip().startswith('<'):
+                return 'xml'
+        except Exception:
+            pass
+    if head.startswith(b'\xfe\xff'):
+        try:
+            if head[2:].decode('utf-16-be', errors='ignore').lstrip().startswith('<'):
+                return 'xml'
+        except Exception:
+            pass
+    stripped = head.lstrip()
+    if stripped.startswith(b'\xef\xbb\xbf'):
+        stripped = stripped[3:].lstrip()
+    if stripped.startswith(b'<'):
+        return 'xml'
+    return 'unknown'
+
+
+def _read_gzip_bounded(path, max_bytes=MAX_FB2_BYTES):
+    """Read a GZIP stream with strict uncompressed byte cap to prevent decompression bombs."""
+    chunks = []
+    total = 0
+    try:
+        with gzip.open(path, 'rb') as gz:
+            while True:
+                buf = gz.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise EpubError(f'GZIP uncompressed content exceeds safe size limit ({max_bytes // (1024 * 1024)} MB)')
+                chunks.append(buf)
+    except EpubError:
+        raise
+    except (OSError, EOFError, gzip.BadGzipFile) as e:
+        raise EpubError(f'Invalid GZIP archive: {e}') from e
+    return b''.join(chunks)
+
+
+def _tar_read_mode(path):
+    """Validate actual signature and determine safe tarfile open mode ('r:', 'r:gz', 'r:bz2', 'r:xz')."""
+    magic = _detect_magic(path)
+    if magic == 'tar':
+        return 'r:', 'w:'
+    if magic == 'gzip':
+        return 'r:gz', 'w:gz'
+    if magic == 'bzip2':
+        return 'r:bz2', 'w:bz2'
+    if magic == 'xz':
+        return 'r:xz', 'w:xz'
+    raise EpubError(f'File signature ({magic}) is not a valid TAR archive')
+
+
+def _normalize_tar_name(name):
+    s = str(name or '')
+    while s.startswith('./'):
+        s = s[2:]
+    return s
+
+
+def _check_tar_safety(tf):
+    """Stream TAR headers with tf.next(), enforcing entry count, type, path, duplicate, and size limits up front."""
+    members = []
+    seen = set()
+    total_unc = 0
+    while True:
+        m = tf.next()
+        if m is None:
+            break
+        if len(members) >= MAX_ARCHIVE_ENTRIES:
+            raise EpubError(f'TAR archive exceeds safe entry limit ({MAX_ARCHIVE_ENTRIES})')
+        if m.issym():
+            raise EpubError(f'TAR symbolic link refused: {m.name}')
+        if m.islnk():
+            raise EpubError(f'TAR hard link refused: {m.name}')
+        if m.ischr() or m.isblk() or m.isfifo() or m.isdev():
+            raise EpubError(f'TAR special device/FIFO entry refused: {m.name}')
+        if getattr(m, 'sparse', None):
+            raise EpubError(f'TAR sparse entry refused: {m.name}')
+        if not (m.isfile() or m.isdir()):
+            raise EpubError(f'Unsupported TAR entry type refused: {m.name}')
+        norm = _normalize_tar_name(m.name)
+        if norm in ('', '.'):
+            if m.isdir():
+                members.append(m)
+                continue
+            raise EpubError(f'Unsafe TAR entry name: {m.name!r}')
+        if not is_safe_archive_path(norm):
+            raise EpubError(f'Unsafe TAR path refused: {m.name}')
+        key = norm.rstrip('/')
+        if key in seen:
+            raise EpubError(f'TAR archive contains duplicate entry: {m.name}')
+        seen.add(key)
+        if m.isfile():
+            if m.size < 0 or m.size > MAX_SINGLE_ENTRY:
+                raise EpubError(f'TAR entry exceeds single-entry size limit: {m.name}')
+            total_unc += m.size
+            if total_unc > MAX_TOTAL_UNCOMPRESSED:
+                raise EpubError('TAR archive exceeds total uncompressed size limit')
+        members.append(m)
+    if not members:
+        raise EpubError('TAR archive is empty')
+    return members
+
+
+def _read_tar_member_bounded(tf, member, max_bytes):
+    """Read a TAR regular file entry with a hard byte limit independent of header size."""
+    f = tf.extractfile(member)
+    if f is None:
+        raise EpubError(f'Cannot read TAR entry: {member.name}')
+    chunks = []
+    total = 0
+    with f:
+        while True:
+            buf = f.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise EpubError(f'TAR entry exceeds safe size limit ({max_bytes // (1024 * 1024)} MB): {member.name}')
+            chunks.append(buf)
+    return b''.join(chunks)
 
 # Attach format metadata onto existing EPUB Book class without rewriting it
 Book.format_id = 'epub'
@@ -542,33 +781,1241 @@ class PdfBook:
         return True
 
 
-def open_document(path):
-    """Open an EPUB or PDF file using the appropriate format handler."""
+# ---- FB2 & FB2.ZIP Support
+def _xml_ln(el):
+    return etree.QName(el).localname.lower() if isinstance(el.tag, str) else ''
+
+
+def _child(parent, local_name):
+    if parent is None:
+        return None
+    for c in parent:
+        if _xml_ln(c) == local_name:
+            return c
+    return None
+
+
+def _children(parent, local_name):
+    if parent is None:
+        return []
+    return [c for c in parent if _xml_ln(c) == local_name]
+
+
+def _tag_in_ns(parent, local_name):
+    if parent is not None and isinstance(parent.tag, str) and parent.tag.startswith('{'):
+        ns = parent.tag[1:].split('}', 1)[0]
+        return f'{{{ns}}}{local_name}'
+    return local_name
+
+
+def _ensure_child(parent, local_name):
+    c = _child(parent, local_name)
+    if c is None:
+        c = etree.SubElement(parent, _tag_in_ns(parent, local_name))
+    return c
+
+
+def _check_zip_safety(zf):
+    infolist = zf.infolist()
+    if not infolist:
+        raise EpubError('Archive is empty')
+    if len(infolist) > MAX_ARCHIVE_ENTRIES:
+        raise EpubError(f'Archive exceeds safe entry limit ({MAX_ARCHIVE_ENTRIES})')
+    seen = set()
+    total_unc = 0
+    for info in infolist:
+        if info.filename in seen:
+            raise EpubError(f'Archive contains duplicate entry: {info.filename}')
+        seen.add(info.filename)
+        if not is_safe_archive_path(info.filename):
+            raise EpubError(f'Unsafe archive path: {info.filename}')
+        if info.flag_bits & 1:
+            raise EpubError(f'Encrypted ZIP entry refused: {info.filename}')
+        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+            raise EpubError(f'Archive symlink refused: {info.filename}')
+        if info.file_size > MAX_SINGLE_ENTRY:
+            raise EpubError(f'Archive entry exceeds single-entry size limit: {info.filename}')
+        total_unc += info.file_size
+        if total_unc > MAX_TOTAL_UNCOMPRESSED:
+            raise EpubError('Archive exceeds total uncompressed size limit')
+    return infolist
+
+
+def _fb2_zip_entry(zf):
+    infolist = _check_zip_safety(zf)
+    fb2s = [i.filename for i in infolist if not i.is_dir() and i.filename.lower().endswith('.fb2')]
+    if len(fb2s) == 0:
+        raise EpubError('FB2.ZIP archive contains no .fb2 document')
+    if len(fb2s) > 1:
+        raise EpubError(f'Ambiguous FB2.ZIP archive contains {len(fb2s)} .fb2 documents; refusing to edit')
+    return fb2s[0]
+
+
+def _fb2_person_name(el):
+    parts = []
+    for k in ('first-name', 'middle-name', 'last-name'):
+        c = _child(el, k)
+        if c is not None and (c.text or '').strip():
+            parts.append(c.text.strip())
+    if parts:
+        return ' '.join(parts)
+    nick = _child(el, 'nickname')
+    return (nick.text or '').strip() if nick is not None else ''
+
+
+def _fb2_make_person(parent, tag_name, full_name):
+    el = etree.SubElement(parent, _tag_in_ns(parent, tag_name))
+    s = str(full_name or '').strip()
+    if ',' in s and s.count(',') == 1:
+        last, first = [x.strip() for x in s.split(',', 1)]
+        if first:
+            etree.SubElement(el, _tag_in_ns(el, 'first-name')).text = first
+        if last:
+            etree.SubElement(el, _tag_in_ns(el, 'last-name')).text = last
+    else:
+        toks = s.split()
+        if len(toks) == 1:
+            etree.SubElement(el, _tag_in_ns(el, 'last-name')).text = toks[0]
+        elif len(toks) == 2:
+            etree.SubElement(el, _tag_in_ns(el, 'first-name')).text = toks[0]
+            etree.SubElement(el, _tag_in_ns(el, 'last-name')).text = toks[1]
+        elif len(toks) >= 3:
+            etree.SubElement(el, _tag_in_ns(el, 'first-name')).text = toks[0]
+            etree.SubElement(el, _tag_in_ns(el, 'middle-name')).text = ' '.join(toks[1:-1])
+            etree.SubElement(el, _tag_in_ns(el, 'last-name')).text = toks[-1]
+    return el
+
+
+def _fb2_cover_href(title_info):
+    cp = _child(title_info, 'coverpage')
+    if cp is None:
+        return None
+    img = _child(cp, 'image')
+    if img is None:
+        return None
+    for k, v in img.attrib.items():
+        if k.endswith('}href') or k == 'href':
+            return str(v or '').lstrip('#').strip() or None
+    return None
+
+
+_FB2_TITLE_INFO_ORDER = (
+    'genre', 'author', 'book-title', 'annotation', 'keywords', 'date',
+    'coverpage', 'lang', 'src-lang', 'translator', 'sequence',
+)
+_FB2_PUBLISH_INFO_ORDER = (
+    'book-name', 'publisher', 'city', 'year', 'isbn', 'sequence',
+)
+_FB2_DESC_ORDER = (
+    'title-info', 'src-title-info', 'document-info', 'publish-info', 'custom-info', 'output',
+)
+_FB2_VALID_GENRES = frozenset({
+    'sf_history', 'sf_action', 'sf_epic', 'sf_heroic', 'sf_detective', 'sf_cyberpunk',
+    'sf_space', 'sf_social', 'sf_horror', 'sf_humor', 'sf_fantasy', 'sf',
+    'det_classic', 'det_police', 'det_action', 'det_irony', 'det_history', 'det_espionage',
+    'det_crime', 'det_political', 'det_maniac', 'det_hard', 'thriller', 'detective',
+    'prose_classic', 'prose_history', 'prose_contemporary', 'prose_counter', 'prose_rus_classic',
+    'prose_su_classics', 'love_contemporary', 'love_history', 'love_detective', 'love_short',
+    'love_erotica', 'adv_western', 'adv_history', 'adv_indian', 'adv_maritime', 'adv_geo',
+    'adv_animal', 'adventure', 'child_tale', 'child_verse', 'child_prose', 'child_sf',
+    'child_det', 'child_adv', 'child_education', 'children', 'poetry', 'dramaturgy',
+    'antique_ant', 'antique_european', 'antique_russian', 'antique_east', 'antique_myths', 'antique',
+    'sci_history', 'sci_psychology', 'sci_culture', 'sci_religion', 'sci_philosophy', 'sci_politics',
+    'sci_business', 'sci_juris', 'sci_linguistic', 'sci_medicine', 'sci_phys', 'sci_math',
+    'sci_chem', 'sci_biology', 'sci_tech', 'science', 'comp_www', 'comp_programming',
+    'comp_hard', 'comp_soft', 'comp_db', 'comp_osnet', 'computers', 'ref_encyc', 'ref_dict',
+    'ref_ref', 'ref_guide', 'reference', 'nonf_biography', 'nonf_publicism', 'nonf_criticism',
+    'nonfiction', 'design', 'religion_rel', 'religion_esoterics', 'religion_self', 'religion',
+    'humor_anecdote', 'humor_prose', 'humor_verse', 'humor', 'home_cooking', 'home_pets',
+    'home_crafts', 'home_entertain', 'home_health', 'home_garden', 'home_diy', 'home_sport',
+    'home_sex', 'home', 'other',
+})
+_FB2_LABEL_TO_CODE = {
+    'science fiction': 'sf', 'sci-fi': 'sf', 'scifi': 'sf', 'space opera': 'sf_space',
+    'fantasy': 'sf_fantasy', 'epic fantasy': 'sf_epic', 'heroic fantasy': 'sf_heroic',
+    'cyberpunk': 'sf_cyberpunk', 'dystopian': 'sf_social', 'horror': 'sf_horror',
+    'mystery': 'detective', 'detective': 'detective', 'detective fiction': 'detective',
+    'crime': 'det_crime', 'crime fiction': 'det_crime', 'true crime': 'det_crime',
+    'thriller': 'thriller', 'psychological thriller': 'thriller', 'suspense': 'thriller',
+    'romance': 'love_contemporary', 'dark romance': 'love_contemporary',
+    'romantic comedy': 'love_contemporary', 'historical romance': 'love_history',
+    'historical fiction': 'prose_history', 'contemporary': 'prose_contemporary',
+    'classics': 'prose_classic', 'classic': 'prose_classic', 'classic fiction': 'prose_classic',
+    'drama': 'dramaturgy', 'poetry': 'poetry',
+    'adventure': 'adventure', 'action': 'adventure', 'western': 'adv_western',
+    'comedy': 'humor', 'humor': 'humor', 'humour': 'humor',
+    'biography': 'nonf_biography', 'non-fiction': 'nonfiction', 'nonfiction': 'nonfiction',
+    'children': 'children', 'young adult': 'child_prose', 'science': 'science',
+    'history': 'sci_history', 'philosophy': 'sci_philosophy', 'psychology': 'sci_psychology',
+    'religion': 'religion', 'reference': 'reference', 'computers': 'computers',
+}
+
+
+def _insert_in_schema_order(parent, new_el, order_tuple):
+    """Insert new_el into parent respecting XML Schema <xs:sequence> element order."""
+    rank_map = {name: i for i, name in enumerate(order_tuple)}
+    target_rank = rank_map.get(_xml_ln(new_el), len(order_tuple))
+    insert_idx = len(parent)
+    for i, child in enumerate(parent):
+        if not isinstance(child.tag, str):
+            continue
+        cr = rank_map.get(_xml_ln(child), len(order_tuple))
+        if cr > target_rank:
+            insert_idx = i
+            break
+    parent.insert(insert_idx, new_el)
+    return new_el
+
+
+def _ensure_child_ordered(parent, name, order_tuple):
+    c = _child(parent, name)
+    if c is None:
+        c = etree.Element(_tag_in_ns(parent, name))
+        _insert_in_schema_order(parent, c, order_tuple)
+    return c
+
+
+def _map_fb2_genres_and_keywords(tags):
+    """Map user tags into XSD-valid FictionBook 2.0 genre codes plus optional custom keywords."""
+    codes, custom = [], []
+    seen_codes, seen_custom = set(), set()
+    for raw in (tags or []):
+        s = str(raw or '').strip()
+        if not s:
+            continue
+        low = s.casefold()
+        if low in _FB2_VALID_GENRES:
+            code = low
+        elif low in _FB2_LABEL_TO_CODE:
+            code = _FB2_LABEL_TO_CODE[low]
+        else:
+            if low not in seen_custom:
+                seen_custom.add(low)
+                custom.append(s)
+            continue
+        if code not in seen_codes:
+            seen_codes.add(code)
+            codes.append(code)
+    if not codes:
+        codes = ['other']
+    return codes, custom
+
+
+def _validate_calendar_date(date_str):
+    """Validate YYYY, YYYY-MM, or YYYY-MM-DD against real calendar dates; return (year, month, day) or raise EpubError."""
+    s = str(date_str or '').strip()
+    if not s:
+        return ('', '', '')
+    m = re.fullmatch(r'(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?', s)
+    if not m:
+        raise EpubError(f'Invalid date format "{s}": expected YYYY, YYYY-MM, or YYYY-MM-DD')
+    yr = int(m.group(1))
+    if not (1 <= yr <= 9999):
+        raise EpubError(f'Invalid year in date "{s}"')
+    mo = int(m.group(2)) if m.group(2) is not None else None
+    dy = int(m.group(3)) if m.group(3) is not None else None
+    if mo is not None:
+        if not (1 <= mo <= 12):
+            raise EpubError(f'Invalid month in date "{s}"')
+    if dy is not None:
+        try:
+            datetime.date(yr, mo, dy)
+        except ValueError as e:
+            raise EpubError(f'Invalid calendar date "{s}": {e}') from e
+    return (f'{yr:04d}', (f'{mo:02d}' if mo is not None else ''), (f'{dy:02d}' if dy is not None else ''))
+
+
+def _fb2_body_image_refs(root):
+    """Return set of binary IDs referenced outside <coverpage> (e.g. inside <body> or <annotation>)."""
+    refs = set()
+    desc = _child(root, 'description')
+    ti = _child(desc, 'title-info') if desc is not None else None
+    cp = _child(ti, 'coverpage') if ti is not None else None
+    cp_nodes = set(cp.iter()) if cp is not None else set()
+    for node in root.iter():
+        if node in cp_nodes or not isinstance(node.tag, str):
+            continue
+        if _xml_ln(node) == 'image':
+            for k, v in node.attrib.items():
+                if k.endswith('}href') or k == 'href':
+                    cid = str(v or '').lstrip('#').strip()
+                    if cid:
+                        refs.add(cid)
+    return refs
+
+
+def _fb2_unique_cover_id(root, fmt, current_cover_id=None):
+    """Choose a safe binary ID for the cover that never collides with unrelated or body-shared images."""
+    ext = 'png' if fmt == 'PNG' else 'jpg'
+    all_bin_ids = {(b.get('id') or '').strip() for b in _children(root, 'binary') if (b.get('id') or '').strip()}
+    body_refs = _fb2_body_image_refs(root)
+    # Only reuse current_cover_id if it is NOT referenced outside <coverpage> and extension matches format
+    if current_cover_id and current_cover_id not in body_refs:
+        low = current_cover_id.lower()
+        if (fmt == 'PNG' and low.endswith('.png')) or (fmt == 'JPEG' and low.endswith(('.jpg', '.jpeg'))):
+            return current_cover_id
+    used = all_bin_ids | body_refs
+    base = f'cover.{ext}'
+    if base not in used:
+        return base
+    n = 1
+    while f'cover_{n}.{ext}' in used:
+        n += 1
+    return f'cover_{n}.{ext}'
+
+
+def _fb2_detect_encoding(raw_bytes):
+    """Preserve UTF-16 or declared XML encoding when serializing FictionBook XML."""
+    if raw_bytes.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return 'utf-16'
+    m = re.match(rb'\s*<\?xml[^>]+encoding=["\']([^"\']+)["\']', raw_bytes[:200], re.I)
+    if m:
+        enc = m.group(1).decode('ascii', errors='ignore').strip().lower()
+        if enc in ('utf-8', 'utf-16', 'utf-16-le', 'utf-16-be', 'windows-1251', 'cp1251', 'iso-8859-1', 'koi8-r'):
+            return enc
+    return 'utf-8'
+
+
+def _fb2_container_read(path, container_kind):
+    """Read raw FictionBook XML bytes from an XML, ZIP (.fb2.zip/.fbz), or GZIP (.fb2.gz) container."""
     p = Path(path)
-    ext = p.suffix.lower()
+    if container_kind == 'zip':
+        try:
+            with zipfile.ZipFile(p, 'r') as zf:
+                # Enforce safety limits BEFORE decompressing the entire archive with testzip()
+                entry = _fb2_zip_entry(zf)
+                bad = zf.testzip()
+                if bad is not None:
+                    raise EpubError(f'Corrupt ZIP entry: {bad}')
+                return _read_bounded(zf, entry, MAX_FB2_BYTES), entry
+        except EpubError:
+            raise
+        except (zipfile.BadZipFile, OSError) as e:
+            raise EpubError(f'Invalid FB2 ZIP archive: {e}') from e
+    if container_kind == 'gzip':
+        return _read_gzip_bounded(p, MAX_FB2_BYTES), None
+    if container_kind == 'xml':
+        if p.stat().st_size > MAX_FB2_BYTES:
+            raise EpubError(f'FB2 file exceeds safe size limit ({MAX_FB2_BYTES // (1024 * 1024)} MB)')
+        return p.read_bytes(), None
+    raise EpubError(f'Unsupported FB2 container signature: {container_kind}')
+
+
+def _fb2_container_write(src_path, dst_tmp, new_xml, container_kind, fb2_entry=None):
+    """Write updated FictionBook XML bytes into an XML, ZIP, or GZIP container preserving unrelated entries & comments."""
+    if container_kind == 'zip':
+        with zipfile.ZipFile(src_path, 'r') as zin, zipfile.ZipFile(dst_tmp, 'w') as zout:
+            if zin.comment:
+                zout.comment = zin.comment
+            for zi in zin.infolist():
+                ni = zipfile.ZipInfo(zi.filename, zi.date_time)
+                ni.external_attr, ni.compress_type = zi.external_attr, zi.compress_type
+                ni.comment = zi.comment
+                if zi.filename == fb2_entry:
+                    zout.writestr(ni, new_xml)
+                else:
+                    with zin.open(zi, 'r') as src, zout.open(ni, 'w') as dst:
+                        shutil.copyfileobj(src, dst, 65536)
+    elif container_kind == 'gzip':
+        with open(dst_tmp, 'wb') as raw_f:
+            with gzip.GzipFile(filename='', mode='wb', fileobj=raw_f, mtime=0) as gz:
+                gz.write(new_xml)
+    else:
+        Path(dst_tmp).write_bytes(new_xml)
+
+
+def validate_fb2(path):
+    """Validate an FB2, FB2.ZIP, FBZ, or FB2.GZ file structurally & semantically (including backup .bak/.tmp files)."""
+    p = Path(path)
+    errors, warnings = [], []
+    try:
+        magic = _detect_magic(p)
+        ext = document_extension(p)
+        if ext in ('.fb2.zip', '.fbz') and magic != 'zip':
+            return {'ok': False, 'errors': [f'Invalid {ext.upper()} signature (detected {magic}, expected ZIP)'], 'warnings': [], 'version': ''}
+        if ext == '.fb2.gz' and magic != 'gzip':
+            return {'ok': False, 'errors': [f'Invalid FB2.GZ signature (detected {magic}, expected GZIP)'], 'warnings': [], 'version': ''}
+        if ext == '.fb2' and magic != 'xml':
+            return {'ok': False, 'errors': [f'Invalid FB2 signature (detected {magic}, expected XML)'], 'warnings': [], 'version': ''}
+        if magic not in ('xml', 'zip', 'gzip'):
+            return {'ok': False, 'errors': [f'Unrecognized FB2 container signature: {magic}'], 'warnings': [], 'version': ''}
+        raw, _ = _fb2_container_read(p, magic)
+        root = _parse_xml_safe(raw)
+        if _xml_ln(root) != 'fictionbook':
+            errors.append(f'Unexpected root element: {root.tag}')
+        desc = _child(root, 'description')
+        ti = _child(desc, 'title-info') if desc is not None else None
+        if desc is None or ti is None:
+            errors.append('Missing <description>/<title-info>')
+        else:
+            # Report schema order / year warnings without rejecting imperfect pre-existing backups
+            pi = _child(desc, 'publish-info')
+            if pi is not None:
+                yr = _child(pi, 'year')
+                if yr is not None and (yr.text or '').strip() and not re.fullmatch(r'-?\d{4}', (yr.text or '').strip()):
+                    warnings.append(f'<publish-info>/<year> is not a 4-digit year: {(yr.text or "").strip()!r}')
+            cov_id = _fb2_cover_href(ti)
+            if cov_id:
+                bin_ids = {(b.get('id') or '').strip() for b in _children(root, 'binary')}
+                if cov_id not in bin_ids:
+                    warnings.append(f'Cover reference #{cov_id} has no matching <binary> element')
+    except Exception as e:
+        errors.append(f'Invalid FB2: {e}')
+    return {'ok': not errors, 'errors': errors, 'warnings': warnings, 'version': '2.0'}
+
+
+class Fb2Book:
+    """FictionBook 2.0 (.fb2, .fb2.zip, .fbz, .fb2.gz) document handler separating metadata from container."""
+    format_id = 'fb2'
+    format_label = 'FB2'
+    capabilities = FB2_CAPS
+    is_signed = False
+
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        self.load()
+
+    def load(self):
+        st = self.path.stat()
+        if st.st_size > MAX_FB2_BYTES:
+            raise EpubError(f'FB2 file exceeds safe size limit ({MAX_FB2_BYTES // (1024 * 1024)} MB)')
+        ext = document_extension(self.path)
+        magic = _detect_magic(self.path)
+        if ext in ('.fb2.zip', '.fbz'):
+            if magic != 'zip':
+                raise EpubError(f'File signature ({magic}) does not match {ext.upper()} ZIP container')
+            self.container_kind = 'zip'
+        elif ext == '.fb2.gz':
+            if magic != 'gzip':
+                raise EpubError(f'File signature ({magic}) does not match FB2.GZ GZIP container')
+            self.container_kind = 'gzip'
+        elif ext == '.fb2':
+            if magic != 'xml':
+                raise EpubError(f'File signature ({magic}) does not match uncompressed FB2 XML')
+            self.container_kind = 'xml'
+        else:
+            if magic not in ('xml', 'zip', 'gzip'):
+                raise EpubError(f'Unsupported FB2 container signature: {magic}')
+            self.container_kind = magic
+
+        self.is_zip = (self.container_kind == 'zip')
+        self.raw, self.fb2_entry = _fb2_container_read(self.path, self.container_kind)
+
+        try:
+            root = _parse_xml_safe(self.raw)
+        except Exception as e:
+            raise EpubError(f'Invalid FB2 XML: {e}') from e
+        if _xml_ln(root) != 'fictionbook':
+            raise EpubError('Not a valid FictionBook (<FictionBook>) XML document')
+
+        desc = _child(root, 'description')
+        ti = _child(desc, 'title-info')
+        pi = _child(desc, 'publish-info')
+        if ti is None:
+            raise EpubError('FB2 document missing <description>/<title-info>')
+
+        f = empty_fields()
+        bt = _child(ti, 'book-title')
+        f['title'] = (bt.text or '').strip() if bt is not None else ''
+        f['authors'] = [n for n in (_fb2_person_name(a) for a in _children(ti, 'author')) if n]
+        f['translators'] = [n for n in (_fb2_person_name(a) for a in _children(ti, 'translator')) if n]
+        genre_tags = [(g.text or '').strip() for g in _children(ti, 'genre') if (g.text or '').strip()]
+        kw_el = _child(ti, 'keywords')
+        kw_tags = [x.strip() for x in (kw_el.text or '').split(',') if x.strip()] if kw_el is not None else []
+        seen_t = set()
+        merged_tags = []
+        for t in genre_tags + kw_tags:
+            if t.casefold() not in seen_t:
+                seen_t.add(t.casefold())
+                merged_tags.append(t)
+        f['tags'] = merged_tags
+        lang = _child(ti, 'lang')
+        f['language'] = (lang.text or '').strip() if lang is not None else ''
+        ann = _child(ti, 'annotation')
+        if ann is not None:
+            f['description'] = '\n\n'.join(
+                ' '.join(''.join(p.itertext()).split()) for p in ann if ''.join(p.itertext()).strip()
+            ) or ' '.join(''.join(ann.itertext()).split())
+        seq = _child(ti, 'sequence')
+        if seq is not None:
+            f['series'] = (seq.get('name') or '').strip()
+            f['series_index'] = (seq.get('number') or '').strip()
+        # Prefer full <title-info>/<date> over 4-digit <publish-info>/<year> when reading
+        dt = _child(ti, 'date')
+        if dt is not None:
+            f['date'] = (dt.get('value') or dt.text or '').strip()
+        if pi is not None:
+            pub = _child(pi, 'publisher')
+            f['publisher'] = (pub.text or '').strip() if pub is not None else ''
+            isbn = _child(pi, 'isbn')
+            f['isbn'] = (isbn.text or '').strip() if isbn is not None else ''
+            if not f['date']:
+                yr = _child(pi, 'year')
+                f['date'] = (yr.text or '').strip() if yr is not None else ''
+
+        self.cover_id = _fb2_cover_href(ti)
+        self._cover_raw = None
+        if self.cover_id:
+            for b_el in _children(root, 'binary'):
+                if (b_el.get('id') or '').strip() == self.cover_id:
+                    try:
+                        raw_cov = base64.b64decode((b_el.text or '').strip(), validate=False)
+                        if raw_cov and len(raw_cov) <= MAX_COVER_BYTES:
+                            self._cover_raw = raw_cov
+                    except Exception:
+                        pass
+                    break
+
+        self.fields = f
+        self.orig = copy.deepcopy(f)
+        self.sig = (st.st_mtime_ns, st.st_size)
+        if ext == '.fbz':
+            lbl = 'FBZ'
+        elif self.container_kind == 'zip':
+            lbl = 'FB2.ZIP'
+        elif self.container_kind == 'gzip':
+            lbl = 'FB2.GZ'
+        else:
+            lbl = 'FB2'
+        self.format_label = lbl
+        self.version = f'{lbl} 2.0'
+        self.info = {'primary': f['isbn'] or '', 'uuid': '', 'modified': '', 'version': self.version}
+        self.unknown = []
+        self.cover_path = self.cover_id if self._cover_raw else None
+        self.has_cover = self._cover_raw is not None
+        self.cover_new = None
+        self.strip = False
+
+    @property
+    def dirty(self):
+        return self.fields != self.orig or self.cover_new is not None
+
+    def reset(self):
+        self.fields = copy.deepcopy(self.orig)
+        self.cover_new = None
+        self.strip = False
+
+    def cover_bytes(self):
+        if self.cover_new:
+            return self.cover_new
+        return self._cover_raw
+
+    def set_cover(self, data):
+        target_fmt = None
+        if self.cover_id:
+            low = self.cover_id.lower()
+            if low.endswith(('.jpg', '.jpeg')):
+                target_fmt = 'JPEG'
+            elif low.endswith('.png'):
+                target_fmt = 'PNG'
+        prepared, _out_fmt = Book._prepare_cover_bytes(data, target_fmt=target_fmt)
+        self.cover_new = prepared
+
+    def _check_unchanged(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            raise ExternalChange('File no longer accessible')
+        if (st.st_mtime_ns, st.st_size) != self.sig:
+            raise ExternalChange('File changed on disk since it was loaded')
+
+    def save(self, backup=True):
+        if not self.dirty:
+            return False
+        self._check_unchanged()
+        ch = {k for k in FB2_WRITABLE if self.fields[k] != self.orig[k]}
+
+        # Format-aware validation BEFORE mutating XML
+        if 'title' in ch and not self.fields['title'].strip():
+            raise EpubError('FictionBook <book-title> is required and cannot be empty.')
+        if 'language' in ch and not self.fields['language'].strip():
+            raise EpubError('FictionBook <lang> is required and cannot be empty.')
+        if 'series_index' in ch and self.fields['series_index'].strip():
+            if not re.fullmatch(r'-?\d+', self.fields['series_index'].strip()):
+                raise EpubError(f'FictionBook <sequence number="..."> must be an integer, got {self.fields["series_index"]!r}')
+        parsed_date = None
+        if 'date' in ch:
+            parsed_date = _validate_calendar_date(self.fields['date'])
+
+        root = _parse_xml_safe(self.raw)
+        desc = _child(root, 'description')
+        if desc is None:
+            desc = etree.Element(_tag_in_ns(root, 'description'))
+            root.insert(0, desc)
+        ti = _ensure_child_ordered(desc, 'title-info', _FB2_DESC_ORDER)
+
+        if 'title' in ch:
+            _ensure_child_ordered(ti, 'book-title', _FB2_TITLE_INFO_ORDER).text = self.fields['title'].strip()
+        if 'authors' in ch:
+            existing_by_name = {}
+            for old in _children(ti, 'author'):
+                nm = _fb2_person_name(old)
+                if nm and nm not in existing_by_name:
+                    existing_by_name[nm] = old
+                ti.remove(old)
+            for name in self.fields['authors']:
+                if name in existing_by_name:
+                    _insert_in_schema_order(ti, existing_by_name[name], _FB2_TITLE_INFO_ORDER)
+                else:
+                    el = etree.Element(_tag_in_ns(ti, 'author'))
+                    _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
+                    # Populate person sub-elements directly
+                    tmp_p = etree.Element('tmp')
+                    built = _fb2_make_person(tmp_p, 'author', name)
+                    for sub in list(built):
+                        el.append(sub)
+        if 'translators' in ch:
+            existing_tr = {}
+            for old in _children(ti, 'translator'):
+                nm = _fb2_person_name(old)
+                if nm and nm not in existing_tr:
+                    existing_tr[nm] = old
+                ti.remove(old)
+            for name in self.fields['translators']:
+                if name in existing_tr:
+                    _insert_in_schema_order(ti, existing_tr[name], _FB2_TITLE_INFO_ORDER)
+                else:
+                    el = etree.Element(_tag_in_ns(ti, 'translator'))
+                    _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
+                    tmp_p = etree.Element('tmp')
+                    built = _fb2_make_person(tmp_p, 'translator', name)
+                    for sub in list(built):
+                        el.append(sub)
+        if 'tags' in ch:
+            codes, custom_kw = _map_fb2_genres_and_keywords(self.fields['tags'])
+            for old in _children(ti, 'genre'):
+                ti.remove(old)
+            for code in codes:
+                g_el = etree.Element(_tag_in_ns(ti, 'genre'))
+                g_el.text = code
+                _insert_in_schema_order(ti, g_el, _FB2_TITLE_INFO_ORDER)
+            kw_el = _child(ti, 'keywords')
+            if custom_kw:
+                if kw_el is None:
+                    kw_el = _ensure_child_ordered(ti, 'keywords', _FB2_TITLE_INFO_ORDER)
+                kw_el.text = ', '.join(custom_kw)
+            elif kw_el is not None:
+                ti.remove(kw_el)
+        if 'language' in ch:
+            _ensure_child_ordered(ti, 'lang', _FB2_TITLE_INFO_ORDER).text = self.fields['language'].strip()
+        if 'description' in ch:
+            old_ann = _child(ti, 'annotation')
+            if old_ann is not None:
+                ti.remove(old_ann)
+            if self.fields['description'].strip():
+                ann = etree.Element(_tag_in_ns(ti, 'annotation'))
+                for para in [p.strip() for p in re.split(r'\n\s*\n', self.fields['description']) if p.strip()]:
+                    etree.SubElement(ann, _tag_in_ns(ann, 'p')).text = para
+                _insert_in_schema_order(ti, ann, _FB2_TITLE_INFO_ORDER)
+        if 'series' in ch or 'series_index' in ch:
+            seq = _child(ti, 'sequence')
+            if self.fields['series'].strip():
+                if seq is None:
+                    seq = _ensure_child_ordered(ti, 'sequence', _FB2_TITLE_INFO_ORDER)
+                seq.set('name', self.fields['series'].strip())
+                if self.fields['series_index'].strip():
+                    seq.set('number', self.fields['series_index'].strip())
+                elif 'number' in seq.attrib:
+                    del seq.attrib['number']
+            elif seq is not None:
+                ti.remove(seq)
+        if 'date' in ch:
+            yr_s, mo_s, dy_s = parsed_date
+            dt_el = _child(ti, 'date')
+            if yr_s:
+                if dt_el is None:
+                    dt_el = _ensure_child_ordered(ti, 'date', _FB2_TITLE_INFO_ORDER)
+                full_str = self.fields['date'].strip()
+                dt_el.text = full_str
+                if yr_s and mo_s and dy_s:
+                    dt_el.set('value', f'{yr_s}-{mo_s}-{dy_s}')
+                elif 'value' in dt_el.attrib:
+                    del dt_el.attrib['value']
+            elif dt_el is not None:
+                ti.remove(dt_el)
+            # Update <publish-info>/<year> strictly with 4-digit year ONLY
+            pi_existing = _child(desc, 'publish-info')
+            if yr_s and pi_existing is not None:
+                yr_el = _ensure_child_ordered(pi_existing, 'year', _FB2_PUBLISH_INFO_ORDER)
+                yr_el.text = yr_s
+            elif not yr_s and pi_existing is not None:
+                yr_el = _child(pi_existing, 'year')
+                if yr_el is not None:
+                    pi_existing.remove(yr_el)
+        if ch & {'publisher', 'isbn'}:
+            pi = _ensure_child_ordered(desc, 'publish-info', _FB2_DESC_ORDER)
+            for fk, tag in (('publisher', 'publisher'), ('isbn', 'isbn')):
+                if fk in ch:
+                    el = _child(pi, tag)
+                    val = self.fields[fk].strip()
+                    if val:
+                        if el is None:
+                            el = _ensure_child_ordered(pi, tag, _FB2_PUBLISH_INFO_ORDER)
+                        el.text = val
+                    elif el is not None:
+                        pi.remove(el)
+
+        new_cover_id = None
+        if self.cover_new is not None:
+            from PIL import Image
+            with Image.open(io.BytesIO(self.cover_new)) as im:
+                fmt = (im.format or 'JPEG').upper()
+            mt = 'image/png' if fmt == 'PNG' else 'image/jpeg'
+            cid = _fb2_unique_cover_id(root, fmt, current_cover_id=self.cover_id)
+            new_cover_id = cid
+            cp = _ensure_child_ordered(ti, 'coverpage', _FB2_TITLE_INFO_ORDER)
+            img = _child(cp, 'image')
+            if img is None:
+                img = etree.SubElement(cp, _tag_in_ns(cp, 'image'))
+                img.set(f'{{{XLINK_NS}}}href', f'#{cid}')
+            else:
+                href_attr = next((k for k in img.attrib if k.endswith('}href') or k == 'href'), f'{{{XLINK_NS}}}href')
+                img.set(href_attr, f'#{cid}')
+            bin_el = next((b for b in _children(root, 'binary') if (b.get('id') or '').strip() == cid), None)
+            if bin_el is None:
+                bin_el = etree.SubElement(root, _tag_in_ns(root, 'binary'))
+                bin_el.set('id', cid)
+            bin_el.set('content-type', mt)
+            bin_el.text = base64.b64encode(self.cover_new).decode('ascii')
+
+        out_enc = _fb2_detect_encoding(self.raw)
+        try:
+            new_xml = etree.tostring(root.getroottree(), xml_declaration=True, encoding=out_enc)
+        except (LookupError, UnicodeEncodeError):
+            new_xml = etree.tostring(root.getroottree(), xml_declaration=True, encoding='utf-8')
+        tmp = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix='.fb2edit-', suffix='.tmp', dir=str(self.path.parent))
+            os.close(fd)
+            tmp = Path(tmp_name)
+            _fb2_container_write(self.path, tmp, new_xml, self.container_kind, self.fb2_entry)
+            val = validate_fb2(tmp)
+            if not val['ok']:
+                raise EpubError('FB2 save verification failed: ' + '; '.join(val['errors']))
+            # Post-save round-trip verification of edited fields & cover reference
+            chk_raw, _ = _fb2_container_read(tmp, self.container_kind)
+            chk_root = _parse_xml_safe(chk_raw)
+            chk_ti = _child(_child(chk_root, 'description'), 'title-info')
+            if 'title' in ch and ((_child(chk_ti, 'book-title').text or '').strip() != self.fields['title'].strip()):
+                raise EpubError('FB2 save verification failed: reloaded title mismatch')
+            if new_cover_id is not None:
+                if _fb2_cover_href(chk_ti) != new_cover_id:
+                    raise EpubError('FB2 save verification failed: cover reference mismatch')
+                cov_bin = next((b for b in _children(chk_root, 'binary') if (b.get('id') or '').strip() == new_cover_id), None)
+                if cov_bin is None or base64.b64decode((cov_bin.text or '').strip()) != self.cover_new:
+                    raise EpubError('FB2 save verification failed: cover binary mismatch')
+            self._check_unchanged()
+            if backup:
+                b, n = self.path.with_name(self.path.name + '.bak'), 0
+                while b.exists():
+                    n += 1
+                    b = self.path.with_name(f'{self.path.name}.bak{n}')
+                shutil.copy2(self.path, b)
+            shutil.copymode(self.path, tmp)
+            os.replace(tmp, self.path)
+            tmp = None
+        finally:
+            if tmp is not None and tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        self.load()
+        return True
+
+
+# ---- Shared ComicInfo.xml Metadata + CBZ (ZIP) / CBT (TAR) Container Support
+_COMICINFO_ORDER = (
+    'title', 'series', 'number', 'count', 'volume', 'alternateseries', 'alternatenumber',
+    'alternatecount', 'summary', 'notes', 'year', 'month', 'day', 'writer', 'penciller',
+    'inker', 'colorist', 'letterer', 'coverartist', 'editor', 'translator', 'publisher',
+    'imprint', 'genre', 'tags', 'web', 'pagecount', 'languageiso', 'format', 'blackandwhite',
+    'manga', 'characters', 'teams', 'locations', 'scaninformation', 'storyarc', 'storyarcnumber',
+    'seriesgroup', 'agerating', 'pages', 'communityrating', 'maincharacterorteam', 'review', 'gtin',
+)
+
+
+def _find_comicinfo_entry(names):
+    """Locate ComicInfo.xml strictly; refuse ambiguous archives with multiple ComicInfo.xml entries."""
+    matches = [n for n in names if Path(_normalize_tar_name(n)).name.lower() == 'comicinfo.xml']
+    if len(matches) > 1:
+        raise EpubError(f'Ambiguous comic archive contains {len(matches)} ComicInfo.xml entries; refusing to edit')
+    return matches[0] if matches else None
+
+
+def _comic_page_images(names):
+    imgs = []
+    for raw_name in names:
+        norm = _normalize_tar_name(raw_name)
+        low = norm.lower()
+        if not low or low.endswith('/'):
+            continue
+        if low.startswith('__macosx/') or '/.' in low or Path(low).name.startswith('.'):
+            continue
+        if low.endswith(_CBZ_IMG_EXTS):
+            imgs.append(raw_name)
+    imgs.sort(key=lambda s: [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', _normalize_tar_name(s))])
+    return imgs
+
+
+def _parse_comicinfo_xml(ci_raw):
+    """Parse ComicInfo.xml bytes into the standard metadata fields dictionary."""
+    f = empty_fields()
+    if not ci_raw:
+        return f
+    try:
+        root = _parse_xml_safe(ci_raw)
+    except Exception as e:
+        raise EpubError(f'Invalid ComicInfo.xml: {e}') from e
+    if _xml_ln(root) != 'comicinfo':
+        raise EpubError('ComicInfo.xml root element is not <ComicInfo>')
+
+    def _gt(name):
+        el = _child(root, name.lower())
+        return (el.text or '').strip() if el is not None else ''
+
+    f['title'] = _gt('Title')
+    f['series'] = _gt('Series')
+    f['series_index'] = _gt('Number')
+    f['format'] = _gt('Volume')
+    w = _gt('Writer')
+    f['authors'] = [x.strip() for x in w.split(',') if x.strip()] if w else []
+    pen = _gt('Penciller')
+    f['contributors'] = [x.strip() for x in pen.split(',') if x.strip()] if pen else []
+    f['publisher'] = _gt('Publisher')
+    yr, mo, dy = _gt('Year'), _gt('Month'), _gt('Day')
+    if yr and mo and dy:
+        f['date'] = f'{yr}-{mo.zfill(2)}-{dy.zfill(2)}'
+    elif yr and mo:
+        f['date'] = f'{yr}-{mo.zfill(2)}'
+    elif yr:
+        f['date'] = yr
+    gen = _gt('Genre')
+    f['tags'] = [x.strip() for x in gen.split(',') if x.strip()] if gen else []
+    f['description'] = _gt('Summary')
+    f['language'] = _gt('LanguageISO')
+    return f
+
+
+def _build_comicinfo_xml(orig_raw, fields, orig_fields):
+    """Validate and update only changed ComicInfo.xml elements in exact Anansi ComicInfo XSD order."""
+    root = _parse_xml_safe(orig_raw) if orig_raw else etree.Element('ComicInfo')
+    ch = {k for k in CBZ_WRITABLE if fields[k] != orig_fields[k]}
+
+    # Strict format-aware validation BEFORE serializing
+    if 'format' in ch and fields['format'].strip():
+        if not re.fullmatch(r'-?\d+', fields['format'].strip()):
+            raise EpubError(
+                f'ComicInfo Volume must be a whole integer (e.g. 1, 2024), got {fields["format"]!r}'
+            )
+    for fk, lbl in (('authors', 'Writer'), ('contributors', 'Penciller'), ('tags', 'Genre')):
+        if fk in ch:
+            for item in fields[fk]:
+                if ',' in str(item):
+                    raise EpubError(
+                        f'ComicInfo {lbl} is comma-separated and cannot contain commas inside a single entry '
+                        f'({item!r}); use "First Last" or separate entries instead.'
+                    )
+    parsed_date = None
+    if 'date' in ch:
+        parsed_date = _validate_calendar_date(fields['date'])
+
+    def _set_el(tag_name, val):
+        el = _child(root, tag_name.lower())
+        v = str(val or '').strip()
+        if v:
+            if el is None:
+                el = etree.Element(_tag_in_ns(root, tag_name))
+                _insert_in_schema_order(root, el, _COMICINFO_ORDER)
+            el.text = v
+        elif el is not None:
+            root.remove(el)
+
+    mapping = {
+        'title': 'Title', 'series': 'Series', 'series_index': 'Number',
+        'format': 'Volume', 'publisher': 'Publisher', 'description': 'Summary',
+        'language': 'LanguageISO',
+    }
+    for fk, tag in mapping.items():
+        if fk in ch:
+            _set_el(tag, fields[fk])
+    if 'authors' in ch:
+        _set_el('Writer', ', '.join(fields['authors']))
+    if 'contributors' in ch:
+        _set_el('Penciller', ', '.join(fields['contributors']))
+    if 'tags' in ch:
+        _set_el('Genre', ', '.join(fields['tags']))
+    if 'date' in ch:
+        yr_s, mo_s, dy_s = parsed_date
+        _set_el('Year', yr_s)
+        _set_el('Month', str(int(mo_s)) if mo_s else '')
+        _set_el('Day', str(int(dy_s)) if dy_s else '')
+
+    return etree.tostring(root.getroottree(), xml_declaration=True, encoding='utf-8')
+
+
+def validate_cbz(path):
+    """Validate a CBZ ZIP comic archive structurally (safety limits enforced BEFORE testzip)."""
+    p = Path(path)
+    errors, warnings = [], []
+    if _detect_magic(p) != 'zip':
+        return {'ok': False, 'errors': [f'Invalid CBZ signature (expected ZIP, got {_detect_magic(p)})'], 'warnings': [], 'version': ''}
+    try:
+        with zipfile.ZipFile(p, 'r') as zf:
+            infolist = _check_zip_safety(zf)
+            bad = zf.testzip()
+            if bad is not None:
+                errors.append(f'Corrupt ZIP entry: {bad}')
+            file_names = [i.filename for i in infolist if not i.is_dir()]
+            imgs = _comic_page_images(file_names)
+            ci = _find_comicinfo_entry(file_names)
+            if ci:
+                root = _parse_xml_safe(_read_bounded(zf, ci, MAX_XML_BYTES))
+                if _xml_ln(root) != 'comicinfo':
+                    errors.append(f'Unexpected ComicInfo root element: {root.tag}')
+            if not imgs and not ci:
+                errors.append('CBZ archive contains no comic images or ComicInfo.xml')
+    except Exception as e:
+        errors.append(f'Invalid CBZ archive: {e}')
+    return {'ok': not errors, 'errors': errors, 'warnings': warnings, 'version': 'ComicInfo'}
+
+
+def validate_cbt(path):
+    """Validate a CBT TAR comic archive structurally (verifying actual TAR signature and archive safety)."""
+    p = Path(path)
+    errors, warnings = [], []
+    try:
+        rmode, _ = _tar_read_mode(p)
+        with tarfile.open(p, rmode) as tf:
+            members = _check_tar_safety(tf)
+            file_members = [m for m in members if m.isfile()]
+            file_names = [m.name for m in file_members]
+            imgs = _comic_page_images(file_names)
+            ci_name = _find_comicinfo_entry(file_names)
+            ci_m = next((m for m in file_members if m.name == ci_name), None) if ci_name else None
+            if ci_m is not None:
+                root = _parse_xml_safe(_read_tar_member_bounded(tf, ci_m, MAX_XML_BYTES))
+                if _xml_ln(root) != 'comicinfo':
+                    errors.append(f'Unexpected ComicInfo root element: {root.tag}')
+            if not imgs and ci_m is None:
+                errors.append('CBT archive contains no comic images or ComicInfo.xml')
+    except Exception as e:
+        errors.append(f'Invalid CBT archive: {e}')
+    return {'ok': not errors, 'errors': errors, 'warnings': warnings, 'version': 'ComicInfo'}
+
+
+class _ComicBookBase:
+    """Shared ComicInfo.xml metadata lifecycle for CBZ (ZIP) and CBT (TAR) comic archives."""
+    is_signed = False
+
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        self.load()
+
+    def _read_container(self, target_path=None):
+        raise NotImplementedError
+
+    def _read_cover_entry(self, entry_name):
+        raise NotImplementedError
+
+    def _write_container(self, tmp_path, ci_target, new_xml):
+        raise NotImplementedError
+
+    def _validate_file(self, path):
+        raise NotImplementedError
+
+    def load(self):
+        st = self.path.stat()
+        self._pages, self._ci_name, self._ci_raw = self._read_container(self.path)
+        if not self._pages and self._ci_raw is None:
+            raise EpubError(f'{self.format_label} archive contains no comic page images or ComicInfo.xml')
+        f = _parse_comicinfo_xml(self._ci_raw)
+        self.fields = f
+        self.orig = copy.deepcopy(f)
+        self.sig = (st.st_mtime_ns, st.st_size)
+        self.version = f'{self.format_label} ({len(self._pages)} pages)'
+        self.info = {'primary': '', 'uuid': '', 'modified': '', 'version': self.version}
+        self.unknown = []
+        self.cover_path = self._pages[0] if self._pages else None
+        self.has_cover = bool(self._pages)
+        self.cover_new = None
+        self.strip = False
+
+    @property
+    def dirty(self):
+        return self.fields != self.orig
+
+    def reset(self):
+        self.fields = copy.deepcopy(self.orig)
+        self.cover_new = None
+        self.strip = False
+
+    def cover_bytes(self):
+        if not self._pages:
+            return None
+        try:
+            return self._read_cover_entry(self._pages[0])
+        except Exception:
+            return None
+
+    def set_cover(self, _data):
+        raise EpubError(f'{self.format_label} cover replacement is disabled to preserve original comic pages.')
+
+    def _check_unchanged(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            raise ExternalChange('File no longer accessible')
+        if (st.st_mtime_ns, st.st_size) != self.sig:
+            raise ExternalChange('File changed on disk since it was loaded')
+
+    def save(self, backup=True):
+        if not self.dirty:
+            return False
+        self._check_unchanged()
+        ch = {k for k in CBZ_WRITABLE if self.fields[k] != self.orig[k]}
+        new_xml = _build_comicinfo_xml(self._ci_raw, self.fields, self.orig)
+        ci_target = self._ci_name or 'ComicInfo.xml'
+        tmp = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=f'.{self.format_id}edit-', suffix='.tmp', dir=str(self.path.parent))
+            os.close(fd)
+            tmp = Path(tmp_name)
+            self._write_container(tmp, ci_target, new_xml)
+            val = self._validate_file(tmp)
+            if not val['ok']:
+                raise EpubError(f'{self.format_label} save verification failed: ' + '; '.join(val['errors']))
+            # Post-save round-trip verification of edited metadata and page order
+            chk_pages, _, chk_ci_raw = self._read_container(tmp)
+            if chk_pages != self._pages:
+                raise EpubError(f'{self.format_label} save verification failed: comic page list/order changed')
+            chk_fields = _parse_comicinfo_xml(chk_ci_raw)
+            for k in ch:
+                exp = self.fields[k]
+                got = chk_fields[k]
+                if isinstance(exp, list):
+                    exp_norm = [str(x).strip() for x in exp if str(x).strip()]
+                    if got != exp_norm:
+                        raise EpubError(f'{self.format_label} save verification failed for "{k}": expected {exp_norm!r}, got {got!r}')
+                else:
+                    if k == 'date':
+                        yr_s, mo_s, dy_s = _validate_calendar_date(exp)
+                        exp_norm = '-'.join(p for p in (yr_s, mo_s, dy_s) if p)
+                    else:
+                        exp_norm = str(exp or '').strip()
+                    if got != exp_norm:
+                        raise EpubError(f'{self.format_label} save verification failed for "{k}": expected {exp_norm!r}, got {got!r}')
+            self._check_unchanged()
+            if backup:
+                b, n = self.path.with_name(self.path.name + '.bak'), 0
+                while b.exists():
+                    n += 1
+                    b = self.path.with_name(f'{self.path.name}.bak{n}')
+                shutil.copy2(self.path, b)
+            shutil.copymode(self.path, tmp)
+            os.replace(tmp, self.path)
+            tmp = None
+        finally:
+            if tmp is not None and tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        self.load()
+        return True
+
+
+class CbzBook(_ComicBookBase):
+    """CBZ ZIP comic archive handler preserving all comic pages byte-for-byte."""
+    format_id = 'cbz'
+    format_label = 'CBZ'
+    capabilities = CBZ_CAPS
+
+    def _read_container(self, target_path=None):
+        tp = Path(target_path or self.path)
+        magic = _detect_magic(tp)
+        if magic != 'zip':
+            raise EpubError(f'File signature ({magic}) does not match CBZ ZIP archive')
+        try:
+            with zipfile.ZipFile(tp, 'r') as zf:
+                infolist = _check_zip_safety(zf)
+                file_names = [i.filename for i in infolist if not i.is_dir()]
+                pages = _comic_page_images(file_names)
+                ci_name = _find_comicinfo_entry(file_names)
+                ci_raw = _read_bounded(zf, ci_name, MAX_XML_BYTES) if ci_name else None
+                return pages, ci_name, ci_raw
+        except EpubError:
+            raise
+        except (zipfile.BadZipFile, OSError) as e:
+            raise EpubError(f'Invalid CBZ archive: {e}') from e
+
+    def _read_cover_entry(self, entry_name):
+        with zipfile.ZipFile(self.path, 'r') as zf:
+            return _read_bounded(zf, entry_name, MAX_COVER_BYTES)
+
+    def _write_container(self, tmp_path, ci_target, new_xml):
+        with zipfile.ZipFile(self.path, 'r') as zin, zipfile.ZipFile(tmp_path, 'w') as zout:
+            if zin.comment:
+                zout.comment = zin.comment
+            wrote_ci = False
+            for zi in zin.infolist():
+                ni = zipfile.ZipInfo(zi.filename, zi.date_time)
+                ni.external_attr, ni.compress_type = zi.external_attr, zi.compress_type
+                ni.comment = zi.comment
+                if zi.filename == ci_target:
+                    zout.writestr(ni, new_xml)
+                    wrote_ci = True
+                else:
+                    with zin.open(zi, 'r') as src, zout.open(ni, 'w') as dst:
+                        shutil.copyfileobj(src, dst, 65536)
+            if not wrote_ci:
+                zout.writestr(zipfile.ZipInfo(ci_target, (2020, 1, 1, 0, 0, 0)), new_xml, zipfile.ZIP_DEFLATED)
+
+    def _validate_file(self, path):
+        return validate_cbz(path)
+
+
+class CbtBook(_ComicBookBase):
+    """CBT TAR comic archive handler preserving all comic pages, order, and unrelated entries byte-for-byte."""
+    format_id = 'cbt'
+    format_label = 'CBT'
+    capabilities = CBT_CAPS
+
+    def _read_container(self, target_path=None):
+        tp = Path(target_path or self.path)
+        rmode, wmode = _tar_read_mode(tp)
+        if target_path is None or Path(target_path) == self.path:
+            self._rmode, self._wmode = rmode, wmode
+        try:
+            with tarfile.open(tp, rmode) as tf:
+                members = _check_tar_safety(tf)
+                file_members = [m for m in members if m.isfile()]
+                file_names = [m.name for m in file_members]
+                pages = _comic_page_images(file_names)
+                ci_name = _find_comicinfo_entry(file_names)
+                ci_m = next((m for m in file_members if m.name == ci_name), None) if ci_name else None
+                ci_raw = _read_tar_member_bounded(tf, ci_m, MAX_XML_BYTES) if ci_m is not None else None
+                return pages, ci_name, ci_raw
+        except EpubError:
+            raise
+        except (tarfile.TarError, OSError) as e:
+            raise EpubError(f'Invalid CBT archive: {e}') from e
+
+    def _read_cover_entry(self, entry_name):
+        with tarfile.open(self.path, self._rmode) as tf:
+            m = tf.getmember(entry_name)
+            return _read_tar_member_bounded(tf, m, MAX_COVER_BYTES)
+
+    def _write_container(self, tmp_path, ci_target, new_xml):
+        with tarfile.open(self.path, self._rmode) as tin, tarfile.open(tmp_path, self._wmode) as tout:
+            wrote_ci = False
+            for m in tin.getmembers():
+                if m.isfile() and m.name == ci_target:
+                    ni = copy.copy(m)
+                    ni.size = len(new_xml)
+                    tout.addfile(ni, io.BytesIO(new_xml))
+                    wrote_ci = True
+                elif m.isfile():
+                    f = tin.extractfile(m)
+                    if f is not None:
+                        with f:
+                            tout.addfile(copy.copy(m), f)
+                else:
+                    tout.addfile(copy.copy(m))
+            if not wrote_ci:
+                ni = tarfile.TarInfo(name=ci_target)
+                ni.size = len(new_xml)
+                ni.mode = 0o644
+                ni.mtime = int(datetime.datetime.now().timestamp())
+                tout.addfile(ni, io.BytesIO(new_xml))
+
+    def _validate_file(self, path):
+        return validate_cbt(path)
+
+
+def open_document(path):
+    """Open an EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, or CBT file using the appropriate handler."""
+    p = Path(path)
+    ext = document_extension(p)
     if ext == '.epub':
         return Book(p)
     if ext == '.pdf':
         return PdfBook(p)
-    raise EpubError(f'Unsupported book format: {ext or "(none)"} (supported: EPUB, PDF)')
+    if ext in ('.fb2', '.fb2.zip', '.fbz', '.fb2.gz'):
+        return Fb2Book(p)
+    if ext == '.cbz':
+        return CbzBook(p)
+    if ext == '.cbt':
+        return CbtBook(p)
+    raise EpubError(f'Unsupported book format: {ext or "(none)"} (supported: EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, CBT)')
 
 
 def find_documents(folder, recursive=True, extensions=SUPPORTED_EXTENSIONS):
     exts = {e.lower() for e in extensions}
     it = Path(folder).rglob('*') if recursive else Path(folder).glob('*')
-    return sorted(p for p in it if p.is_file() and p.suffix.lower() in exts)
+    return sorted(p for p in it if p.is_file() and document_extension(p) in exts)
 
 
-def validate_document(path, structural_only=False):
-    """Validate an EPUB or PDF file (including .bak/.tmp backup copies via PDF header detection)."""
+def validate_document(path, structural_only=False, format_hint=None):
+    """Validate an EPUB, PDF, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, or CBT file (including .bak/.tmp backup copies)."""
     p = Path(path)
-    if p.suffix.lower() == '.pdf':
+    if format_hint == 'pdf':
         return validate_pdf(p)
-    if p.suffix.lower() != '.epub':
+    if format_hint == 'fb2':
+        return validate_fb2(p)
+    if format_hint == 'cbz':
+        return validate_cbz(p)
+    if format_hint == 'cbt':
+        return validate_cbt(p)
+    if format_hint == 'epub':
+        return validate_epub(p, structural_only=structural_only)
+    ext = document_extension(p)
+    if ext == '.pdf':
+        return validate_pdf(p)
+    if ext in ('.fb2', '.fb2.zip', '.fbz', '.fb2.gz'):
+        return validate_fb2(p)
+    if ext == '.cbz':
+        return validate_cbz(p)
+    if ext == '.cbt':
+        return validate_cbt(p)
+    if ext == '.epub':
+        return validate_epub(p, structural_only=structural_only)
+    # Inspect backup/temp copies (.bak, .tmp) by name prefix or actual signature
+    low = p.name.lower()
+    if any(tok in low for tok in ('.fb2.zip.', '.fb2.gz.', '.fb2.', '.fbz.')):
+        return validate_fb2(p)
+    if '.cbz.' in low:
+        return validate_cbz(p)
+    if '.cbt.' in low:
+        return validate_cbt(p)
+    magic = _detect_magic(p)
+    if magic == 'pdf':
+        return validate_pdf(p)
+    if magic == 'xml':
+        return validate_fb2(p)
+    if magic == 'tar':
+        return validate_cbt(p)
+    if magic == 'gzip':
+        # Distinguish gzipped TAR (.cbt) from gzipped FictionBook (.fb2.gz)
         try:
-            with open(p, 'rb') as f:
-                if f.read(5) == b'%PDF-':
-                    return validate_pdf(p)
-        except OSError:
+            with tarfile.open(p, 'r:gz') as tf:
+                if tf.getmembers():
+                    return validate_cbt(p)
+        except Exception:
+            pass
+        return validate_fb2(p)
+    if magic in ('bzip2', 'xz'):
+        return validate_cbt(p)
+    if magic == 'zip':
+        try:
+            with zipfile.ZipFile(p, 'r') as zf:
+                names = zf.namelist()
+            if 'META-INF/container.xml' in names or 'mimetype' in names:
+                return validate_epub(p, structural_only=structural_only)
+            if any(n.lower().endswith('.fb2') for n in names):
+                return validate_fb2(p)
+            if any(n.lower().endswith(_CBZ_IMG_EXTS) or Path(n).name.lower() == 'comicinfo.xml' for n in names):
+                return validate_cbz(p)
+        except (OSError, zipfile.BadZipFile):
             pass
     return validate_epub(p, structural_only=structural_only)

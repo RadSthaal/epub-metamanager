@@ -3,12 +3,13 @@
 Change values here to rename the product or update the version across the GUI, About dialog,
 packaging scripts, PyInstaller spec, Windows version info, macOS Info.plist, and release artifacts.
 """
-import re
+import os, platform, re, sys
+from pathlib import Path
 
 APP_NAME = 'EPUB MetaManager'
 APP_ID = 'epub-metamanager'
 APP_ARTIFACT_NAME = 'EPUB-MetaManager'
-APP_VERSION = '1.0.0-beta.2'
+APP_VERSION = '1.0.0-beta.3'
 APP_DESCRIPTION = 'Lightweight, offline-first cross-platform desktop editor for EPUB and PDF metadata.'
 CONFIG_DIR_NAME = 'EPUBMetaManager'
 LEGACY_CONFIG_DIR_NAMES = ('EPUBMetadataEditor', 'EPUBMetaManager')
@@ -66,3 +67,112 @@ def compare_semver(v1, v2):
 def win_version_tuple(version=APP_VERSION):
     p = parse_semver(version)
     return (p['major'], p['minor'], p['patch'], 0)
+
+
+def _detect_wsl():
+    if sys.platform != 'linux':
+        return False
+    try:
+        txt = Path('/proc/version').read_text('utf-8', errors='ignore').lower()
+        return 'microsoft' in txt or 'wsl' in txt
+    except OSError:
+        return bool(os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'))
+
+
+def _parse_linux_os_release(path='/etc/os-release'):
+    info = {}
+    try:
+        for line in Path(path).read_text('utf-8', errors='ignore').splitlines():
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            k, v = line.split('=', 1)
+            info[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return info
+
+
+def get_os_info():
+    """Detect concise and detailed privacy-safe OS/platform details with graceful fallbacks."""
+    arch = (platform.machine() or '').strip() or 'unknown'
+    sys_name = platform.system() or sys.platform
+    info = {
+        'name': sys_name,
+        'version': '',
+        'build': '',
+        'arch': arch,
+        'glibc': '',
+        'wsl': False,
+        'python': sys.version.split()[0],
+        'summary': sys_name,
+    }
+    try:
+        if sys.platform == 'win32':
+            build = ''
+            display_ver = ''
+            try:
+                wv = sys.getwindowsversion()
+                build = str(getattr(wv, 'build', '') or '')
+            except Exception:
+                pass
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\Microsoft\Windows NT\CurrentVersion') as k:
+                    try:
+                        display_ver = str(winreg.QueryValueEx(k, 'DisplayVersion')[0] or '').strip()
+                    except OSError:
+                        try:
+                            display_ver = str(winreg.QueryValueEx(k, 'ReleaseId')[0] or '').strip()
+                        except OSError:
+                            pass
+                    if not build:
+                        try:
+                            build = str(winreg.QueryValueEx(k, 'CurrentBuildNumber')[0] or '').strip()
+                        except OSError:
+                            pass
+            except Exception:
+                pass
+            bnum = int(build) if build.isdigit() else 0
+            win_major = '11' if bnum >= 22000 else (platform.release() or '10')
+            info['name'] = f'Windows {win_major}'
+            info['version'] = display_ver or platform.release() or ''
+            info['build'] = build
+            info['summary'] = f'Windows {win_major} {display_ver}'.strip() if display_ver else f'Windows {win_major}'
+        elif sys.platform == 'darwin':
+            mac_ver = (platform.mac_ver()[0] or '').strip()
+            short_ver = '.'.join(mac_ver.split('.')[:2]) if mac_ver else (platform.release() or '')
+            short_arch = 'arm64' if 'arm' in arch.lower() else ('x64' if arch.lower() in ('x86_64', 'amd64') else arch)
+            info['name'] = 'macOS'
+            info['version'] = mac_ver or short_ver
+            info['build'] = platform.release() or ''
+            info['summary'] = f'macOS {short_ver} {short_arch}'.strip()
+        elif sys.platform == 'linux':
+            osr = _parse_linux_os_release()
+            dname = (osr.get('NAME') or '').strip()
+            dver = (osr.get('VERSION_ID') or '').strip()
+            pretty = (osr.get('PRETTY_NAME') or '').strip()
+            if dname and dver:
+                summary = f'{dname} {dver}'
+            elif pretty:
+                summary = pretty
+            else:
+                summary = f'Linux {platform.release()}'.strip()
+            info['name'] = dname or 'Linux'
+            info['version'] = dver or platform.release() or ''
+            info['build'] = platform.release() or ''
+            info['wsl'] = _detect_wsl()
+            try:
+                libc_name, libc_ver = platform.libc_ver()
+                if libc_name and libc_ver:
+                    info['glibc'] = f'{libc_name} {libc_ver}'
+            except Exception:
+                pass
+            info['summary'] = summary
+        else:
+            rel = (platform.release() or '').strip()
+            info['version'] = rel
+            info['summary'] = f'{sys_name} {rel}'.strip()
+    except Exception:
+        info['summary'] = sys_name
+    return info

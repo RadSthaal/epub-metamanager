@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from epub_metadata import EpubError, ExternalChange
+import documents
 
 TEMPLATE_PRESETS = [
     '{author} - {title}',
@@ -125,7 +126,7 @@ def render_filename(fields, template, author_sep=' & ', space_mode='keep', direc
     ext_clean = (ext or '.epub').strip().lower()
     if not ext_clean.startswith('.'):
         ext_clean = '.' + ext_clean
-    for suf in (ext_clean, '.epub', '.pdf'):
+    for suf in (ext_clean, '.fb2.zip', '.fb2.gz', '.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt'):
         if tpl.lower().endswith(suf):
             tpl = tpl[:-len(suf)].strip()
             break
@@ -280,7 +281,7 @@ def preview_renames(books, template, collision_policy='skip', author_sep=' & ', 
         old = b.path
         ci = is_case_insensitive_dir(old.parent)
         try:
-            ext = old.suffix.lower() or '.epub'
+            ext = documents.document_extension(old) or '.epub'
             fname = render_filename(b.fields, template, author_sep=author_sep, space_mode=space_mode,
                                     directory=old.parent, ext=ext)
         except ValueError as e:
@@ -308,7 +309,8 @@ def preview_renames(books, template, collision_policy='skip', author_sep=' & ', 
 
         if is_taken(target):
             if collision_policy == 'disambiguate':
-                stem, ext = target.stem, target.suffix
+                ext = documents.document_extension(target) or target.suffix
+                stem = target.name[:-len(ext)] if ext and target.name.lower().endswith(ext) else target.stem
                 n = 2
                 while True:
                     cand = target.with_name(f'{stem} ({n}){ext}')
@@ -337,7 +339,8 @@ def execute_renames(plans, ask_callback=None):
         if pl.status == 'collision' and ask_callback is not None:
             choice = ask_callback(pl.old_path, pl.new_path)
             if choice == 'disambiguate':
-                stem, ext = pl.new_path.stem, pl.new_path.suffix
+                ext = documents.document_extension(pl.new_path) or pl.new_path.suffix
+                stem = pl.new_path.name[:-len(ext)] if ext and pl.new_path.name.lower().endswith(ext) else pl.new_path.stem
                 n = 2
                 cand = pl.new_path.with_name(f'{stem} ({n}){ext}')
                 while os.path.lexists(cand):

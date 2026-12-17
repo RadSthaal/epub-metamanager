@@ -4,7 +4,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
-import batch, dialogs, documents, renamer
+import app_info, batch, dialogs, documents, epub_metadata as em, renamer
 from cache import MetadataCache
 from credentials import (CorruptCredentialsError, CredentialError, CredentialStore, ENCRYPTED_MODES,
                          InvalidSecretError, MODE_RANK, password_guidance, validate_password, validate_pin)
@@ -20,7 +20,8 @@ _LOG = logging.getLogger('epub_editor.gui')
 
 COVER_BOX = (130, 185)
 BOOK_FILTERS = (
-    'All books', 'EPUB only', 'PDF only', 'Missing genres', 'Missing ISBN', 'Missing author sort', 'Missing title sort',
+    'All books', 'EPUB only', 'PDF only', 'FB2 only', 'CBZ only', 'CBT only', 'Missing genres', 'Missing ISBN',
+    'Missing author sort', 'Missing title sort',
     'Missing description', 'Missing cover', 'Modified books', 'Lookup failed', 'Ambiguous lookup',
     'Possible duplicates',
 )
@@ -247,13 +248,63 @@ def clamp_geometry(geom_str, screen_w, screen_h, min_w=780, min_h=520):
     return f'{w}x{h}'
 
 
-def fit_dialog_geometry(win, desired_w, desired_h):
-    """Clamp a modal dialog size to the available display area."""
+def make_tk_photo(master, pil_image):
+    """Create a Tk PhotoImage from a Pillow Image reliably across Windows, Linux, and macOS.
+
+    Normalizes exotic color modes (CMYK, P, LA, 1, etc.) to RGB/RGBA, applies EXIF
+    orientation, and tries ImageTk.PhotoImage first with an automatic fallback to
+    Tk 8.6's native PNG PhotoImage decoder (avoiding _imagingtk / libtk C-ABI issues
+    in frozen Linux builds).
+    """
+    from PIL import ImageOps
+    im = ImageOps.exif_transpose(pil_image)
+    if im.mode not in ('RGB', 'RGBA'):
+        has_alpha = 'A' in im.getbands() or (im.mode == 'P' and 'transparency' in im.info)
+        im = im.convert('RGBA' if has_alpha else 'RGB')
+    try:
+        from PIL import ImageTk
+        return ImageTk.PhotoImage(im, master=master)
+    except Exception as exc:
+        _LOG.debug('ImageTk.PhotoImage unavailable (%s); using native Tk PNG PhotoImage fallback', exc)
+        buf = io.BytesIO()
+        im.save(buf, format='PNG')
+        return tk.PhotoImage(master=master, data=buf.getvalue())
+
+
+def fit_dialog_geometry(win, desired_w=None, desired_h=None, parent=None):
+    """Size and position a dialog cleanly using font/DPI scaling, required content size, and screen bounds."""
+    win.update_idletasks()
     sw = win.winfo_screenwidth() or 1280
     sh = win.winfo_screenheight() or 800
-    w = min(desired_w, max(420, sw - 60))
-    h = min(desired_h, max(320, sh - 90))
-    win.geometry(f'{w}x{h}')
+    max_w = max(420, sw - 60)
+    max_h = max(320, sh - 90)
+    try:
+        linespace = tkfont.nametofont('TkDefaultFont').metrics('linespace') or 16
+        scale = max(1.0, min(1.5, linespace / 16.0))
+    except Exception:
+        scale = 1.0
+    req_w = (win.winfo_reqwidth() or 0) + 24
+    req_h = (win.winfo_reqheight() or 0) + 24
+    base_w = int(round((desired_w or 0) * scale)) if desired_w else 0
+    base_h = int(round((desired_h or 0) * scale)) if desired_h else 0
+    w = min(max_w, max(base_w, req_w, 340))
+    h = min(max_h, max(base_h, req_h, 180))
+    min_w = min(w, max(320, int(w * 0.72)))
+    min_h = min(h, max(160, int(h * 0.72)))
+    try:
+        win.minsize(min_w, min_h)
+    except tk.TclError:
+        pass
+    # Center relative to parent window while clamping strictly within visible screen bounds
+    if parent is not None and parent.winfo_exists():
+        px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+    else:
+        px = (sw - w) // 2
+        py = (sh - h) // 2
+    x = max(0, min(px, max(0, sw - w)))
+    y = max(0, min(py, max(0, sh - h)))
+    win.geometry(f'{w}x{h}+{x}+{y}')
 
 
 def resolve_treeview_font(root, style_name='Treeview'):
@@ -497,11 +548,91 @@ class WrapToolbar(ttk.Frame):
             used += bw
 
 
+def _norm_change_val(val):
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    return str(val or '').strip()
+
+
+def compute_field_change_state(session_orig, saved_val, staged_val):
+    """Return semantic change state from 3 session states (original at load, current saved, current staged)."""
+    s0 = _norm_change_val(session_orig)
+    sv = _norm_change_val(saved_val)
+    st = _norm_change_val(staged_val)
+    if st != sv:
+        if not st and sv:
+            return 'pending_removed'
+        return 'pending_modified'
+    if sv == s0:
+        return 'unchanged'
+    if not sv and s0:
+        return 'saved_removed'
+    return 'saved_modified'
+
+
+def compute_genre_change_states(session_orig_tags, saved_tags, staged_tags):
+    """Return per-genre semantic change map (casefolded key -> state) without altering unchanged blue/neutral styling."""
+    s0 = {str(x).strip().casefold() for x in (session_orig_tags or []) if str(x).strip()}
+    sv = {str(x).strip().casefold() for x in (saved_tags or []) if str(x).strip()}
+    st = {str(x).strip().casefold() for x in (staged_tags or []) if str(x).strip()}
+    out = {}
+    for g in (s0 | sv | st):
+        in_s0, in_sv, in_st = g in s0, g in sv, g in st
+        if in_st and not in_sv:
+            out[g] = 'pending_added'
+        elif in_st and in_sv and not in_s0:
+            out[g] = 'saved_added'
+        elif (not in_st) and in_sv:
+            out[g] = 'pending_removed'
+        elif (not in_st) and (not in_sv) and in_s0:
+            out[g] = 'saved_removed'
+    return out
+
+
+def _make_vresize_grip(parent, on_delta, on_reset=None, on_commit=None):
+    """Compact, keyboard-accessible vertical resize handle for Genre and Description panels."""
+    grip = tk.Frame(parent, height=7, cursor='sb_v_double_arrow', takefocus=True, relief='flat', bd=0)
+    bar = tk.Frame(grip, height=2, width=44, bg='#9ca3af')
+    bar.place(relx=0.5, rely=0.5, anchor='center')
+    state = {'y': 0}
+
+    def _press(ev):
+        state['y'] = ev.y_root
+        grip.focus_set()
+
+    def _drag(ev):
+        dy = ev.y_root - state['y']
+        if dy:
+            state['y'] = ev.y_root
+            on_delta(dy)
+
+    def _release(_ev):
+        if on_commit:
+            on_commit()
+
+    def _key(ev, step):
+        on_delta(step)
+        if on_commit:
+            on_commit()
+        return 'break'
+
+    for w in (grip, bar):
+        w.bind('<ButtonPress-1>', _press)
+        w.bind('<B1-Motion>', _drag)
+        w.bind('<ButtonRelease-1>', _release)
+        if on_reset:
+            w.bind('<Double-Button-1>', lambda _e: (on_reset(), on_commit() if on_commit else None))
+    grip.bind('<Up>', lambda e: _key(e, -16))
+    grip.bind('<Down>', lambda e: _key(e, 16))
+    return grip
+
+
 class GenreSelector(ttk.Frame):
     """Wrapping, scrollable toggle-button genre selector with search, grouped/alphabetical view, favorites, and online suggestions."""
 
     def __init__(self, parent, catalog, on_change, on_suggest, on_accept_all, on_dismiss,
-                 on_add_unmatched, on_map_unmatched=None, on_ignore_unmatched=None, get_auto_parents=None):
+                 on_add_unmatched, on_map_unmatched=None, on_ignore_unmatched=None, get_auto_parents=None,
+                 on_context_action=None):
         super().__init__(parent)
         self.catalog = catalog
         self.on_change = on_change
@@ -509,10 +640,12 @@ class GenreSelector(ttk.Frame):
         self.on_map_unmatched = on_map_unmatched
         self.on_ignore_unmatched = on_ignore_unmatched
         self.get_auto_parents = get_auto_parents or (lambda: False)
+        self.on_context_action = on_context_action
         self.selected = []
         self.extra_known = []
         self.suggested = []
         self.unmatched = []
+        self.change_states = {}  # casefold(genre) -> 'pending_added'|'saved_added'|'pending_removed'|'saved_removed'
         self._buttons = []
         self._last_width = 0
         self._palette = THEMES['light']
@@ -542,7 +675,7 @@ class GenreSelector(ttk.Frame):
         # Scrollable wrapping pill area
         wrap = ttk.Frame(self, relief='sunken', borderwidth=1)
         wrap.pack(fill='both', expand=True)
-        self.canvas = tk.Canvas(wrap, height=118, highlightthickness=0, background='#f7f7f7')
+        self.canvas = tk.Canvas(wrap, height=120, highlightthickness=0, background='#f7f7f7')
         self.canvas._is_pill_canvas = True
         sb = ttk.Scrollbar(wrap, orient='vertical', command=self.canvas.yview)
         self.inner = tk.Frame(self.canvas, background='#f7f7f7')
@@ -552,6 +685,17 @@ class GenreSelector(ttk.Frame):
         sb.pack(side='right', fill='y')
         self.canvas.pack(side='left', fill='both', expand=True)
         self.canvas.bind('<Configure>', self._on_resize)
+        self._on_height_commit = None
+
+        def _resize_genre(dy):
+            cur = self.get_canvas_height()
+            self.set_canvas_height(cur + dy)
+
+        self.resize_grip = _make_vresize_grip(
+            self, _resize_genre, on_reset=lambda: self.set_canvas_height(120),
+            on_commit=lambda: self._on_height_commit(self.get_canvas_height()) if self._on_height_commit else None,
+        )
+        self.resize_grip.pack(fill='x', pady=(1, 1))
 
         # Unmatched subjects bar (Add to Catalog, Map to Existing Genre, Ignore Permanently)
         self.unm_bar = ttk.Frame(self)
@@ -573,19 +717,75 @@ class GenreSelector(ttk.Frame):
         ent.bind('<Return>', lambda e: self.add_custom())
         ttk.Button(bot, text='Add', width=6, command=self.add_custom).pack(side='left')
 
+    def get_canvas_height(self):
+        try:
+            return max(64, min(480, int(float(self.canvas.cget('height')))))
+        except Exception:
+            return 120
+
+    def set_canvas_height(self, px):
+        h = max(64, min(480, int(round(px))))
+        try:
+            self.canvas.configure(height=h)
+        except Exception:
+            pass
+        return h
+
     def apply_palette(self, pal):
         self._palette = pal
         self.canvas.configure(background=pal['canvas'])
         self.inner.configure(background=pal['canvas'])
         self.render()
 
-    def _btn_style(self, state):
+    def _btn_style(self, state, change_state=None):
         p = self._palette
+        is_dark = p.get('bg', '#ffffff').lower() not in ('#ffffff', '#f5f6f8', '#f0f0f0')
+        if change_state == 'pending_added':
+            return dict(bg='#b45309' if is_dark else '#fef3c7', fg='#ffffff' if is_dark else '#78350f',
+                        activebackground='#d97706' if is_dark else '#fde68a', activeforeground='#ffffff' if is_dark else '#78350f')
+        if change_state == 'saved_added':
+            return dict(bg='#166534' if is_dark else '#dcfce7', fg='#ffffff' if is_dark else '#14532d',
+                        activebackground='#15803d' if is_dark else '#bbf7d0', activeforeground='#ffffff' if is_dark else '#14532d')
+        if change_state in ('pending_removed', 'saved_removed'):
+            return dict(bg='#5c1d24' if is_dark else '#fee2e2', fg='#fecaca' if is_dark else '#991b1b',
+                        activebackground='#7f1d1d' if is_dark else '#fecaca', activeforeground='#ffffff' if is_dark else '#991b1b')
         if state == 'selected':
             return dict(bg=p['btn_sel_bg'], fg=p['btn_sel_fg'], activebackground=p['btn_sel_bg'], activeforeground=p['btn_sel_fg'])
         if state == 'suggested':
             return dict(bg=p['btn_sug_bg'], fg=p['btn_sug_fg'], activebackground=p['btn_sug_bg'], activeforeground=p['btn_sug_fg'])
         return dict(bg=p['btn_unsel_bg'], fg=p['btn_unsel_fg'], activebackground=p['btn_unsel_bg'], activeforeground=p['btn_unsel_fg'])
+
+    def _open_genre_menu(self, genre_name, ev=None):
+        if not self.on_context_action:
+            return
+        in_catalog = self.catalog.resolve(genre_name) is not None and genre_name.casefold() in {g.casefold() for g in self.catalog.genres}
+        is_sel = genre_name.casefold() in {s.casefold() for s in self.selected}
+        pal = self._palette
+        m = tk.Menu(self, tearoff=0, bg=pal.get('bg', '#ffffff'), fg=pal.get('fg', '#111111'))
+        if is_sel:
+            m.add_command(label='Remove from current book', command=lambda: self.on_context_action('remove_book', genre_name))
+        else:
+            m.add_command(label='Add to current book', command=lambda: self.on_context_action('add_book', genre_name))
+        m.add_command(label='Copy genre name', command=lambda: self.on_context_action('copy', genre_name))
+        m.add_separator()
+        m.add_command(label='Rename genre (catalog)…', state='normal' if in_catalog else 'disabled',
+                      command=lambda: self.on_context_action('rename', genre_name))
+        m.add_command(label='Merge with another genre (catalog)…', state='normal' if in_catalog else 'disabled',
+                      command=lambda: self.on_context_action('merge', genre_name))
+        m.add_command(label='Change parent genre (catalog)…', state='normal' if in_catalog else 'disabled',
+                      command=lambda: self.on_context_action('parent', genre_name))
+        m.add_separator()
+        m.add_command(label='Delete from genre catalog…', state='normal' if in_catalog else 'disabled',
+                      command=lambda: self.on_context_action('delete', genre_name))
+        try:
+            rx = ev.x_root if ev is not None and getattr(ev, 'x_root', 0) else self.winfo_pointerx()
+            ry = ev.y_root if ev is not None and getattr(ev, 'y_root', 0) else self.winfo_pointery()
+            m.tk_popup(rx, ry)
+        finally:
+            try:
+                m.grab_release()
+            except Exception:
+                pass
 
     def set_state(self, selected, extra_known=None, suggested=None, unmatched=None, status='', busy=False):
         self.selected = list(selected or [])
@@ -665,10 +865,20 @@ class GenreSelector(ttk.Frame):
         for g in items:
             if flt and flt not in g.casefold():
                 continue
-            state = 'selected' if g.casefold() in sel_cf else 'suggested' if g.casefold() in sug_cf else 'unselected'
-            prefix = '★ ' if self.catalog.is_favorite(g) else ('↳ ' if self.view_var.get() == 'Grouped' and self.catalog.get_parents(g) else '')
+            gcf = g.casefold()
+            state = 'selected' if gcf in sel_cf else 'suggested' if gcf in sug_cf else 'unselected'
+            chg = self.change_states.get(gcf)
+            chg_sym = {'pending_added': '● ', 'saved_added': '✓ ', 'pending_removed': '− ', 'saved_removed': '✕ '}.get(chg, '')
+            prefix = chg_sym + ('★ ' if self.catalog.is_favorite(g) else ('↳ ' if self.view_var.get() == 'Grouped' and self.catalog.get_parents(g) else ''))
             btn = tk.Button(self.inner, text=prefix + g, relief='raised', borderwidth=1, padx=6, pady=1, cursor='hand2',
-                            font='TkDefaultFont', command=lambda name=g: self._toggle(name), **self._btn_style(state))
+                            font='TkDefaultFont', command=lambda name=g: self._toggle(name), **self._btn_style(state, chg))
+            btn._genre_name = g
+            btn.bind('<Button-3>', lambda e, name=g: self._open_genre_menu(name, e))
+            if sys.platform == 'darwin':
+                btn.bind('<Button-2>', lambda e, name=g: self._open_genre_menu(name, e))
+                btn.bind('<Control-Button-1>', lambda e, name=g: self._open_genre_menu(name, e))
+            btn.bind('<Menu>', lambda e, name=g: self._open_genre_menu(name, e))
+            btn.bind('<Shift-F10>', lambda e, name=g: self._open_genre_menu(name, e))
             self._buttons.append(btn)
         self._layout_buttons(self.canvas.winfo_width() or 480)
 
@@ -786,6 +996,8 @@ class App(tk.Tk):
         self.ids = itertools.count()
         self.keep = {k: tk.BooleanVar(value=self.settings['keep'].get(k, True)) for k in KEYS + ['cover']}
         self.vars, self.widgets, self.kinds, self.shown, self.prov_lbls = {}, {}, {}, {}, {}
+        self.field_lbls, self._default_field_labels, self._field_rows = {}, {}, {}
+        self.change_badges = {}
         self.desc_mode = tk.StringVar(value='Plain Text')
         self.book_filter = tk.StringVar(value=BOOK_FILTERS[0])
         self.search_var = tk.StringVar()
@@ -812,12 +1024,19 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
         self._sync_win32_icons(self)
-        _apply_windows_dark_titlebar(self, self._resolved_theme() == 'dark')
-        self.bind('<Map>', lambda _e: (
-            self._sync_win32_icons(self),
-            _apply_windows_dark_titlebar(self, self._resolved_theme() == 'dark'),
-            self._restore_layout_prefs() if not self._layout_initialized else None,
-        ), add='+')
+        if sys.platform == 'win32':
+            _apply_windows_dark_titlebar(self, self._resolved_theme() == 'dark')
+
+        def _on_root_map(ev):
+            if ev.widget is not self:
+                return
+            if sys.platform == 'win32':
+                self._sync_win32_icons(self)
+                _apply_windows_dark_titlebar(self, self._resolved_theme() == 'dark')
+            if not self._layout_initialized:
+                self._restore_layout_prefs()
+
+        self.bind('<Map>', _on_root_map, add='+')
         self.after_idle(lambda: self._sync_win32_icons(self))
         self.after_idle(self._restore_layout_prefs)
         self.after(120, self._restore_layout_prefs)
@@ -899,8 +1118,11 @@ class App(tk.Tk):
             if d.winfo_exists():
                 cur_pal = getattr(self, '_palette', THEMES['light'])
                 apply_widget_palette(d, cur_pal)
-                _apply_windows_dark_titlebar(d, self._resolved_theme() == 'dark')
-                self._sync_win32_icons(d)
+                if not getattr(d, '_skip_auto_fit', False):
+                    fit_dialog_geometry(d, w, h, parent=owner)
+                if sys.platform == 'win32':
+                    _apply_windows_dark_titlebar(d, self._resolved_theme() == 'dark')
+                    self._sync_win32_icons(d)
         d.after_idle(_sync_theme)
         if modal:
             d.grab_set()
@@ -979,15 +1201,19 @@ class App(tk.Tk):
         return pos
 
     def _restore_layout_prefs(self):
-        if not self._ui_alive() or not hasattr(self, 'pw') or self._user_moved_sash:
+        if not self._ui_alive() or not hasattr(self, 'pw') or self._user_moved_sash or getattr(self, '_restoring_layout', False):
             return
-        self.update_idletasks()
-        pw_w = self.pw.winfo_width()
-        if pw_w < 400:
-            pw_w = max(self.winfo_width() - 12, 780)
-        self._apply_sash_position(pw_w, saved_sash=self.settings.get('pane_sash', 0))
-        if self.pw.winfo_width() >= 400:
-            self._layout_initialized = True
+        self._restoring_layout = True
+        try:
+            self.update_idletasks()
+            pw_w = self.pw.winfo_width()
+            if pw_w < 400:
+                pw_w = max(self.winfo_width() - 12, 780)
+            self._apply_sash_position(pw_w, saved_sash=self.settings.get('pane_sash', 0))
+            if self.pw.winfo_width() >= 400:
+                self._layout_initialized = True
+        finally:
+            self._restoring_layout = False
 
     def reset_layout(self):
         """Restore sensible default book-list sash width, column widths, and sorting."""
@@ -995,6 +1221,16 @@ class App(tk.Tk):
         self._layout_initialized = True
         self.settings['pane_sash'] = 0
         self.settings['tree_col_widths'] = {'mod': 26, 'fmt': 46, 'title': 175, 'author': 125}
+        self.settings['genre_height'] = 120
+        self.settings['desc_height'] = 5
+        if hasattr(self, 'genre_sel'):
+            self.genre_sel.set_canvas_height(120)
+        if 'description' in getattr(self, 'widgets', {}):
+            try:
+                self.widgets['description'].configure(height=5)
+            except tk.TclError:
+                pass
+        em.save_settings(self.settings)
         self.sort_col = None
         self.sort_rev = False
         for c, dw in (('mod', 26), ('fmt', 46), ('title', 175), ('author', 125)):
@@ -1064,6 +1300,8 @@ class App(tk.Tk):
                 pass
         if hasattr(self, 'genre_sel'):
             self.genre_sel.apply_palette(pal)
+        if hasattr(self, 'change_badges'):
+            self._update_change_indicators()
         if self.cur:
             self._update_provenance(self.cur)
 
@@ -1085,8 +1323,10 @@ class App(tk.Tk):
             parent_for_menus = mb
 
         m_file = tk.Menu(parent_for_menus, tearoff=0)
-        m_file.add_command(label='Add Files (EPUB / PDF)…', accelerator=f'{acc}+O', command=self.add_files)
+        m_file.add_command(label='Add Files (EPUB / PDF / FB2 / CBZ / CBT)…', accelerator=f'{acc}+O', command=self.add_files)
         m_file.add_command(label='Add Folder…', command=self.add_folder)
+        self.recent_menu = tk.Menu(m_file, tearoff=0)
+        m_file.add_cascade(label='Recent Folders', menu=self.recent_menu)
         m_file.add_command(label='Remove Selected', command=self.remove_sel)
         m_file.add_separator()
         m_file.add_command(label='Save Current', accelerator=f'{acc}+S', command=self.save_current)
@@ -1128,6 +1368,7 @@ class App(tk.Tk):
         m_tools.add_command(label='Metadata Audit…', command=lambda: dialogs.open_audit_dialog(self))
         m_tools.add_command(label='Detect Duplicate Books…', command=lambda: dialogs.open_duplicates_dialog(self))
         m_tools.add_command(label='Validate Current Document…', command=lambda: dialogs.open_validate_epub(self))
+        m_tools.add_command(label='Validate EPUB with EPUBCheck…', command=lambda: dialogs.open_epubcheck_dialog(self))
         m_tools.add_separator()
         m_tools.add_command(label='Lock Credentials', command=self.lock_credentials)
         m_tools.add_command(label='Unlock Credentials…', command=self.prompt_unlock)
@@ -1151,20 +1392,352 @@ class App(tk.Tk):
             ('File', 'f', m_file), ('Edit', 'e', m_edit), ('Metadata', 'm', m_meta),
             ('Tools', 't', m_tools), ('View', 'v', m_view), ('Help', 'h', m_help),
         ]
-        self._menu_widgets = [m for _, _, m in top_menus]
+        self._menu_widgets = [m for _, _, m in top_menus] + [self.recent_menu]
+        self._refresh_recent_menu()
+        self._menubar_open_idx = None
+        self._menubar_hover_after = None
+        self._themed_popup = None
+        self._themed_sub_popup = None
         if use_themed_bar:
-            def _post_menu(btn, menu):
+            def _cancel_hover_open():
+                if self._menubar_hover_after is not None:
+                    try:
+                        self.after_cancel(self._menubar_hover_after)
+                    except Exception:
+                        pass
+                    self._menubar_hover_after = None
+
+            def _destroy_sub_popup():
+                sub = self._themed_sub_popup
+                self._themed_sub_popup = None
+                if sub is not None:
+                    try:
+                        if sub.winfo_exists():
+                            sub.destroy()
+                    except tk.TclError:
+                        pass
+
+            def _close_themed_menu(_ev=None):
+                _cancel_hover_open()
+                _destroy_sub_popup()
+                pop = self._themed_popup
+                self._themed_popup = None
+                self._menubar_open_idx = None
+                if pop is not None:
+                    try:
+                        if pop.winfo_exists():
+                            pop.destroy()
+                    except tk.TclError:
+                        pass
+                for b in self._menu_buttons:
+                    try:
+                        b.state(['!pressed', '!active'])
+                    except tk.TclError:
+                        pass
+
+            def _monitor_work_area(px, py):
+                """Return (left, top, right, bottom) of the monitor containing (px, py) for multi-monitor support."""
+                sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+                if sys.platform == 'win32':
+                    try:
+                        class _POINT(ctypes.Structure):
+                            _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+                        class _RECT(ctypes.Structure):
+                            _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                                        ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+                        class _MONITORINFO(ctypes.Structure):
+                            _fields_ = [('cbSize', ctypes.c_ulong), ('rcMonitor', _RECT),
+                                        ('rcWork', _RECT), ('dwFlags', ctypes.c_ulong)]
+                        u32 = ctypes.windll.user32
+                        hmon = u32.MonitorFromPoint(_POINT(int(px), int(py)), 2)  # MONITOR_DEFAULTTONEAREST
+                        if hmon:
+                            mi = _MONITORINFO()
+                            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                            if u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                                r = mi.rcWork
+                                if r.right > r.left and r.bottom > r.top:
+                                    return (r.left, r.top, r.right, r.bottom)
+                    except Exception:
+                        pass
+                return (0, 0, sw, sh)
+
+            def _build_menu_popup(menu, px, py, is_sub=False):
+                pal = getattr(self, '_palette', THEMES['light'])
+                pop = tk.Toplevel(self)
+                pop.withdraw()
+                pop.overrideredirect(True)
                 try:
-                    menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+                    pop.transient(self)
+                    pop.attributes('-topmost', True)
                 except tk.TclError:
                     pass
+                pop.configure(bg=pal['border'])
+                inner = tk.Frame(pop, bg=pal['field_bg'], padx=1, pady=2)
+                inner.pack(fill='both', expand=True, padx=1, pady=1)
+
+                rows = []
+                active_row = [-1]
+                fired = [False]
+
+                def _set_active(r_idx):
+                    for i, r in enumerate(rows):
+                        is_act = (i == r_idx and not r['disabled'])
+                        bg = pal['sel_bg'] if is_act else pal['field_bg']
+                        fg = pal['sel_fg'] if is_act else (pal['btn_disabled_fg'] if r['disabled'] else pal['field_fg'])
+                        acc_fg = pal['sel_fg'] if is_act else pal['muted']
+                        try:
+                            r['frame'].configure(bg=bg)
+                            r['lbl'].configure(bg=bg, fg=fg)
+                            if r['acc'] is not None:
+                                r['acc'].configure(bg=bg, fg=acc_fg)
+                        except tk.TclError:
+                            pass
+                    active_row[0] = r_idx
+
+                def _invoke_row(r):
+                    if fired[0] or r['disabled']:
+                        return 'break'
+                    if r['type'] == 'cascade':
+                        _open_cascade(r)
+                        return 'break'
+                    fired[0] = True
+                    m_obj, m_idx = r['menu'], r['menu_idx']
+                    _close_themed_menu()
+                    self.after_idle(lambda m=m_obj, i=m_idx: m.invoke(i))
+                    return 'break'
+
+                def _open_cascade(r):
+                    _destroy_sub_popup()
+                    try:
+                        sub_name = r['menu'].entrycget(r['menu_idx'], 'menu')
+                        sub_menu = self.nametowidget(sub_name)
+                    except Exception:
+                        return
+                    rf = r['frame']
+                    sx = rf.winfo_rootx() + rf.winfo_width() - 2
+                    sy = rf.winfo_rooty() - 2
+                    self._themed_sub_popup = _build_menu_popup(sub_menu, sx, sy, is_sub=True)
+
+                end_i = menu.index('end')
+                if end_i is not None:
+                    for mi in range(end_i + 1):
+                        mtype = menu.type(mi)
+                        if mtype == 'separator':
+                            sep = tk.Frame(inner, height=1, bg=pal['border'])
+                            sep.pack(fill='x', padx=6, pady=3)
+                            continue
+                        if mtype not in ('command', 'cascade', 'checkbutton', 'radiobutton'):
+                            continue
+                        def _entry_opt(m, i, opt, default=''):
+                            try:
+                                return m.entrycget(i, opt)
+                            except tk.TclError:
+                                return default
+                        lbl_txt = str(_entry_opt(menu, mi, 'label') or '')
+                        acc_txt = '▸' if mtype == 'cascade' else str(_entry_opt(menu, mi, 'accelerator') or '')
+                        disabled = (str(_entry_opt(menu, mi, 'state')) == 'disabled')
+                        rf = tk.Frame(inner, bg=pal['field_bg'], cursor='' if disabled else 'hand2')
+                        rf.pack(fill='x', padx=2, pady=0)
+                        fg0 = pal['btn_disabled_fg'] if disabled else pal['field_fg']
+                        l_lbl = tk.Label(rf, text=lbl_txt, anchor='w', bg=pal['field_bg'], fg=fg0,
+                                         font='TkDefaultFont', padx=10, pady=3)
+                        l_lbl.pack(side='left', fill='x', expand=True)
+                        a_lbl = None
+                        if acc_txt:
+                            a_lbl = tk.Label(rf, text=acc_txt, anchor='e', bg=pal['field_bg'], fg=pal['muted'],
+                                             font='TkDefaultFont', padx=10, pady=3)
+                            a_lbl.pack(side='right')
+                        rec = {'frame': rf, 'lbl': l_lbl, 'acc': a_lbl, 'disabled': disabled,
+                               'type': mtype, 'menu': menu, 'menu_idx': mi}
+                        r_pos = len(rows)
+                        rows.append(rec)
+
+                        def _on_enter(_e, pos=r_pos, r=rec):
+                            _set_active(pos)
+                            if not is_sub:
+                                if r['type'] == 'cascade' and not r['disabled']:
+                                    _open_cascade(r)
+                                else:
+                                    _destroy_sub_popup()
+
+                        for w in (rf, l_lbl, a_lbl):
+                            if w is not None:
+                                w.bind('<Enter>', _on_enter)
+                                w.bind('<Button-1>', lambda _e, r=rec: _invoke_row(r))
+                                w.bind('<ButtonRelease-1>', lambda _e, r=rec: _invoke_row(r))
+
+                def _move_sel(step):
+                    if not rows:
+                        return 'break'
+                    cur = active_row[0]
+                    for _ in range(len(rows)):
+                        cur = (cur + step) % len(rows)
+                        if not rows[cur]['disabled']:
+                            _set_active(cur)
+                            break
+                    return 'break'
+
+                def _activate_sel(_e=None):
+                    if 0 <= active_row[0] < len(rows):
+                        _invoke_row(rows[active_row[0]])
+                    return 'break'
+
+                def _open_right(_e=None):
+                    if not is_sub and 0 <= active_row[0] < len(rows) and rows[active_row[0]]['type'] == 'cascade':
+                        _open_cascade(rows[active_row[0]])
+                    else:
+                        _on_arrow(1)
+                    return 'break'
+
+                pop._move_sel = _move_sel
+                pop._activate_sel = _activate_sel
+                pop._open_right = _open_right
+                pop._rows = rows
+
+                pop.bind('<Escape>', lambda _e: (_close_themed_menu(), 'break')[1])
+                pop.bind('<Up>', lambda _e: _move_sel(-1))
+                pop.bind('<Down>', lambda _e: _move_sel(1))
+                pop.bind('<Return>', _activate_sel)
+                pop.bind('<space>', _activate_sel)
+                if not is_sub:
+                    pop.bind('<Left>', lambda _e: _on_arrow(-1))
+                    pop.bind('<Right>', _open_right)
+                else:
+                    pop.bind('<Left>', lambda _e: (_destroy_sub_popup(), 'break')[1])
+
+                pop.update_idletasks()
+                pw = max(160, pop.winfo_reqwidth())
+                ph = pop.winfo_reqheight()
+                ml, mt, mr, mb_y = _monitor_work_area(px, py)
+                x = max(ml, min(int(px), max(ml, mr - pw)))
+                y = max(mt, min(int(py), max(mt, mb_y - ph)))
+                pop.geometry(f'{pw}x{ph}+{x}+{y}')
+                pop.deiconify()
+                pop.lift()
+                return pop
+
+            def _active_popup():
+                if self._themed_sub_popup is not None and self._themed_sub_popup.winfo_exists():
+                    return self._themed_sub_popup
+                if self._themed_popup is not None and self._themed_popup.winfo_exists():
+                    return self._themed_popup
+                return None
+
+            def _open_themed_menu(idx):
+                _cancel_hover_open()
+                if idx < 0 or idx >= len(top_menus):
+                    return 'break'
+                _destroy_sub_popup()
+                if self._themed_popup is not None:
+                    try:
+                        if self._themed_popup.winfo_exists():
+                            self._themed_popup.destroy()
+                    except tk.TclError:
+                        pass
+                    self._themed_popup = None
+                btn = self._menu_buttons[idx]
+                menu = top_menus[idx][2]
+                self._menubar_open_idx = idx
+                for i, b in enumerate(self._menu_buttons):
+                    try:
+                        b.state(['pressed'] if i == idx else ['!pressed', '!active'])
+                    except tk.TclError:
+                        pass
+                try:
+                    self._themed_popup = _build_menu_popup(menu, btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+                except tk.TclError:
+                    self._menubar_open_idx = None
                 return 'break'
-            for lbl, key, menu in top_menus:
-                btn = ttk.Menubutton(self.menubar_frame, text=lbl, menu=menu, underline=0, style='Menubar.TMenubutton')
+
+            def _on_btn_click(idx):
+                if self._menubar_open_idx == idx:
+                    _close_themed_menu()
+                else:
+                    _open_themed_menu(idx)
+                return 'break'
+
+            def _on_btn_enter(idx):
+                if self._menubar_open_idx is not None and self._menubar_open_idx != idx:
+                    _open_themed_menu(idx)
+                elif self._menubar_open_idx is None and self.settings.get('menu_hover_open', False):
+                    _cancel_hover_open()
+                    self._menubar_hover_after = self.after(220, lambda i=idx: _open_themed_menu(i))
+
+            def _on_btn_leave(_ev=None):
+                _cancel_hover_open()
+
+            def _on_root_click(ev):
+                if self._menubar_open_idx is None:
+                    return
+                w = ev.widget
+                if w in self._menu_buttons or w is self.menubar_frame:
+                    return
+                try:
+                    top = w.winfo_toplevel()
+                    if top in (self._themed_popup, self._themed_sub_popup):
+                        return
+                except Exception:
+                    pass
+                _close_themed_menu()
+
+            def _on_arrow(delta):
+                if self._menubar_open_idx is not None:
+                    _open_themed_menu((self._menubar_open_idx + delta) % len(top_menus))
+                    return 'break'
+
+            def _on_root_key(action):
+                if self._menubar_open_idx is None:
+                    return None
+                pop = _active_popup()
+                if pop is None:
+                    return None
+                if action == 'up':
+                    return pop._move_sel(-1)
+                if action == 'down':
+                    return pop._move_sel(1)
+                if action == 'return':
+                    return pop._activate_sel()
+                if action == 'left':
+                    if pop is self._themed_sub_popup:
+                        _destroy_sub_popup()
+                        return 'break'
+                    return _on_arrow(-1)
+                if action == 'right':
+                    return pop._open_right()
+                return None
+
+            def _on_app_focus_out(ev):
+                if ev.widget is not self or self._menubar_open_idx is None:
+                    return
+                def _verify():
+                    try:
+                        if self._menubar_open_idx is not None and self.focus_displayof() is None:
+                            _close_themed_menu()
+                    except tk.TclError:
+                        pass
+                self.after(60, _verify)
+
+            for idx, (lbl, key, menu) in enumerate(top_menus):
+                btn = ttk.Menubutton(self.menubar_frame, text=lbl, underline=0, style='Menubar.TMenubutton')
                 btn.pack(side='left', padx=(0, 1))
                 self._menu_buttons.append(btn)
-                self.bind(f'<Alt-{key}>', lambda _e, b=btn, m=menu: _post_menu(b, m), add='+')
-                self.bind(f'<Alt-{key.upper()}>', lambda _e, b=btn, m=menu: _post_menu(b, m), add='+')
+                btn.bind('<Button-1>', lambda _e, i=idx: _on_btn_click(i))
+                btn.bind('<Enter>', lambda _e, i=idx: _on_btn_enter(i))
+                btn.bind('<Leave>', _on_btn_leave)
+                self.bind(f'<Alt-{key}>', lambda _e, i=idx: _open_themed_menu(i), add='+')
+                self.bind(f'<Alt-{key.upper()}>', lambda _e, i=idx: _open_themed_menu(i), add='+')
+            self.bind('<Escape>', lambda _e: (_close_themed_menu(), 'break')[1] if self._menubar_open_idx is not None else None, add='+')
+            self.bind('<Up>', lambda _e: _on_root_key('up'), add='+')
+            self.bind('<Down>', lambda _e: _on_root_key('down'), add='+')
+            self.bind('<Left>', lambda _e: _on_root_key('left'), add='+')
+            self.bind('<Right>', lambda _e: _on_root_key('right'), add='+')
+            self.bind('<Return>', lambda _e: _on_root_key('return'), add='+')
+            self.bind('<Button-1>', _on_root_click, add='+')
+            self.bind('<Configure>', lambda ev: _close_themed_menu() if (ev.widget is self and self._menubar_open_idx is not None) else None, add='+')
+            self.bind('<FocusOut>', _on_app_focus_out, add='+')
+            self._open_themed_menu = _open_themed_menu
+            self._close_themed_menu = _close_themed_menu
+            self._monitor_work_area = _monitor_work_area
         else:
             for lbl, _key, menu in top_menus:
                 mb.add_cascade(label=lbl, menu=menu, underline=0)
@@ -1255,6 +1828,10 @@ class App(tk.Tk):
             self.info[name] = ttk.Label(inf, text='—', wraplength=210)
             self.info[name].grid(row=rr, column=cc + 1, sticky='w', padx=(0, 8), pady=1)
         self.fmt_banner = ttk.Label(right, text='', style='Warn.TLabel', wraplength=680)
+        self.change_legend = ttk.Label(
+            right, style='Muted.TLabel', font=('TkDefaultFont', 8),
+            text='Change indicators:  ● Unsaved edit   ✓ Saved in session   − Pending removal   ✕ Saved removal',
+        )
         self._actions_bar = cl = ttk.Frame(right)
         cl.pack(fill='x', pady=2)
         ttk.Label(cl, text='Actions:').pack(side='left', padx=4)
@@ -1284,7 +1861,11 @@ class App(tk.Tk):
         self.status_bar = sfoot = ttk.Frame(self)
         sfoot.pack(fill='x', padx=6, pady=(0, 3))
         ttk.Label(sfoot, textvariable=self.status_var).pack(side='left')
-        self.mode_lbl = ttk.Label(sfoot, text=f'Mode: {mode.title()}  |  v{APP_VERSION}', style='Muted.TLabel')
+        os_sum = app_info.get_os_info().get('summary', '')
+        os_prefix = f'{os_sum}  |  ' if os_sum else ''
+        self.mode_lbl = ttk.Label(
+            sfoot, text=f'{os_prefix}Mode: {mode.title()}  |  v{APP_VERSION}', style='Muted.TLabel',
+        )
         self.mode_lbl.pack(side='right')
         self.cancel_op_btn = ttk.Button(sfoot, text='Cancel', width=7, command=self.cancel_active_operation)
         self.progress_bar = ttk.Progressbar(sfoot, length=160, mode='determinate')
@@ -1395,7 +1976,15 @@ class App(tk.Tk):
         for r, (k, label, kind) in enumerate(spec):
             lf = ttk.Frame(parent)
             lf.grid(row=r, column=0, sticky='nw', padx=4, pady=2)
-            ttk.Label(lf, text=label).pack(anchor='w')
+            lbl_row = ttk.Frame(lf)
+            lbl_row.pack(anchor='w')
+            lbl_w = ttk.Label(lbl_row, text=label)
+            lbl_w.pack(side='left')
+            self.field_lbls[k] = lbl_w
+            self._default_field_labels[k] = label
+            cbdg = tk.Label(lbl_row, text='', font=('TkDefaultFont', 8), padx=4, pady=0, bd=0)
+            cbdg.pack(side='left', padx=(4, 0))
+            self.change_badges[k] = cbdg
             pl = ttk.Label(lf, text='', style='Accent.TLabel', font=('TkDefaultFont', 8))
             pl.pack(anchor='w')
             self.prov_lbls[k] = pl
@@ -1407,7 +1996,10 @@ class App(tk.Tk):
                     self.accept_all_suggestions, self.dismiss_suggestions, self.add_unmatched_subject,
                     on_map_unmatched=self.map_unmatched_subject, on_ignore_unmatched=self.ignore_unmatched_subject,
                     get_auto_parents=lambda: self.settings.get('auto_select_parent_genres', False),
+                    on_context_action=self.on_genre_context_action,
                 )
+                self.genre_sel.set_canvas_height(self.settings.get('genre_height', 120))
+                self.genre_sel._on_height_commit = self._save_genre_height
                 self.genre_sel.view_var.set('Grouped' if self.settings.get('genre_display_mode') == 'grouped' else 'Alphabetical')
                 w = self.genre_sel
             elif k == 'description':
@@ -1419,11 +2011,37 @@ class App(tk.Tk):
                     ttk.Radiobutton(dbar, text=m, value=m, variable=self.desc_mode,
                                     command=self.on_desc_mode).pack(side='left', padx=4)
                 ttk.Button(dbar, text='Strip HTML', command=self.strip_desc_html).pack(side='right')
-                txt = tk.Text(w, height=6, wrap='word', width=40, undo=True, font='TkDefaultFont')
-                txt.pack(fill='both', expand=True)
+                dbox = ttk.Frame(w)
+                dbox.pack(fill='both', expand=True)
+                dh = max(3, min(24, int(self.settings.get('desc_height', 5))))
+                txt = tk.Text(dbox, height=dh, wrap='word', width=40, undo=True, font='TkDefaultFont')
+                dsb = ttk.Scrollbar(dbox, orient='vertical', command=txt.yview)
+                txt.configure(yscrollcommand=dsb.set)
+                txt.pack(side='left', fill='both', expand=True)
+                dsb.pack(side='right', fill='y')
                 txt.bind('<KeyRelease>', self.changed)
                 txt.bind('<Tab>', lambda e: (e.widget.tk_focusNext().focus(), 'break')[1])
                 self.widgets[k] = txt
+                self._desc_drag_accum = 0.0
+
+                def _resize_desc(dy):
+                    self._desc_drag_accum += dy
+                    step = max(14, int(self._scaled_px(18)))
+                    if abs(self._desc_drag_accum) >= step:
+                        dlines = int(self._desc_drag_accum / step)
+                        self._desc_drag_accum -= dlines * step
+                        cur_h = max(3, min(24, int(txt.cget('height')) + dlines))
+                        txt.configure(height=cur_h)
+
+                def _reset_desc():
+                    self._desc_drag_accum = 0.0
+                    txt.configure(height=5)
+
+                self.desc_resize_grip = _make_vresize_grip(
+                    w, _resize_desc, on_reset=_reset_desc,
+                    on_commit=lambda: self._save_desc_height(int(txt.cget('height'))),
+                )
+                self.desc_resize_grip.pack(fill='x', pady=(1, 1))
             elif kind == 'line':
                 v = self.vars[k] = tk.StringVar()
                 v.trace_add('write', self.changed)
@@ -1455,7 +2073,17 @@ class App(tk.Tk):
             if k not in self.widgets:
                 self.widgets[k] = w
             w.grid(row=r, column=1, sticky='nsew' if kind != 'line' else 'ew', pady=2)
-            ttk.Checkbutton(parent, text='Keep', variable=self.keep[k]).grid(row=r, column=2, padx=4, sticky='n')
+            kcb = ttk.Checkbutton(parent, text='Keep', variable=self.keep[k])
+            kcb.grid(row=r, column=2, padx=4, sticky='n')
+            self._field_rows[k] = (lf, w, kcb)
+
+    def _save_genre_height(self, px):
+        self.settings['genre_height'] = max(64, min(480, int(px)))
+        em.save_settings(self.settings)
+
+    def _save_desc_height(self, lines):
+        self.settings['desc_height'] = max(3, min(24, int(lines)))
+        em.save_settings(self.settings)
 
     # ---------- widget <-> fields
     def _sugg_state(self, b):
@@ -1533,6 +2161,145 @@ class App(tk.Tk):
             self._update_provenance(self.cur)
             self.refresh_row(self.cur)
 
+    def _ensure_session_orig(self, b):
+        if b is not None and not hasattr(b, '_session_orig'):
+            b._session_orig = copy.deepcopy(b.orig)
+        return getattr(b, '_session_orig', {}) if b is not None else {}
+
+    def _update_change_indicators(self, b=None):
+        """Update subtle theme-aware semantic change badges and genre accents (unchanged stays neutral)."""
+        b = b if b is not None else self.cur
+        enabled = bool(self.settings.get('show_change_indicators', True))
+        pal = getattr(self, '_palette', THEMES['light'])
+        is_dark = pal.get('bg', '#ffffff').lower() not in ('#ffffff', '#f5f6f8', '#f0f0f0')
+        bg_neutral = pal.get('bg', '#ffffff')
+
+        if hasattr(self, 'change_legend'):
+            if enabled and b is not None:
+                if not self.change_legend.winfo_ismapped():
+                    self.change_legend.pack(fill='x', padx=6, pady=(0, 2), before=self._actions_bar)
+            else:
+                self.change_legend.pack_forget()
+
+        if not enabled or b is None:
+            for cbdg in self.change_badges.values():
+                try:
+                    cbdg.config(text='', bg=bg_neutral, fg=pal.get('muted', '#666666'))
+                except tk.TclError:
+                    pass
+            if hasattr(self, 'genre_sel') and self.genre_sel.change_states:
+                self.genre_sel.change_states = {}
+                self.genre_sel.render()
+            return
+
+        s_orig = self._ensure_session_orig(b)
+        caps = getattr(b, 'capabilities', documents.EPUB_CAPS)
+        style_map = {
+            'pending_modified': ('● Unsaved', '#5c4514' if is_dark else '#fef3c7', '#fde68a' if is_dark else '#92400e'),
+            'saved_modified': ('✓ Saved', '#14532d' if is_dark else '#dcfce7', '#bbf7d0' if is_dark else '#166534'),
+            'pending_removed': ('− Removed (unsaved)', '#5c1d24' if is_dark else '#fee2e2', '#fecaca' if is_dark else '#991b1b'),
+            'saved_removed': ('✕ Removed (saved)', '#4c1d24' if is_dark else '#fee2e2', '#fca5a5' if is_dark else '#7f1d1d'),
+        }
+        for k, cbdg in self.change_badges.items():
+            if k not in caps.writable_fields:
+                cbdg.config(text='', bg=bg_neutral, fg=pal.get('muted', '#666666'))
+                continue
+            st_code = compute_field_change_state(s_orig.get(k), b.orig.get(k), b.fields.get(k))
+            if st_code in style_map:
+                txt, bgc, fgc = style_map[st_code]
+                cbdg.config(text=txt, bg=bgc, fg=fgc)
+            else:
+                cbdg.config(text='', bg=bg_neutral, fg=pal.get('muted', '#666666'))
+
+        if hasattr(self, 'genre_sel'):
+            new_gstates = compute_genre_change_states(
+                s_orig.get('tags'), b.orig.get('tags'), b.fields.get('tags'),
+            )
+            if new_gstates != self.genre_sel.change_states:
+                self.genre_sel.change_states = new_gstates
+                self.genre_sel.render()
+
+    def on_genre_context_action(self, action, genre_name):
+        """Handle right-click / keyboard context menu actions on a genre/tag pill."""
+        if action == 'copy':
+            self.clipboard_clear()
+            self.clipboard_append(genre_name)
+            self.status_var.set(f'Copied "{genre_name}" to clipboard.')
+            return
+        if action in ('add_book', 'remove_book'):
+            if not self.cur:
+                return
+            sel = list(self.cur.fields.get('tags') or [])
+            cf = genre_name.casefold()
+            if action == 'add_book':
+                if cf not in {x.casefold() for x in sel}:
+                    sel.append(genre_name)
+            else:
+                sel = [x for x in sel if x.casefold() != cf]
+            self.on_genres_changed(sel, self._sugg_state(self.cur).get('suggested') or [])
+            return
+        try:
+            if action == 'rename':
+                new_n = simpledialog.askstring(
+                    'Rename Genre (Catalog Only)',
+                    f'Rename catalog genre "{genre_name}" to:\n(Does not modify existing books.)',
+                    initialvalue=genre_name, parent=self,
+                )
+                if not new_n or not new_n.strip() or new_n.strip() == genre_name:
+                    return
+                self.catalog.rename_genre(genre_name, new_n.strip())
+                self.status_var.set(f'Renamed catalog genre "{genre_name}" → "{new_n.strip()}".')
+            elif action == 'merge':
+                targets = [g for g in self.catalog.genres if g.casefold() != genre_name.casefold()]
+                if not targets:
+                    messagebox.showinfo('Merge Genre', 'No other catalog genres available to merge into.', parent=self)
+                    return
+                dst = simpledialog.askstring(
+                    'Merge Genre (Catalog Only)',
+                    f'Merge "{genre_name}" into which existing catalog genre?\n(Creates alias "{genre_name}" → target; does not modify existing books.)',
+                    parent=self,
+                )
+                if not dst or not dst.strip():
+                    return
+                if not messagebox.askyesno(
+                    'Confirm Genre Merge',
+                    f'Merge "{genre_name}" into "{dst.strip()}" in genres.json?\n\n'
+                    'Existing book metadata will NOT be modified automatically.',
+                    parent=self,
+                ):
+                    return
+                self.catalog.merge_genre(genre_name, dst.strip(), add_alias=True)
+                self.status_var.set(f'Merged catalog genre "{genre_name}" into "{dst.strip()}".')
+            elif action == 'parent':
+                cur_p = ', '.join(self.catalog.get_parents(genre_name))
+                np = simpledialog.askstring(
+                    'Change Parent Genre (Catalog Only)',
+                    f'Parent genre for "{genre_name}" (leave blank to clear parent):',
+                    initialvalue=cur_p, parent=self,
+                )
+                if np is None:
+                    return
+                self.catalog.set_parent(genre_name, np.strip())
+                self.status_var.set(f'Updated parent for "{genre_name}".')
+            elif action == 'delete':
+                if not messagebox.askyesno(
+                    'Confirm Delete Genre',
+                    f'Delete "{genre_name}" from the local genre catalog (genres.json)?\n\n'
+                    'Existing book metadata will NOT be modified.',
+                    parent=self,
+                ):
+                    return
+                self.catalog.delete_genre(genre_name)
+                self.status_var.set(f'Deleted "{genre_name}" from genre catalog.')
+        except (ValueError, PermissionError, OSError) as exc:
+            messagebox.showerror('Genre Catalog Error', str(exc), parent=self)
+            return
+        if self.cur:
+            self._refresh_genre_widget(self.cur)
+            self._update_change_indicators(self.cur)
+        else:
+            self.genre_sel.render()
+
     def on_genres_changed(self, selected, suggested):
         if self.loading or not self.cur:
             return
@@ -1545,6 +2312,7 @@ class App(tk.Tk):
         self.history.push('Edit genres', before, self.history.snapshot([self.cur]))
         self._refresh_genre_widget(self.cur)
         self._update_provenance(self.cur)
+        self._update_change_indicators(self.cur)
         self.refresh_row(self.cur)
         self.apply_book_filter(keep_active=True)
 
@@ -1552,7 +2320,9 @@ class App(tk.Tk):
         st = self._sugg_state(b)
         sel_cf = {s.casefold() for s in b.fields['tags']}
         st['suggested'] = [s for s in st['suggested'] if s.casefold() not in sel_cf]
-        self.genre_sel.set_state(b.fields['tags'], b.orig['tags'], st['suggested'],
+        s_orig_tags = self._ensure_session_orig(b).get('tags') or []
+        extra = list(b.orig.get('tags') or []) + list(s_orig_tags)
+        self.genre_sel.set_state(b.fields['tags'], extra, st['suggested'],
                                  st['unmatched'], st['status'], st['busy'])
 
     def changed(self, *_):
@@ -1572,8 +2342,41 @@ class App(tk.Tk):
         if before is not None:
             self.history.push('Edit metadata', before, self.history.snapshot([self.cur]))
             self._update_provenance(self.cur)
+            self._update_change_indicators(self.cur)
             self.refresh_row(self.cur)
             self.apply_book_filter(keep_active=True)
+
+    def _format_family(self, b):
+        fid = getattr(b, 'format_id', 'epub')
+        if fid in ('cbz', 'cbt'):
+            return 'comic'
+        if fid in ('fb2', 'pdf', 'epub'):
+            return fid
+        return 'epub'
+
+    def _is_field_visible(self, b, k):
+        caps = getattr(b, 'capabilities', documents.EPUB_CAPS)
+        fam = self._format_family(b)
+        fv = self.settings.get('field_visibility') or {}
+        fmap = fv.get(fam)
+        if k not in caps.writable_fields:
+            # Never show unsupported fields when an explicit format visibility profile is configured
+            return fmap is None
+        if not fmap:
+            return True
+        return bool(fmap.get(k, True))
+
+    def _apply_field_visibility(self, b):
+        for k, widgets in self._field_rows.items():
+            show = self._is_field_visible(b, k) if b is not None else True
+            for w in widgets:
+                try:
+                    if show:
+                        w.grid()
+                    else:
+                        w.grid_remove()
+                except tk.TclError:
+                    pass
 
     def _apply_format_capabilities(self, b):
         caps = getattr(b, 'capabilities', documents.EPUB_CAPS)
@@ -1600,12 +2403,28 @@ class App(tk.Tk):
                          background=pal['field_bg'] if editable else pal['readonly_bg'])
             if not editable and k in self.prov_lbls:
                 self.prov_lbls[k].config(text=f'[n/a for {fmt_lbl}]')
-        self.replace_cov_btn.config(state='normal' if caps.supports_cover else 'disabled')
-        self.find_cov_btn.config(state='normal' if caps.supports_cover else 'disabled')
+        self.replace_cov_btn.config(state='normal' if getattr(caps, 'supports_cover_replace', caps.supports_cover) else 'disabled')
+        self.find_cov_btn.config(state='normal' if getattr(caps, 'supports_cover_replace', caps.supports_cover) else 'disabled')
         self.remove_unk_btn.config(state='normal' if caps.supports_unknown_strip else 'disabled')
+        comic_labels = {
+            'authors': 'Writer(s)',
+            'contributors': 'Penciller(s)',
+            'series_index': 'Issue Number',
+            'format': 'Volume (integer)',
+            'description': 'Summary',
+        } if fmt_lbl in ('CBZ', 'CBT') else {}
+        for k, lbl_w in self.field_lbls.items():
+            try:
+                lbl_w.config(text=comic_labels.get(k, self._default_field_labels.get(k, k)))
+            except tk.TclError:
+                pass
         notes = []
         if fmt_lbl == 'PDF':
             notes.append('PDF mode: edits synchronize Document Info + XMP metadata. Cover editing and EPUB-only fields are disabled.')
+        elif fmt_lbl in ('FB2', 'FB2.ZIP', 'FBZ', 'FB2.GZ'):
+            notes.append(f'{fmt_lbl} mode: edits FictionBook title-info, publish-info, and cover image while preserving book body and unrelated XML.')
+        elif fmt_lbl in ('CBZ', 'CBT'):
+            notes.append(f'{fmt_lbl} mode: edits ComicInfo.xml metadata while preserving all comic pages byte-for-byte. Cover preview is read-only (first page).')
         if getattr(b, 'is_signed', False):
             notes.append('⚠ Digitally signed PDF: saving metadata changes will invalidate existing digital signatures.')
         if notes:
@@ -1614,6 +2433,7 @@ class App(tk.Tk):
                 self.fmt_banner.pack(fill='x', padx=6, pady=(0, 2), before=self._actions_bar)
         else:
             self.fmt_banner.pack_forget()
+        self._apply_field_visibility(b)
 
     def populate(self, b):
         self.loading = True
@@ -1635,6 +2455,7 @@ class App(tk.Tk):
         self.loading = False
         self._update_provenance(b)
         self._apply_format_capabilities(b)
+        self._update_change_indicators(b)
         fmt_lbl = getattr(b, 'format_label', 'EPUB')
         ver_str = f'{fmt_lbl} {b.version}' + (' (Signed)' if getattr(b, 'is_signed', False) else '')
         for n, v in zip(self.info, (ver_str, b.info['modified'], b.info['primary'], b.info['uuid'])):
@@ -1655,15 +2476,19 @@ class App(tk.Tk):
             self.cover_lbl.config(image='', text=f'{getattr(b, "format_label", "File")}\n(no cover\nmetadata)')
             return
         try:
-            from PIL import Image, ImageTk
+            from PIL import Image
             data = b.cover_bytes()
             if not data:
-                raise ValueError
-            im = Image.open(io.BytesIO(data))
+                self.cover_lbl.config(image='', text='No cover')
+                return
+            with Image.open(io.BytesIO(data)) as raw_im:
+                raw_im.load()
+                im = raw_im.copy()
             im.thumbnail(COVER_BOX)
-            self.photo = ImageTk.PhotoImage(im)
+            self.photo = make_tk_photo(self, im)
             self.cover_lbl.config(image=self.photo, text='')
-        except Exception:
+        except Exception as exc:
+            _LOG.warning('Could not render cover for %s: %s', getattr(b, 'path', b), exc)
             self.cover_lbl.config(image='', text='No cover')
 
     # ---------- online genre suggestions & full metadata enrichment
@@ -1876,7 +2701,8 @@ class App(tk.Tk):
 
         # Optional automatic missing-cover retrieval per cover_policy
         cpol = self.settings.get('cover_policy', 'fill')
-        need_cov = caps.supports_cover and ((cpol == 'fill' and not (b.cover_new or b.cover_path)) or (cpol == 'replace'))
+        can_rep_cov = getattr(caps, 'supports_cover_replace', caps.supports_cover)
+        need_cov = can_rep_cov and ((cpol == 'fill' and not (b.cover_new or b.cover_path)) or (cpol == 'replace'))
         if need_cov and rec.cover_url and self.settings.get('auto_apply_metadata', False) and not self.settings.get('require_manual_approval', True):
             def cov_worker():
                 try:
@@ -1970,6 +2796,7 @@ class App(tk.Tk):
         self.shown['tags'] = list(self.cur.fields['tags'])
         self._refresh_genre_widget(self.cur)
         self._update_provenance(self.cur)
+        self._update_change_indicators(self.cur)
         self.refresh_row(self.cur)
         self.apply_book_filter(keep_active=True)
 
@@ -1998,6 +2825,7 @@ class App(tk.Tk):
         self.history.push('Add unmatched genre', before, self.history.snapshot([self.cur]))
         self.shown['tags'] = list(self.cur.fields['tags'])
         self._refresh_genre_widget(self.cur)
+        self._update_change_indicators(self.cur)
         self.refresh_row(self.cur)
         self.apply_book_filter(keep_active=True)
 
@@ -2019,6 +2847,7 @@ class App(tk.Tk):
             self.history.push('Map genre', before, self.history.snapshot([self.cur]))
             self.shown['tags'] = list(self.cur.fields['tags'])
             self._refresh_genre_widget(self.cur)
+            self._update_change_indicators(self.cur)
             self.refresh_row(self.cur)
             d.destroy()
         bt = ttk.Frame(d); bt.pack(pady=8)
@@ -2046,6 +2875,8 @@ class App(tk.Tk):
         """Swap an on-disk reloaded document into the loaded book list in place."""
         for iid, x in list(self.books.items()):
             if x is old_book:
+                if hasattr(old_book, '_session_orig'):
+                    new_book._session_orig = copy.deepcopy(old_book._session_orig)
                 self.books[iid] = new_book
                 self.sugg.pop(old_book, None)
                 if self.cur is old_book:
@@ -2098,6 +2929,12 @@ class App(tk.Tk):
             return getattr(b, 'format_id', 'epub') == 'epub'
         if f == 'PDF only':
             return getattr(b, 'format_id', 'epub') == 'pdf'
+        if f == 'FB2 only':
+            return getattr(b, 'format_id', 'epub') == 'fb2'
+        if f == 'CBZ only':
+            return getattr(b, 'format_id', 'epub') == 'cbz'
+        if f == 'CBT only':
+            return getattr(b, 'format_id', 'epub') == 'cbt'
         if f == 'Missing genres':
             return not b.fields['tags']
         if f == 'Missing ISBN':
@@ -2205,6 +3042,7 @@ class App(tk.Tk):
 
     # ---------- loading / removing
     def _insert_book_row(self, b):
+        self._ensure_session_orig(b)
         iid = str(next(self.ids))
         self.books[iid] = b
         self.book_order.append(iid)
@@ -2216,26 +3054,98 @@ class App(tk.Tk):
             self.status_var.set('Please wait for the current file operation to finish.')
             return
         ps = filedialog.askopenfilenames(
-            initialdir=self.settings['last_dir'] or None,
+            initialdir=self._initial_dir_for('last_file_dir'),
             filetypes=[
-                ('Supported Ebooks (EPUB, PDF)', '*.epub *.pdf'),
+                ('Supported Ebooks (EPUB, PDF, FB2, CBZ, CBT)', '*.epub *.pdf *.fb2 *.fb2.zip *.fbz *.fb2.gz *.cbz *.cbt'),
                 ('EPUB files', '*.epub'),
                 ('PDF files', '*.pdf'),
+                ('FictionBook files (FB2 / FB2.ZIP / FBZ / FB2.GZ)', '*.fb2 *.fb2.zip *.fbz *.fb2.gz'),
+                ('Comic Book archives (CBZ / CBT)', '*.cbz *.cbt'),
                 ('All files', '*.*'),
             ],
         )
         if ps:
-            self.settings['last_dir'] = str(Path(ps[0]).parent)
+            parent_dir = str(Path(ps[0]).parent)
+            self.settings['last_file_dir'] = parent_dir
+            self.settings['last_dir'] = parent_dir
+            self._record_recent_dir(parent_dir)
+            save_settings(self.settings)
             self.load_paths(ps)
+
+    def _initial_dir_for(self, key):
+        for cand in (self.settings.get(key), self.settings.get('last_dir')):
+            if cand and Path(cand).is_dir():
+                return cand
+        return None
+
+    def _record_recent_dir(self, folder_path):
+        p = str(Path(folder_path).resolve()) if folder_path else ''
+        if not p or not Path(p).is_dir():
+            return
+        cur = [x for x in (self.settings.get('recent_dirs') or []) if isinstance(x, str) and x != p]
+        self.settings['recent_dirs'] = ([p] + cur)[:10]
+        self._refresh_recent_menu()
+
+    def _refresh_recent_menu(self):
+        rm = getattr(self, 'recent_menu', None)
+        if rm is None:
+            return
+        try:
+            rm.delete(0, 'end')
+        except tk.TclError:
+            return
+        recents = [p for p in (self.settings.get('recent_dirs') or []) if isinstance(p, str) and p.strip()]
+        if not recents:
+            rm.add_command(label='(No recent folders)', state='disabled')
+        else:
+            for folder in recents[:10]:
+                exists = Path(folder).is_dir()
+                lbl = folder if len(folder) <= 68 else ('…' + folder[-67:])
+                rm.add_command(
+                    label=lbl + ('' if exists else ' (missing)'),
+                    state='normal' if exists else 'disabled',
+                    command=lambda d=folder: self._open_recent_folder(d),
+                )
+            rm.add_separator()
+            rm.add_command(label='Clear Recent Locations', command=self.clear_recent_locations)
+
+    def clear_recent_locations(self):
+        self.settings['recent_dirs'] = []
+        self.settings['last_file_dir'] = ''
+        self.settings['last_folder_dir'] = ''
+        self.settings['last_dir'] = ''
+        save_settings(self.settings)
+        self._refresh_recent_menu()
+        self.status_var.set('Recent folder history cleared.')
+
+    def _open_recent_folder(self, folder_path):
+        if not Path(folder_path).is_dir():
+            messagebox.showwarning('Folder not found', f'Folder no longer exists:\n{folder_path}', parent=self)
+            self._refresh_recent_menu()
+            return
+        self.settings['last_folder_dir'] = folder_path
+        self.settings['last_dir'] = folder_path
+        self._record_recent_dir(folder_path)
+        save_settings(self.settings)
+        self._scan_and_load_folder(folder_path)
 
     def add_folder(self):
         if self._op_busy:
             self.status_var.set('Please wait for the current file operation to finish.')
             return
-        d = filedialog.askdirectory(initialdir=self.settings['last_dir'] or None)
+        d = filedialog.askdirectory(initialdir=self._initial_dir_for('last_folder_dir'))
         if not d:
             return
+        self.settings['last_folder_dir'] = d
         self.settings['last_dir'] = d
+        self._record_recent_dir(d)
+        save_settings(self.settings)
+        self._scan_and_load_folder(d)
+
+    def _scan_and_load_folder(self, d):
+        if self._op_busy:
+            self.status_var.set('Please wait for the current file operation to finish.')
+            return
         sub = self.settings['subfolders']
         self.start_progress('Scanning folder…', total=0, cancellable=True, lock_ops=True)
         existing = {b.path for b in self.books.values()}
@@ -2257,7 +3167,7 @@ class App(tk.Tk):
     def _load_paths_worker(self, paths, existing_paths):
         total = len(paths)
         if total == 0:
-            self._post(lambda: self.finish_progress('No EPUB or PDF files found.'))
+            self._post(lambda: self.finish_progress('No supported ebook files found (EPUB, PDF, FB2, FBZ, CBZ, CBT).'))
             return
         self._post(lambda t=total: self.update_progress(0, total=t, label='Loading books…'))
         have = set(existing_paths)
@@ -2483,6 +3393,12 @@ class App(tk.Tk):
 
     def replace_cover(self):
         if not self.cur:
+            return
+        caps = getattr(self.cur, 'capabilities', documents.EPUB_CAPS)
+        if not getattr(caps, 'supports_cover_replace', caps.supports_cover):
+            messagebox.showinfo('Cover replacement unavailable',
+                                f'Cover replacement is not supported for {getattr(self.cur, "format_label", "this")} files.',
+                                parent=self)
             return
         p = filedialog.askopenfilename(filetypes=[('Images', '*.jpg *.jpeg *.png')])
         if not p:
@@ -3104,7 +4020,7 @@ class App(tk.Tk):
         self.wait_window(d)
 
     def settings_dialog(self):
-        d = self.create_dialog('Settings', 720, 600, modal=True)
+        d = self.create_dialog('Settings', 780, 640, modal=True)
         nb = ttk.Notebook(d)
         nb.pack(fill='both', expand=True, padx=8, pady=6)
 
@@ -3116,12 +4032,16 @@ class App(tk.Tk):
         auto = tk.BooleanVar(value=self.settings.get('auto_suggest', False))
         auto_next = tk.BooleanVar(value=self.settings.get('auto_next_after_save', False))
         auto_par = tk.BooleanVar(value=self.settings.get('auto_select_parent_genres', False))
+        menu_hov = tk.BooleanVar(value=self.settings.get('menu_hover_open', False))
+        show_chg = tk.BooleanVar(value=self.settings.get('show_change_indicators', True))
         theme_v = tk.StringVar(value=self.settings.get('theme', 'system'))
         ttk.Checkbutton(gen, text='Create a backup (.bak) before saving', variable=bk).pack(anchor='w', padx=12, pady=(10, 3))
         ttk.Checkbutton(gen, text='Include subfolders when adding a folder', variable=sub).pack(anchor='w', padx=12, pady=3)
         ttk.Checkbutton(gen, text='Automatically suggest genres when opening a book', variable=auto).pack(anchor='w', padx=12, pady=3)
         ttk.Checkbutton(gen, text='Automatically advance to next book after Save Current', variable=auto_next).pack(anchor='w', padx=12, pady=3)
         ttk.Checkbutton(gen, text='Automatically select parent genres when picking a subgenre', variable=auto_par).pack(anchor='w', padx=12, pady=3)
+        ttk.Checkbutton(gen, text='Open top-level menus on hover without clicking (themed menu bar)', variable=menu_hov).pack(anchor='w', padx=12, pady=3)
+        ttk.Checkbutton(gen, text='Show metadata change indicators (unsaved, saved, removed)', variable=show_chg).pack(anchor='w', padx=12, pady=3)
         tf = ttk.Frame(gen); tf.pack(fill='x', padx=12, pady=6)
         ttk.Label(tf, text='Appearance theme:').pack(side='left')
         for tv_val, tv_lbl in (('system', 'System default'), ('light', 'Light'), ('dark', 'Dark')):
@@ -3130,6 +4050,8 @@ class App(tk.Tk):
         ttk.Button(gb_row, text='Manage Genres…', command=lambda: self.manage_genres_dialog(d)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Provider Setup Wizard…', command=lambda: self.setup_wizard_dialog(d)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Export / Import Settings…', command=lambda: dialogs.open_export_import_settings(self)).pack(side='left', padx=2)
+        ttk.Button(gb_row, text='Clear Recent Locations',
+                   command=lambda: (self.clear_recent_locations(), messagebox.showinfo('Recent Locations', 'Saved recent folders and last-opened paths have been cleared.', parent=d))).pack(side='left', padx=2)
         cmode, cdir = active_config_mode()
         ttk.Label(gen, text=f'Configuration mode: {cmode.title()} ({cdir})', style='Muted.TLabel', wraplength=640).pack(anchor='w', padx=12, pady=(10, 2))
 
@@ -3562,6 +4484,96 @@ class App(tk.Tk):
             v.trace_add('write', upd_sample)
         upd_sample()
 
+        # ---- Tab 5: Metadata Layout (per-format field visibility)
+        mlay = ttk.Frame(nb)
+        nb.add(mlay, text='Metadata Layout')
+        _FAM_SPECS = (
+            ('epub', 'EPUB', documents.EPUB_CAPS),
+            ('pdf', 'PDF', documents.PDF_CAPS),
+            ('fb2', 'FictionBook (FB2 / FB2.ZIP / FBZ / FB2.GZ)', documents.FB2_CAPS),
+            ('comic', 'Comic Book (CBZ / CBT)', documents.CBZ_CAPS),
+        )
+        _MINIMAL_KEYS = {'title', 'authors', 'tags', 'series', 'series_index', 'description'}
+        fv_draft = copy.deepcopy(self.settings.get('field_visibility') or {})
+        fam_var = tk.StringVar(value='epub')
+
+        ftop = ttk.Frame(mlay); ftop.pack(fill='x', padx=10, pady=(8, 4))
+        ttk.Label(ftop, text='Format profile:').pack(side='left')
+        for fkey, flbl, _ in _FAM_SPECS:
+            ttk.Radiobutton(ftop, text=flbl.split(' (')[0], value=fkey, variable=fam_var).pack(side='left', padx=6)
+        ttk.Label(
+            mlay, style='Muted.TLabel', wraplength=700,
+            text='Choose which supported metadata fields appear in the editor. Hiding a field never clears or modifies its metadata, Keep state, batch rules, or lookup values.',
+        ).pack(anchor='w', padx=10, pady=(0, 6))
+
+        fgrid = ttk.Frame(mlay); fgrid.pack(fill='both', expand=True, padx=12, pady=4)
+        vis_vars = {}
+        vis_cbs = {}
+        all_specs = BASIC + ADV
+        for idx, (fk, flab, _kind) in enumerate(all_specs):
+            v = tk.BooleanVar(value=True)
+            vis_vars[fk] = v
+            cb = ttk.Checkbutton(fgrid, text=flab, variable=v)
+            cb.grid(row=idx // 3, column=idx % 3, sticky='w', padx=8, pady=3)
+            vis_cbs[fk] = cb
+
+        _fam_caps = {fkey: caps for fkey, _, caps in _FAM_SPECS}
+        _loading_fam = [False]
+
+        def _sync_fam_ui(*_):
+            _loading_fam[0] = True
+            fam = fam_var.get()
+            caps = _fam_caps[fam]
+            fmap = fv_draft.get(fam) or {}
+            for fk, _flab, _ in all_specs:
+                sup = fk in caps.writable_fields
+                if sup:
+                    vis_cbs[fk].config(state='normal')
+                    vis_vars[fk].set(bool(fmap.get(fk, True)))
+                else:
+                    vis_vars[fk].set(False)
+                    vis_cbs[fk].config(state='disabled')
+            _loading_fam[0] = False
+
+        def _on_vis_toggle(*_):
+            if _loading_fam[0]:
+                return
+            fam = fam_var.get()
+            caps = _fam_caps[fam]
+            fv_draft[fam] = {fk: bool(vis_vars[fk].get()) for fk in caps.writable_fields}
+
+        for v in vis_vars.values():
+            v.trace_add('write', _on_vis_toggle)
+        fam_var.trace_add('write', _sync_fam_ui)
+        _sync_fam_ui()
+
+        def _lay_show_all():
+            fam = fam_var.get()
+            fv_draft[fam] = {fk: True for fk in _fam_caps[fam].writable_fields}
+            _sync_fam_ui()
+
+        def _lay_default():
+            fv_draft.pop(fam_var.get(), None)
+            _sync_fam_ui()
+
+        def _lay_minimal():
+            fam = fam_var.get()
+            fv_draft[fam] = {fk: (fk in _MINIMAL_KEYS) for fk in _fam_caps[fam].writable_fields}
+            _sync_fam_ui()
+
+        reset_layout_requested = [False]
+
+        def _lay_reset_all():
+            fv_draft.clear()
+            reset_layout_requested[0] = True
+            _sync_fam_ui()
+
+        lbt = ttk.Frame(mlay); lbt.pack(fill='x', padx=10, pady=8)
+        ttk.Button(lbt, text='Show All', command=_lay_show_all).pack(side='left', padx=3)
+        ttk.Button(lbt, text='Default Layout', command=_lay_default).pack(side='left', padx=3)
+        ttk.Button(lbt, text='Minimal Layout', command=_lay_minimal).pack(side='left', padx=3)
+        ttk.Button(lbt, text='Reset Layout', command=_lay_reset_all).pack(side='left', padx=3)
+
         def ok():
             if self.cred_store.mode in ('session', 'plaintext') and mode_var.get() == self.cred_store.mode:
                 self.cred_store.set_credentials({pid: cred_vars[pid].get().strip() for pid in ('googlebooks', 'hardcover')})
@@ -3571,6 +4583,9 @@ class App(tk.Tk):
                 auto_suggest=auto.get(),
                 auto_next_after_save=auto_next.get(),
                 auto_select_parent_genres=auto_par.get(),
+                menu_hover_open=menu_hov.get(),
+                show_change_indicators=show_chg.get(),
+                field_visibility=copy.deepcopy(fv_draft),
                 theme=theme_v.get(),
                 auto_fetch_metadata=af_meta.get(),
                 auto_apply_metadata=aa_meta.get(),
@@ -3592,7 +4607,12 @@ class App(tk.Tk):
                 rename_collision_policy=col_var.get(),
             )
             self.provider.configure(self.settings)
+            if reset_layout_requested[0]:
+                self.reset_layout()
             self.apply_theme()
+            if self.cur:
+                self._apply_format_capabilities(self.cur)
+                self._update_change_indicators(self.cur)
             save_settings(self.settings)
             d.destroy()
 
@@ -3603,7 +4623,7 @@ class App(tk.Tk):
 
     def setup_wizard_dialog(self, parent=None):
         """Optional first-time provider & credential security setup wizard."""
-        d = self.create_dialog('Metadata Provider Setup Wizard', 640, 460, parent=parent or self, modal=True)
+        d = self.create_dialog('Metadata Provider Setup Wizard', 700, 520, parent=parent or self, modal=True)
         ttk.Label(d, text='Optional Online Metadata Setup', font=('TkDefaultFont', 11, 'bold')).pack(anchor='w', padx=12, pady=(10, 2))
         ttk.Label(
             d, wraplength=600,
@@ -3712,7 +4732,7 @@ class App(tk.Tk):
         ttk.Button(bt, text='Skip (Continue Offline)', command=skip).pack(side='left', padx=4)
 
     def manage_genres_dialog(self, parent):
-        d = self.create_dialog('Manage Genres', 560, 420, parent=parent, modal=True)
+        d = self.create_dialog('Manage Genres', 620, 480, parent=parent, modal=True)
         nb = ttk.Notebook(d)
         nb.pack(fill='both', expand=True, padx=8, pady=6)
 
@@ -3927,6 +4947,53 @@ class App(tk.Tk):
             self.settings['geometry'] = self.geometry()
         save_settings(self.settings)
         self.destroy()
+
+
+def run_gui_smoke_test(initial_files=None):
+    """Non-interactive packaged GUI smoke test: verifies Tk startup, EPUB cover display, and dialogs.
+
+    Raises RuntimeError on any Tkinter callback exception, failed EPUB load, or missing cover image.
+    """
+    import traceback
+    tk_errors = []
+    app = App()
+    try:
+        def _capture_exc(exc, val, tb):
+            tk_errors.append(''.join(traceback.format_exception(exc, val, tb)))
+        app.report_callback_exception = _capture_exc
+        app.update()
+
+        if initial_files:
+            paths = [Path(p) for p in initial_files]
+            app.load_paths(paths, async_load=False)
+            app.update()
+            if not app.books:
+                raise RuntimeError('GUI smoke test failed: no books loaded')
+            first_book = app.books[app.book_order[0]]
+            app.show_cover(first_book)
+            app.update()
+            if getattr(first_book, 'cover_path', None) and app.photo is None:
+                raise RuntimeError(f'GUI smoke test failed: cover image did not render for {first_book.path.name}')
+
+        # Open and close representative dialogs to catch Tcl/Tk or layout errors
+        for opener in (lambda: dialogs.open_about(app), app.settings_dialog, app.batch_dialog):
+            before = list(app._open_dialogs)
+            opener()
+            app.update()
+            for dlg in list(app._open_dialogs):
+                if dlg not in before and dlg.winfo_exists():
+                    dlg.update_idletasks()
+                    dlg.destroy()
+            app.update()
+
+        if tk_errors:
+            raise RuntimeError('GUI smoke test captured Tkinter exception(s):\n' + '\n---\n'.join(tk_errors))
+        print(f'GUI smoke test OK ({APP_NAME} {APP_VERSION}, books={len(app.books)}, cover_ok={app.photo is not None})')
+    finally:
+        try:
+            app.destroy()
+        except Exception:
+            pass
 
 
 def main(initial_files=None):

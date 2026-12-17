@@ -20,6 +20,7 @@ def main():
     ap.add_argument('--portable', action='store_true', help='Store configuration and cache in a local data/ folder beside the app.')
     ap.add_argument('--config-dir', default=None, help='Explicit configuration directory override (for testing/isolation).')
     ap.add_argument('--version', action='version', version=f'{APP_NAME} {APP_VERSION}')
+    ap.add_argument('--gui-smoke-test', action='store_true', help='Run non-interactive GUI/cover/dialog smoke test and exit.')
     ap.add_argument('files', nargs='*', help='Optional EPUB or PDF files/folders to load on startup.')
     args, _ = ap.parse_known_args()
     try:
@@ -36,6 +37,14 @@ def main():
         sys.exit(1)
     from app_logging import setup_logging
     setup_logging()
+    if args.gui_smoke_test:
+        from gui import run_gui_smoke_test
+        try:
+            run_gui_smoke_test(initial_files=args.files)
+        except Exception as exc:
+            print(f'GUI smoke test FAILED: {exc}', file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
     from gui import main as gui_main
     gui_main(initial_files=args.files)
 

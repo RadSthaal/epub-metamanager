@@ -1,5 +1,5 @@
 """Online metadata & cover providers: Hardcover, Open Library, and Google Books (stdlib + Pillow)."""
-import copy, hashlib, io, ipaddress, json, re, socket, threading, time, unicodedata
+import copy, hashlib, hmac, io, ipaddress, json, os, re, socket, threading, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass, field
 
@@ -613,6 +613,9 @@ def deduplicate_covers(covers, near_threshold=4):
     return out
 
 
+_SESSION_SCOPE_KEY = os.urandom(32)
+
+
 # ---- Base Provider
 class MetadataProvider:
     """Base interface for online metadata & cover providers."""
@@ -635,11 +638,11 @@ class MetadataProvider:
         return ()
 
     def _cred_scope(self):
-        """Return a non-reversible fingerprint of active credentials so cache entries are never shared across keys."""
+        """Return a per-session keyed HMAC scope tag so RAM cache entries are never shared across keys."""
         vals = [str(v) for v in self._secret_values() if v]
         if not vals:
             return 'anon'
-        return hashlib.sha256('\x00'.join(vals).encode('utf-8')).hexdigest()[:12]
+        return hmac.new(_SESSION_SCOPE_KEY, '\x00'.join(vals).encode('utf-8'), hashlib.sha256).hexdigest()[:12]
 
     def _redact(self, text):
         return redact_secrets(text, self._secret_values())

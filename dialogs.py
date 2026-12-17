@@ -2,16 +2,16 @@
 Extended Batch Lookup, Audit, Duplicates, Smart Batch Workflows, Cleanup Profiles, Copy/Paste,
 Manual Search, Settings Export/Import, EPUB Validation, and Help/Diagnostics/About).
 """
-import copy, datetime, io, json, logging, os, platform, re, subprocess, sys, threading, urllib.error, urllib.request, webbrowser
+import copy, datetime, io, json, logging, os, platform, re, shutil, subprocess, sys, tempfile, threading, urllib.error, urllib.request, webbrowser
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-import app_info, app_logging, batch, content_cleanup, documents, renamer
+import app_info, app_logging, batch, content_cleanup, documents, epub_metadata as em, renamer
 from credentials import redact_secrets
 from epub_metadata import (APP_DESCRIPTION, APP_NAME, APP_VERSION, KEYS, LISTS, active_config_mode, app_base_dir,
                            cache_dir, clear_unchecked, list_backups, resource_base_dir, restore_backup, run_epubcheck,
-                           validate_epub)
+                           save_settings, validate_epub)
 from providers import (CoverError, LookupCancelled, POLICY_FIELDS, PROVIDER_GUIDES, PROVIDER_LABELS, ProviderError,
                        download_cover, extract_isbns, plan_metadata_updates)
 
@@ -29,6 +29,12 @@ def _prep_dialog(app, title, w=None, h=None, modal=False, resizable=True):
 
 # ---- 1. Cover Browser Dialog (Section 7)
 def open_cover_browser(app, book):
+    caps = getattr(book, 'capabilities', documents.EPUB_CAPS)
+    if not getattr(caps, 'supports_cover_replace', caps.supports_cover):
+        messagebox.showinfo('Cover Browser unavailable',
+                            f'Cover replacement is not supported for {getattr(book, "format_label", "this")} files.',
+                            parent=app)
+        return
     d = _prep_dialog(app, f'Cover Browser — {book.fields["title"] or book.path.name}', 920, 640)
     cancel_ev = threading.Event()
     all_covers = []
@@ -134,10 +140,13 @@ def open_cover_browser(app, book):
 
     def _render_big(c):
         try:
-            from PIL import Image, ImageTk
-            im = Image.open(io.BytesIO(c.raw_bytes))
+            from PIL import Image
+            from gui import make_tk_photo
+            with Image.open(io.BytesIO(c.raw_bytes)) as raw_im:
+                raw_im.load()
+                im = raw_im.copy()
             im.thumbnail((420, 360))
-            big_photo[0] = ImageTk.PhotoImage(im)
+            big_photo[0] = make_tk_photo(d, im)
             prev_lbl.config(image=big_photo[0], text='')
             selected_bytes[0] = c.raw_bytes
             use_btn.config(state='normal' if not c.is_original else 'disabled')
@@ -159,16 +168,19 @@ def open_cover_browser(app, book):
         for w in strip_inner.winfo_children():
             w.destroy()
         thumb_photos.clear()
-        from PIL import Image, ImageTk
+        from PIL import Image
+        from gui import make_tk_photo
         for i, c in enumerate(filtered):
             bg = '#1e6fd9' if i == idx[0] else '#cccccc'
             cell = tk.Frame(strip_inner, bg=bg, padx=2, pady=2)
             cell.pack(side='left', padx=3, pady=3)
             if c.raw_bytes:
                 try:
-                    im = Image.open(io.BytesIO(c.raw_bytes))
+                    with Image.open(io.BytesIO(c.raw_bytes)) as raw_im:
+                        raw_im.load()
+                        im = raw_im.copy()
                     im.thumbnail((56, 78))
-                    ph = ImageTk.PhotoImage(im)
+                    ph = make_tk_photo(d, im)
                     thumb_photos.append(ph)
                     b = tk.Button(cell, image=ph, command=lambda n=i: _pick(n), relief='flat')
                 except Exception:
@@ -378,52 +390,209 @@ def open_review_online(app, book):
     d.bind('<Escape>', lambda e: d.destroy())
 
 
-# ---- 3. Review All Staged Changes Dialog (Section 17)
+# ---- 3. Review Metadata Changes Dialog (Single-Book & Batch Side-by-Side Comparison)
+def _change_status(orig_val, cur_val):
+    def _empty(v):
+        return (not v) if isinstance(v, list) else (not str(v or '').strip())
+    if orig_val == cur_val:
+        return 'Unchanged'
+    if _empty(orig_val) and not _empty(cur_val):
+        return 'Added'
+    if not _empty(orig_val) and _empty(cur_val):
+        return 'Removed'
+    return 'Modified'
+
+
 def open_review_all_changes(app):
-    dirty = [b for b in app.books.values() if b.dirty]
-    if not dirty:
-        messagebox.showinfo('Review Changes', 'No staged changes across loaded books.')
+    if not app.books:
+        messagebox.showinfo('Review Changes', 'No books are loaded.')
         return
-    d = _prep_dialog(app, 'Review All Staged Changes', 960, 540)
-    tv = ttk.Treeview(d, columns=('book', 'field', 'orig', 'cur', 'src'), show='headings')
-    for c, t, w in (('book', 'Book', 190), ('field', 'Field', 115), ('orig', 'Original', 220),
-                    ('cur', 'Current Staged', 220), ('src', 'Source / Note', 170)):
+    dirty = [b for b in app.books.values() if b.dirty]
+    d = _prep_dialog(app, 'Review Metadata Changes', 1040, 680)
+
+    default_scope = 'modified' if (len(dirty) > 1 or (dirty and (app.cur is None or not app.cur.dirty))) else ('current' if app.cur else 'modified')
+    scope_var = tk.StringVar(value=default_scope)
+    show_unchanged = tk.BooleanVar(value=(not dirty))
+
+    ctrl = ttk.Frame(d)
+    ctrl.pack(fill='x', padx=8, pady=(8, 4))
+    ttk.Label(ctrl, text='Scope:').pack(side='left')
+    ttk.Radiobutton(ctrl, text='Current book', value='current', variable=scope_var).pack(side='left', padx=(4, 8))
+    ttk.Radiobutton(ctrl, text=f'All modified books ({len(dirty)})', value='modified', variable=scope_var).pack(side='left', padx=(0, 14))
+    ttk.Checkbutton(ctrl, text='Show unchanged fields', variable=show_unchanged).pack(side='left')
+    summary_lbl = ttk.Label(ctrl, text='')
+    summary_lbl.pack(side='right')
+
+    tv_frame = ttk.Frame(d)
+    tv_frame.pack(fill='both', expand=True, padx=8, pady=4)
+    tv = ttk.Treeview(tv_frame, columns=('book', 'field', 'status', 'orig', 'cur', 'src'), show='headings')
+    for c, t, w in (('book', 'Book', 170), ('field', 'Field', 110), ('status', 'Status', 82),
+                    ('orig', 'Original', 225), ('cur', 'Proposed (Staged)', 225), ('src', 'Source / Note', 140)):
         tv.heading(c, text=t)
         tv.column(c, width=w)
-    tv.pack(fill='both', expand=True, padx=8, pady=6)
-    row_map = {}
+    vs = ttk.Scrollbar(tv_frame, orient='vertical', command=tv.yview)
+    tv.configure(yscrollcommand=vs.set)
+    tv.pack(side='left', fill='both', expand=True)
+    vs.pack(side='right', fill='y')
 
-    def populate():
+    is_dark = app._resolved_theme() == 'dark'
+    tv.tag_configure('Added', foreground='#7ee787' if is_dark else '#116329')
+    tv.tag_configure('Modified', foreground='#79c0ff' if is_dark else '#0969da')
+    tv.tag_configure('Removed', foreground='#ff7b72' if is_dark else '#cf222e')
+    tv.tag_configure('Unchanged', foreground='#8b949e' if is_dark else '#6e7781')
+
+    # Full untruncated value viewer for the selected row
+    det_frame = ttk.LabelFrame(d, text='Full Field Value (Selected Row)')
+    det_frame.pack(fill='x', padx=8, pady=(2, 4))
+    det_frame.columnconfigure(0, weight=1)
+    det_frame.columnconfigure(1, weight=1)
+    ttk.Label(det_frame, text='Original (complete):').grid(row=0, column=0, sticky='w', padx=6, pady=(2, 0))
+    ttk.Label(det_frame, text='Proposed / Staged (complete):').grid(row=0, column=1, sticky='w', padx=6, pady=(2, 0))
+    det_orig = tk.Text(det_frame, height=4, wrap='word', state='disabled', font='TkDefaultFont')
+    det_cur = tk.Text(det_frame, height=4, wrap='word', state='disabled', font='TkDefaultFont')
+    det_orig.grid(row=1, column=0, sticky='nsew', padx=(6, 3), pady=(2, 6))
+    det_cur.grid(row=1, column=1, sticky='nsew', padx=(3, 6), pady=(2, 6))
+
+    # Optional side-by-side Cover Comparison panel (shown for selected book or first cover-modified book)
+    cov_frame = ttk.LabelFrame(d, text='Cover Comparison (Original vs. Proposed)')
+    cov_photos = []
+
+    row_map = {}
+    full_vals = {}  # iid -> (book, orig_full, cur_full)
+
+    def _set_detail_texts(o_txt, c_txt):
+        for w, txt in ((det_orig, o_txt), (det_cur, c_txt)):
+            w.config(state='normal')
+            w.delete('1.0', 'end')
+            w.insert('1.0', txt or '(empty)')
+            w.config(state='disabled')
+
+    def _full_val(k, v):
+        if isinstance(v, list):
+            return batch.join_values(k, v) if k in LISTS else ', '.join(str(x) for x in v)
+        return str(v or '')
+
+    def _refresh_cover_compare(books_in_scope, preferred_book=None):
+        for child in cov_frame.winfo_children():
+            child.destroy()
+        cov_photos.clear()
+        cov_books = [b for b in books_in_scope if getattr(b, 'cover_new', None) is not None]
+        if not cov_books:
+            cov_frame.pack_forget()
+            return
+        cov_frame.pack(fill='x', padx=8, pady=(2, 4))
+        b = preferred_book if (preferred_book in cov_books) else cov_books[0]
+        from PIL import Image
+        from gui import make_tk_photo
+        row = ttk.Frame(cov_frame)
+        row.pack(fill='x', padx=8, pady=6)
+        ttk.Label(row, text=f'{b.fields["title"] or b.path.name}:', font=('TkDefaultFont', 9, 'bold')).pack(side='left', padx=(0, 12))
+
+        orig_bytes = None
+        if getattr(b, 'cover_path', None):
+            saved_new = b.cover_new
+            try:
+                b.cover_new = None
+                orig_bytes = b.cover_bytes()
+            except Exception:
+                orig_bytes = None
+            finally:
+                b.cover_new = saved_new
+
+        for lbl_txt, raw in (('Original Cover', orig_bytes), ('Proposed Cover', b.cover_new)):
+            box = ttk.Frame(row)
+            box.pack(side='left', padx=10)
+            ttk.Label(box, text=lbl_txt).pack()
+            if raw:
+                try:
+                    with Image.open(io.BytesIO(raw)) as rim:
+                        rim.load()
+                        im = rim.copy()
+                    im.thumbnail((84, 118))
+                    ph = make_tk_photo(d, im)
+                    cov_photos.append(ph)
+                    ttk.Label(box, image=ph).pack(pady=2)
+                except Exception:
+                    ttk.Label(box, text='(preview unavailable)').pack(pady=2)
+            else:
+                ttk.Label(box, text='(no original cover)').pack(pady=2)
+
+    books_box = []
+
+    def _on_row_select(_ev=None):
+        sel = tv.selection()
+        if sel and sel[0] in full_vals:
+            bk_sel, o_full, c_full = full_vals[sel[0]]
+            _set_detail_texts(o_full, c_full)
+            _refresh_cover_compare(books_box, preferred_book=bk_sel)
+        else:
+            _set_detail_texts('', '')
+
+    tv.bind('<<TreeviewSelect>>', _on_row_select)
+
+    def populate(*_):
         tv.delete(*tv.get_children())
         row_map.clear()
+        full_vals.clear()
         tpl = app.settings.get('filename_template', '{author} - {title}')
         auto_ren = app.settings.get('auto_rename_on_save', False)
-        for b in app.books.values():
-            if not b.dirty:
-                continue
+        inc_unch = show_unchanged.get()
+        if scope_var.get() == 'current' and app.cur is not None:
+            books = [app.cur]
+        else:
+            books = [b for b in app.books.values() if b.dirty]
+        books_box[:] = books
+        changed_count = 0
+        for b in books:
             bn = b.fields['title'] or b.path.name
             st = app._sugg_state(b)
+            caps = getattr(b, 'capabilities', documents.EPUB_CAPS)
             for k in KEYS:
-                if b.fields[k] != b.orig[k]:
-                    src = st.get('auto_applied', {}).get(k, {}).get('source', 'Manual / Batch')
-                    iid = tv.insert('', 'end', values=(bn, batch.LABELS[k], _fmt_val(k, b.orig[k]), _fmt_val(k, b.fields[k]), src))
+                if k not in caps.writable_fields and b.fields[k] == b.orig[k]:
+                    continue
+                status = _change_status(b.orig[k], b.fields[k])
+                if status == 'Unchanged' and not inc_unch:
+                    continue
+                if status != 'Unchanged':
+                    changed_count += 1
+                src = st.get('auto_applied', {}).get(k, {}).get('source', 'Manual / Batch') if status != 'Unchanged' else ''
+                iid = tv.insert('', 'end', values=(bn, batch.LABELS[k], status, _fmt_val(k, b.orig[k]), _fmt_val(k, b.fields[k]), src), tags=(status,))
+                full_vals[iid] = (b, _full_val(k, b.orig[k]), _full_val(k, b.fields[k]))
+                if status != 'Unchanged':
                     row_map[iid] = (b, k)
-            if b.cover_new is not None:
-                iid = tv.insert('', 'end', values=(bn, 'Cover', 'Original', f'New image ({len(b.cover_new) // 1024} KB)', 'Cover replacement'))
+            if getattr(b, 'cover_new', None) is not None:
+                changed_count += 1
+                c_desc = f'New image ({len(b.cover_new) // 1024} KB)'
+                iid = tv.insert('', 'end', values=(bn, 'Cover', 'Modified', 'Original', c_desc, 'Cover replacement'), tags=('Modified',))
+                full_vals[iid] = (b, 'Original cover', c_desc)
                 row_map[iid] = (b, 'cover')
-            if b.strip:
-                iid = tv.insert('', 'end', values=(bn, 'Unknown metadata', 'Preserved', 'Removal staged', 'Cleanup'))
+            if getattr(b, 'strip', False):
+                changed_count += 1
+                iid = tv.insert('', 'end', values=(bn, 'Unknown metadata', 'Removed', 'Preserved', 'Removal staged', 'Cleanup'), tags=('Removed',))
+                full_vals[iid] = (b, 'Preserved', 'Removal staged')
                 row_map[iid] = (b, 'strip')
-            if auto_ren:
+            if auto_ren and b.dirty:
                 try:
                     new_n = renamer.render_filename(b.fields, tpl,
                                                     author_sep=app.settings.get('rename_author_sep', ' & '),
                                                     space_mode=app.settings.get('rename_space_mode', 'keep'),
-                                                    ext=(b.path.suffix.lower() or '.epub'))
+                                                    ext=(documents.document_extension(b.path) or '.epub'))
                     if new_n and new_n != b.path.name:
-                        tv.insert('', 'end', values=(bn, 'Filename (on save)', b.path.name, new_n, 'Auto-rename'))
+                        iid = tv.insert('', 'end', values=(bn, 'Filename (on save)', 'Modified', b.path.name, new_n, 'Auto-rename'), tags=('Modified',))
+                        full_vals[iid] = (b, b.path.name, new_n)
                 except ValueError:
                     pass
+        summary_lbl.config(text=f'{changed_count} staged change(s) across {len(books)} book(s)')
+        children = tv.get_children()
+        if children:
+            tv.selection_set(children[0])
+            _on_row_select()
+        else:
+            _set_detail_texts('', '')
+            _refresh_cover_compare(books)
+
+    scope_var.trace_add('write', populate)
+    show_unchanged.trace_add('write', populate)
 
     def revert_field():
         sel = tv.selection()
@@ -652,7 +821,8 @@ def open_extended_batch_lookup(app):
                 prev = copy.deepcopy(bk.fields[k])
                 bk.fields[k] = copy.deepcopy(v)
                 st.setdefault('auto_applied', {})[k] = {'prev': prev, 'applied': copy.deepcopy(v), 'source': data['source']}
-            if data['cover']:
+            caps = getattr(bk, 'capabilities', documents.EPUB_CAPS)
+            if data['cover'] and getattr(caps, 'supports_cover_replace', caps.supports_cover):
                 try:
                     bk.set_cover(data['cover'])
                 except Exception:
@@ -1096,8 +1266,382 @@ def open_validate_epub(app):
     txt.insert('1.0', '\n'.join(lines))
     txt.config(state='disabled')
     txt.pack(fill='both', expand=True, padx=8, pady=8)
-    ttk.Button(d, text='Close', command=d.destroy).pack(pady=(0, 8))
+    bt = ttk.Frame(d); bt.pack(pady=(0, 8))
+    if fmt_lbl == 'EPUB':
+        ttk.Button(bt, text='Run Full EPUBCheck…', command=lambda: (d.destroy(), open_epubcheck_dialog(app))).pack(side='left', padx=4)
+    ttk.Button(bt, text='Close', command=d.destroy).pack(side='left', padx=4)
     d.bind('<Escape>', lambda e: d.destroy())
+
+
+# ---- 9a. Optional Local EPUBCheck Validation Dialog (Read-Only)
+def detect_java_executable(configured=''):
+    """Return a validated Java executable path if configured or found on PATH, else ''."""
+    cfg = (configured or '').strip()
+    if cfg:
+        p = Path(cfg).expanduser()
+        if p.is_file():
+            return str(p)
+        found = shutil.which(cfg)
+        if found:
+            return found
+        return ''
+    return shutil.which('java') or ''
+
+
+def detect_epubcheck_jar(configured=''):
+    """Return an existing local epubcheck.jar path if configured or found in local .tools/epubcheck, else ''."""
+    cfg = (configured or '').strip()
+    if cfg:
+        p = Path(cfg).expanduser()
+        if p.is_file():
+            return str(p.resolve())
+        return ''
+    for base in (app_base_dir(), Path(__file__).resolve().parent):
+        tdir = base / '.tools' / 'epubcheck'
+        if tdir.is_dir():
+            found = sorted(tdir.rglob('epubcheck.jar'))
+            if found:
+                return str(found[-1].resolve())
+    return ''
+
+
+def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_event=None, proc_holder=None):
+    """Run local W3C EPUBCheck read-only via explicit subprocess argument list (never shell=True).
+
+    Returns a dict with keys: ok, error, returncode, epub_version, counts, diagnostics, tool_version, file.
+    """
+    ep = Path(epub_path)
+    if not ep.is_file():
+        return {'ok': False, 'error': f'EPUB file not found: {ep}', 'counts': {}, 'diagnostics': []}
+    java_exe = detect_java_executable(java_path)
+    if not java_exe:
+        return {
+            'ok': False,
+            'error': 'Java runtime not found. Install Java (JRE/JDK 11+) or set the Java executable path manually. '
+                     'EPUBCheck is optional and is not required for metadata editing.',
+            'counts': {}, 'diagnostics': [],
+        }
+    jar = detect_epubcheck_jar(jar_path)
+    if not jar:
+        return {
+            'ok': False,
+            'error': 'EPUBCheck JAR not configured or not found. Download epubcheck.jar from '
+                     'https://github.com/w3c/epubcheck/releases and select it here. '
+                     'EPUB MetaManager never downloads EPUBCheck automatically.',
+            'counts': {}, 'diagnostics': [],
+        }
+    with tempfile.TemporaryDirectory(prefix='epubcheck_gui_', ignore_cleanup_errors=True) as tmpdir:
+        json_out = Path(tmpdir) / 'report.json'
+        stdout_p = Path(tmpdir) / 'stdout.txt'
+        stderr_p = Path(tmpdir) / 'stderr.txt'
+        cmd = [java_exe, '-jar', jar, '--json', str(json_out), str(ep)]
+        proc = None
+        try:
+            with open(stdout_p, 'wb') as f_out, open(stderr_p, 'wb') as f_err:
+                proc = subprocess.Popen(
+                    cmd, stdout=f_out, stderr=f_err,
+                    creationflags=(subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' and hasattr(subprocess, 'CREATE_NO_WINDOW') else 0),
+                )
+                if proc_holder is not None:
+                    proc_holder['proc'] = proc
+                deadline = datetime.datetime.now().timestamp() + max(1, float(timeout))
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2)
+                            except Exception:
+                                pass
+                        return {'ok': False, 'passed': False, 'cancelled': True, 'error': 'EPUBCheck validation cancelled.', 'counts': {}, 'diagnostics': []}
+                    if datetime.datetime.now().timestamp() > deadline:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                        return {'ok': False, 'passed': False, 'timed_out': True, 'error': f'EPUBCheck timed out after {timeout} seconds.', 'counts': {}, 'diagnostics': []}
+                    threading.Event().wait(0.05)
+        except OSError as e:
+            return {'ok': False, 'passed': False, 'error': f'Could not launch Java / EPUBCheck: {e}', 'counts': {}, 'diagnostics': []}
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+            if proc_holder is not None:
+                proc_holder['proc'] = None
+
+        stdout = stdout_p.read_bytes()[:4096].decode('utf-8', errors='replace') if stdout_p.is_file() else ''
+        stderr = stderr_p.read_bytes()[:4096].decode('utf-8', errors='replace') if stderr_p.is_file() else ''
+
+        if not json_out.is_file():
+            detail = (stderr or stdout or '').strip()[:500]
+            return {
+                'ok': False, 'passed': False,
+                'error': f'EPUBCheck exited (code {proc.returncode}) without producing a JSON report.' + (f'\n{detail}' if detail else ''),
+                'returncode': proc.returncode, 'counts': {}, 'diagnostics': [],
+            }
+        try:
+            data = json.loads(json_out.read_text('utf-8', errors='replace'))
+        except Exception as e:
+            return {'ok': False, 'passed': False, 'error': f'Could not parse EPUBCheck JSON output: {e}', 'counts': {}, 'diagnostics': []}
+        if not isinstance(data, dict) or not isinstance(data.get('messages'), list):
+            return {'ok': False, 'passed': False, 'error': 'EPUBCheck JSON report is missing required "messages" list.', 'counts': {}, 'diagnostics': []}
+
+    counts = {'FATAL': 0, 'ERROR': 0, 'WARNING': 0, 'INFO': 0, 'USAGE': 0}
+    diags = []
+    for msg in data.get('messages', []):
+        sev = str(msg.get('severity', '')).upper() or 'INFO'
+        mid = str(msg.get('ID', 'UNKNOWN'))
+        text = str(msg.get('message', '') or '')
+        locs = msg.get('locations') or []
+        n_add = int(msg.get('additionalLocations', 0) or 0)
+        n_occ = max(1, len(locs) + n_add)
+        if sev in counts:
+            counts[sev] += n_occ
+        if locs:
+            for loc in locs:
+                path_s = str(loc.get('path', '') or '')
+                line = loc.get('line', -1)
+                col = loc.get('column', -1)
+                loc_str = path_s
+                if isinstance(line, int) and line > 0:
+                    loc_str += f':{line}' + (f':{col}' if isinstance(col, int) and col > 0 else '')
+                diags.append({'severity': sev, 'code': mid, 'resource': loc_str, 'message': text})
+            if n_add > 0:
+                diags.append({'severity': sev, 'code': mid, 'resource': f'(+{n_add} additional location(s))', 'message': text})
+        else:
+            diags.append({'severity': sev, 'code': mid, 'resource': '', 'message': text})
+
+    checker = data.get('checker') or {}
+    pub = data.get('publication') or {}
+    return {
+        'ok': True,
+        'passed': (counts['FATAL'] == 0 and counts['ERROR'] == 0),
+        'error': '',
+        'returncode': proc.returncode,
+        'file': ep.name,
+        'epub_version': str(pub.get('ePubVersion', '') or ''),
+        'tool_version': str(checker.get('checkerVersion', '') or ''),
+        'counts': counts,
+        'diagnostics': diags,
+    }
+
+
+def format_epubcheck_markdown(res):
+    """Render an EPUBCheck result dictionary as a clean local Markdown report."""
+    c = res.get('counts') or {}
+    lines = [
+        f'# EPUBCheck Validation Report — {res.get("file", "")}',
+        '',
+        f'- **EPUB version:** {res.get("epub_version") or "unknown"}',
+        f'- **EPUBCheck version:** {res.get("tool_version") or "unknown"}',
+        f'- **Fatal:** {c.get("FATAL", 0)}  |  **Error:** {c.get("ERROR", 0)}  |  **Warning:** {c.get("WARNING", 0)}  |  **Info:** {c.get("INFO", 0)}',
+        '',
+    ]
+    diags = res.get('diagnostics') or []
+    if not diags:
+        lines.append('No EPUBCheck diagnostics reported.')
+    else:
+        lines.append('| Severity | Code | Resource | Message |')
+        lines.append('|---|---|---|---|')
+        for item in diags:
+            msg_clean = str(item.get('message', '')).replace('|', '\\|').replace('\n', ' ')
+            res_clean = str(item.get('resource', '')).replace('|', '\\|')
+            lines.append(f'| {item.get("severity", "")} | `{item.get("code", "")}` | `{res_clean}` | {msg_clean} |')
+    return '\n'.join(lines) + '\n'
+
+
+def open_epubcheck_dialog(app, book=None):
+    """Optional read-only EPUBCheck validation dialog (local JAR + Java; never modifies EPUB)."""
+    b = book or app.cur
+    if not b:
+        messagebox.showinfo('EPUBCheck Validation', 'Select an EPUB file first.', parent=app)
+        return
+    if getattr(b, 'format_id', 'epub') != 'epub':
+        messagebox.showinfo('EPUBCheck Validation',
+                            f'EPUBCheck validates EPUB files only (selected file is {getattr(b, "format_label", "non-EPUB")}).',
+                            parent=app)
+        return
+
+    d = _prep_dialog(app, f'EPUBCheck Validation — {b.path.name}', 920, 600)
+    jar_var = tk.StringVar(value=app.settings.get('epubcheck_jar') or detect_epubcheck_jar())
+    java_var = tk.StringVar(value=app.settings.get('java_path') or detect_java_executable())
+    cancel_ev = threading.Event()
+    proc_holder = {'proc': None}
+    last_result = {'res': None}
+
+    info_box = ttk.Frame(d)
+    info_box.pack(fill='x', padx=10, pady=(8, 4))
+    ttk.Label(
+        info_box, wraplength=880,
+        text='Optional local W3C EPUBCheck validation (read-only: never modifies the EPUB file or downloads external tools). '
+             'Java and epubcheck.jar are only needed if you run this check.',
+    ).pack(anchor='w')
+    if b.dirty:
+        ttk.Label(
+            info_box, style='Warn.TLabel', wraplength=880,
+            text='Note: this book has unsaved edits in memory. EPUBCheck validates the file currently saved on disk.',
+        ).pack(anchor='w', pady=(2, 0))
+
+    cfg = ttk.LabelFrame(d, text='Local EPUBCheck Tool Configuration')
+    cfg.pack(fill='x', padx=10, pady=4)
+    r1 = ttk.Frame(cfg); r1.pack(fill='x', padx=6, pady=3)
+    ttk.Label(r1, text='epubcheck.jar:', width=14).pack(side='left')
+    ttk.Entry(r1, textvariable=jar_var).pack(side='left', fill='x', expand=True, padx=4)
+
+    def browse_jar():
+        p = filedialog.askopenfilename(title='Select epubcheck.jar', filetypes=[('JAR files', '*.jar'), ('All files', '*.*')], parent=d)
+        if p:
+            jar_var.set(p)
+            app.settings['epubcheck_jar'] = p
+            save_settings(app.settings)
+
+    ttk.Button(r1, text='Browse…', command=browse_jar).pack(side='left')
+
+    r2 = ttk.Frame(cfg); r2.pack(fill='x', padx=6, pady=(0, 4))
+    ttk.Label(r2, text='Java executable:', width=14).pack(side='left')
+    ttk.Entry(r2, textvariable=java_var).pack(side='left', fill='x', expand=True, padx=4)
+
+    def browse_java():
+        ft = [('Executable', '*.exe'), ('All files', '*.*')] if sys.platform == 'win32' else [('All files', '*.*')]
+        p = filedialog.askopenfilename(title='Select Java executable', filetypes=ft, parent=d)
+        if p:
+            java_var.set(p)
+            app.settings['java_path'] = p
+            save_settings(app.settings)
+
+    ttk.Button(r2, text='Browse…', command=browse_java).pack(side='left')
+
+    summary_lbl = ttk.Label(d, text='Click "Run EPUBCheck" to validate the current EPUB on disk.', style='Muted.TLabel')
+    summary_lbl.pack(anchor='w', padx=10, pady=(2, 2))
+    pb = ttk.Progressbar(d, mode='indeterminate', length=220)
+
+    tw = ttk.Frame(d); tw.pack(fill='both', expand=True, padx=10, pady=4)
+    tv = ttk.Treeview(tw, columns=('sev', 'code', 'res', 'msg'), show='headings')
+    for c, t, wd in (('sev', 'Severity', 85), ('code', 'Code', 100), ('res', 'Resource', 220), ('msg', 'Message', 460)):
+        tv.heading(c, text=t)
+        tv.column(c, width=wd, stretch=(c in ('res', 'msg')))
+    ysb = ttk.Scrollbar(tw, orient='vertical', command=tv.yview)
+    tv.configure(yscrollcommand=ysb.set)
+    ysb.pack(side='right', fill='y')
+    tv.pack(fill='both', expand=True)
+    pal = getattr(app, '_palette', {})
+    tv.tag_configure('FATAL', foreground=pal.get('err_fg', '#c0392b'))
+    tv.tag_configure('ERROR', foreground=pal.get('err_fg', '#c0392b'))
+    tv.tag_configure('WARNING', foreground=pal.get('warn_fg', '#9a6700'))
+    tv.tag_configure('INFO', foreground=pal.get('muted', '#555555'))
+
+    def run_check():
+        jar_cfg = jar_var.get().strip()
+        java_cfg = java_var.get().strip()
+        app.settings['epubcheck_jar'] = jar_cfg
+        app.settings['java_path'] = java_cfg
+        save_settings(app.settings)
+        tv.delete(*tv.get_children())
+        last_result['res'] = None
+        cancel_ev.clear()
+        run_btn.config(state='disabled')
+        cancel_btn.config(state='normal')
+        export_btn.config(state='disabled')
+        summary_lbl.config(style='Accent.TLabel', text=f'Running EPUBCheck on {b.path.name}…')
+        pb.pack(anchor='w', padx=10, pady=(0, 4), before=tw)
+        pb.start(14)
+
+        def worker():
+            res = run_epubcheck_cli(
+                b.path, jar_path=jar_cfg, java_path=java_cfg,
+                cancel_event=app._combined_cancel(cancel_ev), proc_holder=proc_holder,
+            )
+
+            def done():
+                if not d.winfo_exists():
+                    return
+                pb.stop()
+                pb.pack_forget()
+                run_btn.config(state='normal')
+                cancel_btn.config(state='disabled')
+                if not res.get('ok'):
+                    summary_lbl.config(style='Err.TLabel', text=res.get('error', 'EPUBCheck failed.').splitlines()[0])
+                    if not res.get('cancelled'):
+                        messagebox.showwarning('EPUBCheck Validation', res.get('error', 'EPUBCheck failed.'), parent=d)
+                    return
+                last_result['res'] = res
+                c = res['counts']
+                for item in res['diagnostics']:
+                    sev = item['severity']
+                    tv.insert('', 'end', values=(sev, item['code'], item['resource'], item['message']), tags=(sev,))
+                ver = f'EPUB {res["epub_version"]}' if res.get('epub_version') else 'EPUB'
+                tv_ver = f' · EPUBCheck {res["tool_version"]}' if res.get('tool_version') else ''
+                tot_issues = c.get('FATAL', 0) + c.get('ERROR', 0)
+                st_style = 'Err.TLabel' if tot_issues else ('Warn.TLabel' if c.get('WARNING', 0) else 'Accent.TLabel')
+                summary_lbl.config(
+                    style=st_style,
+                    text=f'{ver}{tv_ver}  —  Fatal: {c.get("FATAL", 0)}  ·  Errors: {c.get("ERROR", 0)}  ·  Warnings: {c.get("WARNING", 0)}  ·  Info: {c.get("INFO", 0)}',
+                )
+                export_btn.config(state='normal')
+
+            app._post(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def do_cancel():
+        cancel_ev.set()
+        p = proc_holder.get('proc')
+        if p is not None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def do_export():
+        res = last_result.get('res')
+        if not res:
+            return
+        p = filedialog.asksaveasfilename(
+            title='Export EPUBCheck Report',
+            defaultextension='.md',
+            initialfile=f'{b.path.stem}_epubcheck.md',
+            filetypes=[('Markdown report', '*.md'), ('JSON report', '*.json')],
+            parent=d,
+        )
+        if not p:
+            return
+        try:
+            out = Path(p)
+            if out.suffix.lower() == '.json':
+                out.write_text(json.dumps(res, indent=2, ensure_ascii=False), 'utf-8')
+            else:
+                out.write_text(format_epubcheck_markdown(res), 'utf-8')
+            messagebox.showinfo('Report Exported', f'Saved EPUBCheck report to:\n{out}', parent=d)
+        except OSError as e:
+            messagebox.showerror('Export failed', str(e), parent=d)
+
+    def on_close():
+        do_cancel()
+        d.destroy()
+
+    bt = ttk.Frame(d); bt.pack(fill='x', padx=10, pady=8)
+    run_btn = ttk.Button(bt, text='Run EPUBCheck', command=run_check)
+    cancel_btn = ttk.Button(bt, text='Cancel', command=do_cancel, state='disabled')
+    export_btn = ttk.Button(bt, text='Export Report…', command=do_export, state='disabled')
+    run_btn.pack(side='left', padx=2)
+    cancel_btn.pack(side='left', padx=2)
+    export_btn.pack(side='left', padx=(8, 2))
+    ttk.Button(bt, text='Close', command=on_close).pack(side='right')
+    d.protocol('WM_DELETE_WINDOW', on_close)
+    d.bind('<Escape>', lambda _e: on_close())
+    d._epubcheck_hooks = {
+        'jar_var': jar_var, 'java_var': java_var, 'tv': tv,
+        'summary_lbl': summary_lbl, 'run_check': run_check,
+        'do_cancel': do_cancel, 'do_export': do_export, 'last_result': last_result,
+    }
 
 
 # ---- 9b. Restore Backup Workflow
@@ -1146,7 +1690,7 @@ def open_restore_backup(app, book=None):
         try:
             pre = restore_backup(
                 b.path, info['path'],
-                validator=lambda p: documents.validate_document(p, structural_only=True),
+                validator=lambda p: documents.validate_document(p, structural_only=True, format_hint=getattr(b, 'format_id', None)),
             )
             reloaded = documents.open_document(b.path)
             app.replace_loaded_book(b, reloaded)
@@ -1172,9 +1716,22 @@ def open_content_cleanup(app):
     if not app.books:
         messagebox.showinfo('Content Cleanup', 'Load one or more EPUB files first.', parent=app)
         return
-    d = _prep_dialog(app, 'EPUB Content Cleanup (Promotional Links & URLs)', 960, 620)
+    init_mode = app.settings.get('cleanup_preview_mode', 'hover')
+    if init_mode not in ('hover', 'panel', 'disabled'):
+        init_mode = 'hover'
+    init_w, init_h = (1280, 680) if init_mode == 'panel' else (920, 600)
+    d = _prep_dialog(app, 'EPUB Content Cleanup (Promotional Links & URLs)', init_w, init_h)
+    d.minsize(640, 420)
+    saved_init_geo = app.settings.get('cleanup_geo_panel' if init_mode == 'panel' else 'cleanup_geo_compact', '')
+    if saved_init_geo:
+        try:
+            d._skip_auto_fit = True
+            d.geometry(saved_init_geo)
+        except Exception:
+            pass
     profiles = app.settings.setdefault('content_cleanup_profiles', {})
     scope = tk.StringVar(value='selected' if len(app.tree.selection()) > 1 else 'current')
+    preview_mode_var = tk.StringVar(value=init_mode)
     dom_var = tk.StringVar()
     prof_var = tk.StringVar()
     opt_links = tk.BooleanVar(value=True)
@@ -1244,16 +1801,264 @@ def open_content_cleanup(app):
     status_lbl = ttk.Label(d, text='Enter one or more target domains and click Scan (Preview Only).')
     status_lbl.pack(anchor='w', padx=10, pady=2)
 
-    tv = ttk.Treeview(d, columns=('inc', 'book', 'loc', 'kind', 'before', 'after'), show='headings')
-    for c, t, w in (('inc', 'Include', 55), ('book', 'Book', 165), ('loc', 'File / Section', 155),
-                    ('kind', 'Type', 110), ('before', 'Before', 220), ('after', 'After', 210)):
+    import preview_widget
+
+    split = ttk.PanedWindow(d, orient='horizontal')
+    split.pack(fill='both', expand=True, padx=10, pady=4)
+
+    left_pane = ttk.Frame(split)
+    tv = ttk.Treeview(left_pane, columns=('inc', 'book', 'loc', 'kind', 'before', 'after'), show='headings')
+    for c, t, w in (('inc', 'Include', 55), ('book', 'Book', 150), ('loc', 'File / Section', 145),
+                    ('kind', 'Type', 100), ('before', 'Before', 190), ('after', 'After', 180)):
         tv.heading(c, text=t)
         tv.column(c, width=w)
-    tv.pack(fill='both', expand=True, padx=10, pady=4)
+    tv_vs = ttk.Scrollbar(left_pane, orient='vertical', command=tv.yview)
+    tv.configure(yscrollcommand=tv_vs.set)
+    tv.pack(side='left', fill='both', expand=True)
+    tv_vs.pack(side='right', fill='y')
+    split.add(left_pane, weight=3)
 
-    scan_state = {'items': [], 'domains': [], 'errors': []}  # items: list of (iid, book, finding)
+    preview_panel = preview_widget.BeforeAfterPreviewFrame(split, palette=getattr(app, '_palette', None), compact=False)
+    panel_state = {'visible': False, 'req': 0, 'mode': init_mode}
+    if init_mode == 'panel':
+        split.add(preview_panel, weight=4)
+        panel_state['visible'] = True
+
+    scan_state = {
+        'items': [], 'domains': [], 'errors': [], 'config': None,
+        'opts': {}, 'stale': False, 'ref_maps': {},
+    }
+
+    def _current_book_keys():
+        try:
+            return tuple(str(bk.path) for bk in app.scope_books(scope.get()))
+        except Exception:
+            return ()
+
+    def _current_opts():
+        return {
+            'clean_links': opt_links.get(), 'clean_text_urls': opt_text.get(),
+            'clean_metadata': opt_meta.get(), 'remove_empty_containers': opt_empty.get(),
+            'scope': scope.get(), 'book_keys': _current_book_keys(),
+        }
+
+    def _invalidate_scan(*_):
+        if scan_state['config'] is None:
+            return
+        cur_cfg = content_cleanup.make_scan_config(dom_var.get(), _current_opts())
+        if cur_cfg != scan_state['config']:
+            scan_state['stale'] = True
+            panel_state['req'] += 1
+            hover_ctrl.hide()
+            hover_ctrl.invalidate_cache()
+            apply_btn.config(state='disabled')
+            preview_btn.config(state='disabled')
+            preview_panel.show_placeholder('Scan settings or scope changed — click "Scan (Preview Only)" to refresh.')
+            status_lbl.config(
+                style='Warn.TLabel',
+                text='Domains, scope, or cleanup options changed since last scan — click "Scan (Preview Only)" to refresh.',
+            )
+
+    for var in (dom_var, scope, opt_links, opt_text, opt_meta, opt_empty):
+        var.trace_add('write', _invalidate_scan)
+
+    def _build_preview_for_iid(iid, cache_dict=None, async_compute=True):
+        if scan_state['stale'] or scan_state['config'] is None:
+            return None, None
+        match = next((it for it in scan_state['items'] if it[0] == iid), None)
+        if not match:
+            return None, None
+        _, bk, fnd = match
+        allowed = tuple(sorted(
+            x[2].finding_id for x in scan_state['items'] if x[1] is bk and x[2].included
+        ))
+        opts = dict(scan_state['opts'])
+        doms = list(scan_state['domains'])
+        ref_map = scan_state['ref_maps'].get(str(bk.path))
+        entry_refs = ref_map.get(fnd.location, frozenset()) if ref_map is not None else None
+        key = (str(bk.path), fnd.location, fnd.finding_id, tuple(doms), allowed, tuple(sorted((k, v) for k, v in opts.items() if k != 'book_keys')))
+        if cache_dict is not None and key in cache_dict:
+            return key, cache_dict[key]
+        if async_compute:
+            return key, (lambda b=bk, loc=fnd.location, dm=doms, op=opts, al=set(allowed), er=entry_refs, ff=fnd.finding_id:
+                         content_cleanup.preview_cleanup_entry(b, loc, dm, options=op, allowed_ids=al, entry_ref_ids=er, focus_finding_id=ff))
+        data = content_cleanup.preview_cleanup_entry(
+            bk, fnd.location, doms, options=opts, allowed_ids=set(allowed), entry_ref_ids=entry_refs, focus_finding_id=fnd.finding_id,
+        )
+        return key, data
+
+    hover_ctrl = preview_widget.HoverPreviewController(tv, app, _build_preview_for_iid, delay_ms=600)
+    hover_ctrl.set_enabled(init_mode == 'hover')
+
+    def refresh_preview_panel(_ev=None):
+        panel_state['req'] += 1
+        token = panel_state['req']
+        if not panel_state['visible']:
+            return
+        if scan_state['stale'] or scan_state['config'] is None:
+            preview_panel.show_placeholder('Click "Scan (Preview Only)" to preview findings.')
+            return
+        sel = tv.selection()
+        if not sel:
+            preview_panel.show_placeholder('Select a finding on the left to inspect Before / After.')
+            return
+        iid = sel[0]
+        try:
+            res = _build_preview_for_iid(iid, hover_ctrl._cache, async_compute=True)
+            if not res or res[1] is None:
+                return
+            key, payload = res
+        except Exception as exc:
+            preview_panel.show_placeholder(f'Preview error: {exc}')
+            return
+
+        def _apply_panel(data):
+            if not d.winfo_exists() or token != panel_state['req'] or scan_state['stale']:
+                return
+            cur_sel = tv.selection()
+            if not cur_sel or cur_sel[0] != iid:
+                return
+            hover_ctrl._cache[key] = data
+            preview_panel.load_preview_data(data)
+
+        if callable(payload):
+            def _worker():
+                try:
+                    data = payload()
+                except Exception as exc:
+                    data = {
+                        'kind': 'xhtml', 'location': '', 'before_bytes': b'', 'after_bytes': b'',
+                        'local_images': {}, 'highlight_snippets': [], 'highlight_items': [],
+                        'truncated': False, 'exact': False, 'preview_error': str(exc),
+                    }
+                try:
+                    d.after(0, lambda dt=data: _apply_panel(dt))
+                except Exception:
+                    pass
+            threading.Thread(target=_worker, daemon=True).start()
+        else:
+            _apply_panel(payload)
+
+    def _save_cleanup_geo(for_mode=None):
+        m = for_mode or panel_state['mode']
+        try:
+            if not d.winfo_exists():
+                return
+            w, h = d.winfo_width(), d.winfo_height()
+            if w >= 300 and h >= 200:
+                geo = f'{w}x{h}+{max(0, d.winfo_x())}+{max(0, d.winfo_y())}'
+                key = 'cleanup_geo_panel' if m == 'panel' else 'cleanup_geo_compact'
+                app.settings[key] = geo
+        except Exception:
+            pass
+
+    def _apply_mode_geo(new_mode):
+        d.minsize(640, 420)
+        vx, vy = 0, 0
+        sw = d.winfo_screenwidth() or 1280
+        sh = d.winfo_screenheight() or 800
+        try:
+            import gui as _gui_mod
+            wa = getattr(_gui_mod, '_monitor_work_area', None)
+            if callable(wa):
+                rect = wa(d.winfo_x() + 20, d.winfo_y() + 20)
+                if rect:
+                    vx, vy, vr, vb = rect
+                    sw, sh = vr - vx, vb - vy
+        except Exception:
+            pass
+        key = 'cleanup_geo_panel' if new_mode == 'panel' else 'cleanup_geo_compact'
+        saved = app.settings.get(key, '')
+        if saved:
+            try:
+                m = em._GEOM_RE.match(saved)
+                if m:
+                    gw = min(int(m.group(1)), max(480, sw - 40))
+                    gh = min(int(m.group(2)), max(360, sh - 60))
+                    gx = min(max(vx, int(m.group(3) or (vx + 40))), max(vx, vx + sw - gw))
+                    gy = min(max(vy, int(m.group(4) or (vy + 40))), max(vy, vy + sh - gh))
+                    d._skip_auto_fit = True
+                    d.geometry(f'{gw}x{gh}+{gx}+{gy}')
+                    return
+            except Exception:
+                pass
+        dw, dh = (min(1280, max(640, sw - 60)), min(680, max(440, sh - 80))) if new_mode == 'panel' else (min(920, max(540, sw - 60)), min(600, max(420, sh - 80)))
+        d.geometry(f'{dw}x{dh}')
+
+    def set_preview_mode(new_mode=None, save_pref=True):
+        mode = new_mode if new_mode in ('hover', 'panel', 'disabled') else preview_mode_var.get()
+        if mode not in ('hover', 'panel', 'disabled'):
+            mode = 'hover'
+        old_mode = panel_state['mode']
+        if mode != old_mode:
+            _save_cleanup_geo(old_mode)
+        preview_mode_var.set(mode)
+        panel_state['mode'] = mode
+        panel_state['req'] += 1
+        hover_ctrl.hide()
+        hover_ctrl.set_enabled(mode == 'hover')
+        if mode == 'panel':
+            if not panel_state['visible']:
+                try:
+                    split.add(preview_panel, weight=4)
+                except Exception:
+                    pass
+                panel_state['visible'] = True
+            if old_mode != 'panel':
+                _apply_mode_geo('panel')
+            refresh_preview_panel()
+        else:
+            if panel_state['visible']:
+                try:
+                    split.forget(preview_panel)
+                except Exception:
+                    pass
+                panel_state['visible'] = False
+            if old_mode == 'panel':
+                _apply_mode_geo(mode)
+        if save_pref:
+            app.settings['cleanup_preview_mode'] = mode
+            em.save_settings(app.settings)
+
+    def toggle_preview_panel():
+        set_preview_mode('hover' if panel_state['visible'] else 'panel')
+
+    def _on_cleanup_close():
+        _save_cleanup_geo()
+        em.save_settings(app.settings)
+        d.destroy()
+
+    d.protocol('WM_DELETE_WINDOW', _on_cleanup_close)
+
+    tv.bind('<<TreeviewSelect>>', refresh_preview_panel)
+
+    def preview_selected():
+        hover_ctrl.hide()
+        if scan_state['stale'] or scan_state['config'] is None:
+            messagebox.showinfo('Preview', 'Click "Scan (Preview Only)" to refresh results first.', parent=d)
+            return
+        sel = tv.selection()
+        if not sel:
+            if scan_state['items']:
+                iid = scan_state['items'][0][0]
+            else:
+                messagebox.showinfo('Preview', 'Run Scan first and select a finding to preview.', parent=d)
+                return
+        else:
+            iid = sel[0]
+        try:
+            key, data = _build_preview_for_iid(iid, hover_ctrl._cache, async_compute=False)
+            if data is None:
+                return
+            hover_ctrl._cache[key] = data
+            match = next((it for it in scan_state['items'] if it[0] == iid), None)
+            bk_name = (match[1].fields['title'] or match[1].path.name) if match else ''
+            preview_widget.open_cleanup_preview_window(app, d, data, title_suffix=f'{bk_name} · {data["location"]}')
+        except Exception as exc:
+            messagebox.showerror('Preview Error', f'Could not render section preview:\n{exc}', parent=d)
 
     def toggle_row(_=None):
+        hover_ctrl.hide()
         sel = tv.selection()
         for iid in sel:
             for item in scan_state['items']:
@@ -1262,13 +2067,18 @@ def open_content_cleanup(app):
                     vals = list(tv.item(iid, 'values'))
                     vals[0] = '☑' if item[2].included else '☐'
                     tv.item(iid, values=vals)
+        hover_ctrl.invalidate_cache()
+        refresh_preview_panel()
 
     def set_all_rows(flag):
+        hover_ctrl.hide()
         for iid, _, fnd in scan_state['items']:
             fnd.included = flag
             vals = list(tv.item(iid, 'values'))
             vals[0] = '☑' if flag else '☐'
             tv.item(iid, values=vals)
+        hover_ctrl.invalidate_cache()
+        refresh_preview_panel()
 
     tv.bind('<Double-Button-1>', toggle_row)
     tv.bind('<space>', toggle_row)
@@ -1277,7 +2087,7 @@ def open_content_cleanup(app):
         errs = scan_state.get('errors') or []
         if not errs:
             return
-        ed = _prep_dialog(app, 'Content Cleanup Scan Errors', 640, 360, parent=d)
+        ed = app.create_dialog('Content Cleanup Scan Errors', 640, 360, parent=d)
         ttk.Label(ed, text=f'{len(errs)} book(s) failed during Content Cleanup scan:').pack(anchor='w', padx=10, pady=(8, 4))
         txt = tk.Text(ed, wrap='word', font='TkDefaultFont', padx=8, pady=6)
         body = '\n'.join(errs)
@@ -1304,13 +2114,15 @@ def open_content_cleanup(app):
         if not books:
             return
         tv.delete(*tv.get_children())
+        opts = _current_opts()
+        cfg = content_cleanup.make_scan_config(doms, opts)
         scan_state['items'] = []
         scan_state['domains'] = doms
         scan_state['errors'] = []
-        opts = {
-            'clean_links': opt_links.get(), 'clean_text_urls': opt_text.get(),
-            'clean_metadata': opt_meta.get(), 'remove_empty_containers': opt_empty.get(),
-        }
+        scan_state['opts'] = dict(opts)
+        scan_state['config'] = cfg
+        scan_state['stale'] = False
+        scan_state['ref_maps'] = {}
         skipped_fmt, ok_books, errs = 0, 0, []
         epub_books = []
         for bk in books:
@@ -1325,7 +2137,9 @@ def open_content_cleanup(app):
             for idx, bk in enumerate(epub_books, 1):
                 app.update_progress(idx - 1, len(epub_books), 'Scanning EPUB content…')
                 try:
-                    findings = content_cleanup.scan_epub_content(bk, doms, options=opts)
+                    rmap = {}
+                    findings = content_cleanup.scan_epub_content(bk, doms, options=opts, ref_map_out=rmap)
+                    scan_state['ref_maps'][str(bk.path)] = rmap
                     ok_books += 1
                     for fnd in findings:
                         iid = tv.insert('', 'end', values=(
@@ -1365,10 +2179,34 @@ def open_content_cleanup(app):
             )
             err_btn.config(state='disabled')
         apply_btn.config(state='normal' if n_f else 'disabled')
+        preview_btn.config(state='normal' if n_f else 'disabled')
+        hover_ctrl.invalidate_cache()
+        if scan_state['items']:
+            first_iid = scan_state['items'][0][0]
+            tv.selection_set(first_iid)
+            refresh_preview_panel()
+        else:
+            preview_panel.show_placeholder('No matching items found.')
 
     def do_apply():
         if getattr(app, '_op_busy', False):
             messagebox.showinfo('Content Cleanup', 'Please wait for the current file operation to finish first.', parent=d)
+            return
+        if scan_state['stale'] or scan_state['config'] is None:
+            messagebox.showwarning(
+                'Rescan Required',
+                'Domains or cleanup options changed since the last scan. Click "Scan (Preview Only)" before applying.',
+                parent=d,
+            )
+            return
+        cur_cfg = content_cleanup.make_scan_config(dom_var.get(), _current_opts())
+        if cur_cfg != scan_state['config']:
+            _invalidate_scan()
+            messagebox.showwarning(
+                'Rescan Required',
+                'Domains or cleanup options changed since the last scan. Click "Scan (Preview Only)" before applying.',
+                parent=d,
+            )
             return
         by_book = {}
         for _, bk, fnd in scan_state['items']:
@@ -1390,10 +2228,8 @@ def open_content_cleanup(app):
             parent=d,
         ):
             return
-        opts = {
-            'clean_links': opt_links.get(), 'clean_text_urls': opt_text.get(),
-            'clean_metadata': opt_meta.get(), 'remove_empty_containers': opt_empty.get(),
-        }
+        opts = dict(scan_state['opts'])
+        exp_cfg = scan_state['config']
         ok_lines, fail_lines = [], []
         items = list(by_book.items())
         app.start_progress('Cleaning books…', total=len(items), cancellable=(len(items) > 1), lock_ops=True)
@@ -1409,7 +2245,8 @@ def open_content_cleanup(app):
                     break
                 try:
                     res = content_cleanup.apply_content_cleanup(
-                        bk, scan_state['domains'], opts, approved_ids={f.finding_id for f in fnds}, backup=True,
+                        bk, scan_state['domains'], opts, approved_ids={f.finding_id for f in fnds},
+                        backup=True, expected_config=exp_cfg,
                     )
                     reloaded = documents.open_document(bk.path)
                     app.replace_loaded_book(bk, reloaded)
@@ -1435,23 +2272,36 @@ def open_content_cleanup(app):
     ttk.Button(bt, text='Scan (Preview Only)', command=do_scan).pack(side='left', padx=2)
     ttk.Button(bt, text='Select All', command=lambda: set_all_rows(True)).pack(side='left', padx=2)
     ttk.Button(bt, text='Deselect All', command=lambda: set_all_rows(False)).pack(side='left', padx=2)
+    preview_btn = ttk.Button(bt, text='Preview Window…', command=preview_selected, state='disabled')
+    preview_btn.pack(side='left', padx=(8, 2))
+    ttk.Label(bt, text='Preview:').pack(side='left', padx=(8, 2))
+    for mlbl, mval in (('Hover', 'hover'), ('Panel', 'panel'), ('Disabled', 'disabled')):
+        ttk.Radiobutton(
+            bt, text=mlbl, value=mval, variable=preview_mode_var,
+            command=lambda mv=mval: set_preview_mode(mv),
+        ).pack(side='left', padx=2)
     err_btn = ttk.Button(bt, text='View Errors…', command=show_scan_errors, state='disabled')
-    err_btn.pack(side='left', padx=(8, 2))
+    err_btn.pack(side='left', padx=(6, 2))
     apply_btn = ttk.Button(bt, text='Apply Selected Cleanup…', command=do_apply, state='disabled')
     apply_btn.pack(side='left', padx=(8, 2))
-    ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
+    ttk.Button(bt, text='Close', command=_on_cleanup_close).pack(side='right')
     d._cleanup_hooks = {
         'dom_var': dom_var, 'scope': scope, 'do_scan': do_scan, 'do_apply': do_apply,
         'toggle_row': toggle_row, 'set_all_rows': set_all_rows, 'tv': tv,
-        'status_lbl': status_lbl, 'apply_btn': apply_btn, 'err_btn': err_btn, 'scan_state': scan_state,
+        'status_lbl': status_lbl, 'apply_btn': apply_btn, 'err_btn': err_btn,
+        'preview_btn': preview_btn, 'preview_selected': preview_selected,
+        'preview_panel': preview_panel, 'toggle_preview_panel': toggle_preview_panel,
+        'set_preview_mode': set_preview_mode, 'preview_mode_var': preview_mode_var,
+        'refresh_preview_panel': refresh_preview_panel, 'panel_state': panel_state,
+        'hover_ctrl': hover_ctrl, 'scan_state': scan_state,
     }
-    d.bind('<Escape>', lambda e: d.destroy())
+    d.bind('<Escape>', lambda e: _on_cleanup_close())
 
 
 # ---- 10. Help Menu Guides, Diagnostics & About (Section 22)
 HELP_TOPICS = {
     'Getting Started': (
-        '1. Click Add Files or Add Folder to load EPUB or PDF files.\n'
+        '1. Click Add Files or Add Folder to load EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, or CBT files.\n'
         '2. Select a book on the left to inspect and edit its metadata on the right.\n'
         '3. All edits stay in memory until you click Save Current or Save All.\n'
         '4. Backups (.bak) are created automatically by default before overwriting.\n'
@@ -1577,11 +2427,20 @@ def build_diagnostic_report(app):
         scaling = f'{float(app.tk.call("tk", "scaling")):.2f}'
     except Exception:
         scaling = 'unknown'
+    osi = app_info.get_os_info()
+    os_line = f'OS: {osi["summary"]}'
+    if osi.get('build'):
+        os_line += f' (build {osi["build"]})'
+    os_line += f'  |  Arch: {osi["arch"]}'
+    if osi.get('glibc'):
+        os_line += f'  |  Libc: {osi["glibc"]}'
+    if osi.get('wsl'):
+        os_line += '  |  WSL: yes'
     lines = [
         f'{APP_NAME} {APP_VERSION}',
         f'Execution mode: {"Packaged executable" if getattr(sys, "frozen", False) else "Source"}  |  Config mode: {mode}',
-        f'OS: {platform.system()} {platform.release()} ({platform.machine()})',
-        f'Python: {sys.version.split()[0]}  |  Tcl/Tk: {tk.TclVersion} / {tk.TkVersion}',
+        os_line,
+        f'Python: {osi["python"]}  |  Tcl/Tk: {tk.TclVersion} / {tk.TkVersion}',
         f'Display: {app.winfo_screenwidth()}x{app.winfo_screenheight()}  |  Tk scaling: {scaling}',
         f'Theme: {app._resolved_theme()} (pref={app.settings.get("theme", "system")})',
         'Dependencies: '
@@ -1590,6 +2449,9 @@ def build_diagnostic_report(app):
         f'Session cache (RAM): {cstats.get("meta_entries", 0)} metadata, '
         f'{cstats.get("cover_files", 0)} covers ({cstats.get("cover_bytes", 0) / 1024:.0f} KB)',
         f'Credential mode: {app.cred_store.mode}  |  Locked: {app.cred_store.is_locked}',
+        f'Supported formats: EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, CBT',
+        f'Optional EPUBCheck configured: {"yes" if detect_epubcheck_jar(app.settings.get("epubcheck_jar", "")) else "no"}  |  '
+        f'Java available: {"yes" if detect_java_executable(app.settings.get("java_path", "")) else "no"}',
         f'Loaded documents: {len(app.books)}  |  Modified: {sum(1 for b in app.books.values() if b.dirty)}',
         f'Log file active: {"yes" if app_logging.log_file_path() else "no"}',
         'Providers:',
@@ -1660,10 +2522,13 @@ def open_about(app):
     for p in png_candidates:
         if p.is_file():
             try:
-                from PIL import Image, ImageTk
-                im = Image.open(p)
+                from PIL import Image
+                from gui import make_tk_photo
+                with Image.open(p) as raw_im:
+                    raw_im.load()
+                    im = raw_im.copy()
                 im.thumbnail((72, 72))
-                ph = ImageTk.PhotoImage(im)
+                ph = make_tk_photo(d, im)
                 ico_holder.append(ph)
                 lbl = ttk.Label(top, image=ph)
                 lbl.image = ph
@@ -1677,8 +2542,15 @@ def open_about(app):
     ttk.Label(hdr, text=f'Version {APP_VERSION}').pack(anchor='w', pady=(2, 0))
     ttk.Label(hdr, text=APP_DESCRIPTION, wraplength=390).pack(anchor='w', pady=(4, 0))
 
+    osi = app_info.get_os_info()
+    plat_extra = f' · build {osi["build"]}' if osi.get('build') else ''
+    if osi.get('glibc'):
+        plat_extra += f' · {osi["glibc"]}'
+    if osi.get('wsl'):
+        plat_extra += ' · WSL'
     info_txt = (
-        f'Platform: {platform.system()} {platform.release()} (Python {sys.version.split()[0]})\n'
+        f'Platform: {osi["summary"]} ({osi["arch"]}{plat_extra})\n'
+        f'Runtime: Python {osi["python"]} · Tcl/Tk {tk.TclVersion}/{tk.TkVersion}\n'
         f'Configuration mode: {mode}\n'
         f'Configuration directory: {cdir}\n'
         f'License: {app_info.LICENSE_NAME}'

@@ -923,6 +923,12 @@ DEFAULTS = {
     },
     'keep': {},
     'last_dir': '',
+    'last_file_dir': '',
+    'last_folder_dir': '',
+    'recent_dirs': [],
+    'menu_hover_open': False,
+    'epubcheck_jar': '',
+    'java_path': '',
     'presets': {},
     'geometry': '1240x800',
     'window_maximized': False,
@@ -930,6 +936,13 @@ DEFAULTS = {
     'tree_col_widths': {'mod': 26, 'fmt': 46, 'title': 175, 'author': 125},
     'sort_col': None,
     'sort_rev': False,
+    'cleanup_preview_mode': 'hover',
+    'cleanup_geo_compact': '',
+    'cleanup_geo_panel': '',
+    'genre_height': 120,
+    'desc_height': 5,
+    'field_visibility': {},
+    'show_change_indicators': True,
 }
 
 _GEOM_RE = re.compile(r'^(\d{3,5})x(\d{3,5})(?:([+-]\d+)([+-]\d+))?$')
@@ -937,7 +950,8 @@ _BOOL_KEYS = {
     'backup', 'subfolders', 'auto_suggest', 'auto_fetch_metadata', 'auto_apply_metadata',
     'require_manual_approval', 'use_additional_providers', 'preserve_manual_edits',
     'skip_ambiguous', 'setup_wizard_seen', 'auto_rename_on_save', 'auto_next_after_save',
-    'auto_select_parent_genres', 'window_maximized', 'sort_rev',
+    'auto_select_parent_genres', 'window_maximized', 'sort_rev', 'menu_hover_open',
+    'show_change_indicators',
 }
 _ENUM_KEYS = {
     'theme': {'system', 'light', 'dark'},
@@ -948,6 +962,7 @@ _ENUM_KEYS = {
     'rename_space_mode': {'keep', 'underscore', 'hyphen'},
     'rename_collision_policy': {'skip', 'disambiguate', 'ask'},
     'genre_display_mode': {'alphabetical', 'grouped'},
+    'cleanup_preview_mode': {'hover', 'panel', 'disabled'},
 }
 _VALID_POLICIES = {'keep', 'fill', 'replace', 'suggest', 'merge'}
 _KNOWN_PROVIDERS = {'openlibrary', 'googlebooks', 'hardcover'}
@@ -964,19 +979,32 @@ def validate_settings(raw):
     for k, allowed in _ENUM_KEYS.items():
         if k in raw and isinstance(raw[k], str) and raw[k] in allowed:
             s[k] = raw[k]
-    if isinstance(raw.get('geometry'), str):
-        m = _GEOM_RE.match(raw['geometry'].strip())
-        if m and int(m.group(1)) >= 300 and int(m.group(2)) >= 200:
-            s['geometry'] = raw['geometry'].strip()
+    for gk in ('geometry', 'cleanup_geo_compact', 'cleanup_geo_panel'):
+        if isinstance(raw.get(gk), str):
+            m = _GEOM_RE.match(raw[gk].strip())
+            if m and int(m.group(1)) >= 300 and int(m.group(2)) >= 200:
+                s[gk] = raw[gk].strip()
     if isinstance(raw.get('pane_sash'), int) and not isinstance(raw.get('pane_sash'), bool) and 0 <= raw['pane_sash'] <= 4000:
         s['pane_sash'] = raw['pane_sash']
+    if isinstance(raw.get('genre_height'), int) and not isinstance(raw.get('genre_height'), bool) and 64 <= raw['genre_height'] <= 480:
+        s['genre_height'] = raw['genre_height']
+    if isinstance(raw.get('desc_height'), int) and not isinstance(raw.get('desc_height'), bool) and 3 <= raw['desc_height'] <= 24:
+        s['desc_height'] = raw['desc_height']
+    if isinstance(raw.get('field_visibility'), dict):
+        fv = {}
+        for fam, fmap in raw['field_visibility'].items():
+            if fam in ('epub', 'pdf', 'fb2', 'comic') and isinstance(fmap, dict):
+                fv[fam] = {str(fk): bool(v) for fk, v in fmap.items() if isinstance(fk, str) and isinstance(v, bool)}
+        s['field_visibility'] = fv
     if raw.get('sort_col') in (None, 'mod', 'fmt', 'title', 'author'):
         s['sort_col'] = raw.get('sort_col')
-    for sk in ('filename_template', 'rename_author_sep', 'last_dir'):
+    for sk in ('filename_template', 'rename_author_sep', 'last_dir', 'last_file_dir', 'last_folder_dir', 'epubcheck_jar', 'java_path'):
         if isinstance(raw.get(sk), str):
             if sk == 'filename_template' and not raw[sk].strip():
                 continue
             s[sk] = raw[sk]
+    if isinstance(raw.get('recent_dirs'), list):
+        s['recent_dirs'] = [str(d) for d in raw['recent_dirs'] if isinstance(d, str) and d.strip()][:12]
     if isinstance(raw.get('providers'), list):
         provs = [p for p in raw['providers'] if isinstance(p, str) and p in _KNOWN_PROVIDERS]
         for p in DEFAULTS['providers']:

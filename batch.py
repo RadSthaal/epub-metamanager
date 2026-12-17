@@ -326,7 +326,7 @@ def paste_metadata(books, clipboard, merge_lists=True):
                 if val != b.fields[k]:
                     b.fields[k] = val
                     touched = True
-        if clipboard.get('cover') and (caps is None or caps.supports_cover):
+        if clipboard.get('cover') and (caps is None or getattr(caps, 'supports_cover_replace', caps.supports_cover)):
             b.set_cover(clipboard['cover'])
             touched = True
         if touched:
@@ -674,7 +674,7 @@ def run_workflow(books, steps, catalog=None, provider=None, settings=None, cance
                         break
                     notes.append(f'Online error: {e}')
             elif op == 'fetch_missing_cover' and provider is not None:
-                if caps is not None and not caps.supports_cover:
+                if caps is not None and not getattr(caps, 'supports_cover_replace', caps.supports_cover):
                     notes.append(f'Cover replacement unsupported for {fmt_lbl} (skipped)')
                     continue
                 if not (b.cover_new or b.cover_path):
