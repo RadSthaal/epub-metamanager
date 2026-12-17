@@ -48,7 +48,7 @@ jobs:
           - os: windows-latest
             platform: Windows-x64
             expected_arch: AMD64
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             platform: Linux-x64
             expected_arch: x86_64
           - os: macos-15
@@ -95,18 +95,67 @@ jobs:
           python -m PyInstaller --noconfirm --clean packaging/epub_metadata_editor.spec
           python packaging/package_release.py --platform ${{ matrix.platform }}
 
-      - name: Smoke-test built Windows binary
+      - name: Verify Linux ELF GLIBC compatibility ceiling (<= 2.35)
+        if: runner.os == 'Linux'
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+          import app_info
+          dist_dir = pathlib.Path('dist') / app_info.APP_NAME
+          max_allowed = (2, 35)
+          violations = []
+          max_seen = (0, 0)
+          for p in sorted(dist_dir.rglob('*')):
+              if not p.is_file() or p.is_symlink():
+                  continue
+              try:
+                  if p.read_bytes()[:4] != b'\x7fELF':
+                      continue
+              except OSError:
+                  continue
+              cp = subprocess.run(['readelf', '-V', str(p)], capture_output=True, text=True)
+              for m in re.finditer(r'GLIBC_(\d+)\.(\d+)', cp.stdout):
+                  ver = (int(m.group(1)), int(m.group(2)))
+                  if ver > max_seen:
+                      max_seen = ver
+                  if ver > max_allowed:
+                      violations.append((str(p.relative_to(dist_dir)), f'{ver[0]}.{ver[1]}'))
+          print(f'Max bundled GLIBC symbol requirement: {max_seen[0]}.{max_seen[1]} (ceiling: {max_allowed[0]}.{max_allowed[1]})')
+          if violations:
+              for rel, v in violations[:20]:
+                  print(f'ERROR: {rel} requires GLIBC_{v} > {max_allowed[0]}.{max_allowed[1]}', file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Smoke-test built Windows binary (version + packaged GUI/cover test)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $app = python -c "import app_info; print(app_info.APP_NAME)"
           & "dist/$app/$app.exe" --version
+          python -c "import io, pathlib, zipfile; from PIL import Image; p=pathlib.Path('smoke_cover.epub'); buf=io.BytesIO(); Image.new('RGB',(120,180),(30,110,200)).save(buf,format='PNG'); z=zipfile.ZipFile(p,'w'); z.writestr('mimetype','application/epub+zip',zipfile.ZIP_STORED); z.writestr('META-INF/container.xml','<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>'); z.writestr('OEBPS/content.opf','<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"u\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"u\">urn:uuid:1234</dc:identifier><dc:title>Smoke Book</dc:title><dc:language>en</dc:language><meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta></metadata><manifest><item id=\"cov\" href=\"cover.png\" media-type=\"image/png\" properties=\"cover-image\"/><item id=\"c1\" href=\"c1.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>'); z.writestr('OEBPS/cover.png',buf.getvalue()); z.writestr('OEBPS/c1.xhtml','<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Hi</p></body></html>'); z.close()"
+          & "dist/$app/$app.exe" --config-dir "smoke_cfg" --gui-smoke-test "smoke_cover.epub"
+          Remove-Item -Force -Recurse "smoke_cover.epub","smoke_cfg" -ErrorAction SilentlyContinue
 
-      - name: Smoke-test built Linux binary
+      - name: Smoke-test built Linux binary (version + packaged Xvfb GUI/cover test)
         if: runner.os == 'Linux'
         run: |
           APP="$(python -c 'import app_info; print(app_info.APP_NAME)')"
           "./dist/$APP/$APP" --version
+          python - <<'PY'
+          import io, pathlib, zipfile
+          from PIL import Image
+          buf = io.BytesIO()
+          Image.new('RGB', (120, 180), (30, 110, 200)).save(buf, format='PNG')
+          with zipfile.ZipFile('smoke_cover.epub', 'w') as z:
+              z.writestr('mimetype', 'application/epub+zip', zipfile.ZIP_STORED)
+              z.writestr('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+              z.writestr('OEBPS/content.opf', '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">urn:uuid:1234</dc:identifier><dc:title>Smoke Book</dc:title><dc:language>en</dc:language><meta property="dcterms:modified">2026-01-01T00:00:00Z</meta></metadata><manifest><item id="cov" href="cover.png" media-type="image/png" properties="cover-image"/><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>')
+              z.writestr('OEBPS/cover.png', buf.getvalue())
+              z.writestr('OEBPS/c1.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Hi</p></body></html>')
+          PY
+          xvfb-run -a "./dist/$APP/$APP" --config-dir "smoke_cfg" --gui-smoke-test "smoke_cover.epub"
+          rm -rf smoke_cover.epub smoke_cfg
 
       - name: Smoke-test built macOS bundle
         if: runner.os == 'macOS'
@@ -126,6 +175,10 @@ jobs:
     needs: [verify-version, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -147,6 +200,14 @@ jobs:
           sha256sum "${files[@]}" | sort > SHA256SUMS.txt
           test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate GitHub Artifact Attestations (SLSA provenance)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            all-releases/*.zip
+            all-releases/*.tar.gz
+            all-releases/SHA256SUMS.txt
 
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6

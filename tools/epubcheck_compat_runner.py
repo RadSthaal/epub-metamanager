@@ -154,10 +154,12 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
         }
     counts = {"FATAL": 0, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0}
     id_counts: dict[str, int] = collections.Counter()
+    detail_counts: dict[str, int] = collections.Counter()
     messages = []
     for msg in data.get("messages", []):
         sev = str(msg.get("severity", "")).upper()
         mid = str(msg.get("ID", "UNKNOWN"))
+        text = str(msg.get("message", "") or "")
         n_additional = int(msg.get("additionalLocations", 0) or 0)
         locs = msg.get("locations") or []
         n_occ = max(1, len(locs) + n_additional)
@@ -165,11 +167,20 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
             counts[sev] += n_occ
         if sev in ("FATAL", "ERROR", "WARNING"):
             id_counts[f"{sev}:{mid}"] += n_occ
+            if locs:
+                for loc in locs:
+                    res_path = str(loc.get("path", "") or "")
+                    detail_counts[f"{sev}:{mid}|{res_path}|{text}"] += 1
+                if n_additional > 0:
+                    detail_counts[f"{sev}:{mid}|(additional)|{text}"] += n_additional
+            else:
+                detail_counts[f"{sev}:{mid}||{text}"] += n_occ
             messages.append({
                 "id": mid,
                 "severity": sev,
-                "message": msg.get("message", ""),
+                "message": text,
                 "occurrences": n_occ,
+                "resources": sorted({str(loc.get("path", "") or "") for loc in locs if loc.get("path")}),
             })
     return {
         "ok": True,
@@ -177,16 +188,41 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
         "epub_version_reported": str((data.get("publication") or {}).get("ePubVersion", "") or ""),
         "counts": counts,
         "id_counts": dict(id_counts),
+        "detail_counts": dict(detail_counts),
         "messages": messages,
     }
 
 
 def diff_epubcheck_regressions(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return any FATAL/ERROR/WARNING diagnostic IDs whose count increased after editing."""
+    """Return any FATAL/ERROR/WARNING diagnostics whose count increased after editing.
+
+    Compares both (severity, ID, resource_path, message) detail granularity and (severity, ID) totals
+    so a newly introduced diagnostic on another resource or message cannot be hidden by an unrelated
+    resolved occurrence of the same ID.
+    """
+    b_det = before.get("detail_counts")
+    a_det = after.get("detail_counts")
+    regressions = []
+    if isinstance(b_det, dict) and isinstance(a_det, dict) and (b_det or a_det):
+        for key, after_n in sorted(a_det.items()):
+            before_n = b_det.get(key, 0)
+            if after_n > before_n:
+                sev_id, res_path, msg_txt = key.split("|", 2)
+                sev, mid = sev_id.split(":", 1)
+                regressions.append({
+                    "severity": sev,
+                    "id": mid,
+                    "resource": res_path,
+                    "before": before_n,
+                    "after": after_n,
+                    "delta": after_n - before_n,
+                    "message": msg_txt,
+                })
+        return regressions
+
     b_map = before.get("id_counts", {})
     a_map = after.get("id_counts", {})
     msg_lookup = {f"{m['severity']}:{m['id']}": m["message"] for m in after.get("messages", [])}
-    regressions = []
     for key, after_n in sorted(a_map.items()):
         before_n = b_map.get(key, 0)
         if after_n > before_n:
@@ -194,6 +230,7 @@ def diff_epubcheck_regressions(before: dict[str, Any], after: dict[str, Any]) ->
             regressions.append({
                 "severity": sev,
                 "id": mid,
+                "resource": "",
                 "before": before_n,
                 "after": after_n,
                 "delta": after_n - before_n,

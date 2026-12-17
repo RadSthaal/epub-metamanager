@@ -32,10 +32,12 @@ hiddenimports = [
     'app_logging',
     'documents',
     'content_cleanup',
+    'preview_widget',
     'pypdf',
     'lxml.etree',
     'lxml._elementpath',
     'PIL.ImageTk',
+    'PIL._tkinter_finder',
     'cryptography.hazmat.primitives.ciphers.aead',
     'cryptography.hazmat.primitives.kdf.scrypt',
 ]

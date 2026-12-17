@@ -1,5 +1,5 @@
 """Create verified, allowlisted release archives with SHA-256 checksums inside release/."""
-import argparse, hashlib, io, os, stat, sys, tarfile, zipfile
+import argparse, hashlib, io, os, re, stat, sys, tarfile, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -8,9 +8,13 @@ import app_info
 
 FORBIDDEN_NAMES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',
-    'metadata_cache.db', 'portable.flag',
+    'metadata_cache.db', 'portable.flag', '.env',
 }
-FORBIDDEN_SUFFIXES = {'.epub', '.pdf', '.bak', '.tmp', '.log'}
+_SECRET_PATTERNS = (
+    ('JWT token', re.compile(rb'eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}')),
+    ('Google API key', re.compile(rb'AIza[0-9A-Za-z_-]{30,}')),
+)
+FORBIDDEN_SUFFIXES = {'.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt', '.bak', '.tmp', '.log'}
 FORBIDDEN_DIRS = {'.venv', '.dev_tmp', '.dev_cache', '.test_config', '.test_data', 'tests', '__pycache__', '.git'}
 
 GETTING_STARTED = f"""{app_info.APP_NAME} {app_info.APP_VERSION}
@@ -26,7 +30,7 @@ Portable Mode:
   or launch with "--portable". All settings, genres, credentials, and cache will be stored in a local "data/" folder.
 
 Notes:
-  - Supports EPUB 2/3 and PDF metadata editing.
+  - Supports EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT metadata editing.
   - Works completely offline; no account or API key is required.
   - Optional online providers (Hardcover, Open Library, Google Books) can be configured under Settings -> Providers.
   - Backups (.bak) are enabled by default before overwriting any file, and can be restored under Tools -> Restore Backup.
@@ -40,7 +44,11 @@ def check_release_entry(rel_path):
     name = parts[-1].lower()
     if any(p in FORBIDDEN_DIRS for p in parts):
         raise ValueError(f'Forbidden directory in release archive: {rel_path}')
-    if name in FORBIDDEN_NAMES or Path(name).suffix.lower() in FORBIDDEN_SUFFIXES:
+    if (
+        name in FORBIDDEN_NAMES
+        or Path(name).suffix.lower() in FORBIDDEN_SUFFIXES
+        or name.endswith(('.fb2.zip', '.fb2.gz'))
+    ):
         raise ValueError(f'Forbidden file in release archive: {rel_path}')
     if '.bak' in name:
         raise ValueError(f'Forbidden backup file in release archive: {rel_path}')
@@ -123,18 +131,35 @@ def package_release(platform_tag, dist_dir=None, out_dir=None):
     return arch_path, sha
 
 
+def _scan_bytes_for_secrets(entry_name, data):
+    for label, pat in _SECRET_PATTERNS:
+        if pat.search(data):
+            raise ValueError(f'Potential secret ({label}) detected in release archive entry: {entry_name}')
+
+
 def verify_archive(arch_path):
     p = Path(arch_path)
     if p.suffix == '.zip':
         with zipfile.ZipFile(p) as zf:
             names = zf.namelist()
+            if not names:
+                raise ValueError('Release archive is empty')
+            for n in names:
+                check_release_entry(n)
+                if not n.endswith('/'):
+                    _scan_bytes_for_secrets(n, zf.read(n))
     else:
         with tarfile.open(p, 'r:gz') as tf:
-            names = tf.getnames()
-    if not names:
-        raise ValueError('Release archive is empty')
-    for n in names:
-        check_release_entry(n)
+            members = tf.getmembers()
+            names = [m.name for m in members]
+            if not names:
+                raise ValueError('Release archive is empty')
+            for m in members:
+                check_release_entry(m.name)
+                if m.isfile():
+                    f = tf.extractfile(m)
+                    if f is not None:
+                        _scan_bytes_for_secrets(m.name, f.read())
     return names
 
 
