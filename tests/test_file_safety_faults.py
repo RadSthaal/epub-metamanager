@@ -523,21 +523,86 @@ def test_release_archive_hygiene_rejects_secrets_and_env_files(tmp_path):
         package_release.verify_archive(z_jwt)
 
 
-def test_provider_cred_scope_uses_keyed_hmac():
-    """Credential cache scope tags must be non-reversible keyed HMAC digests."""
+def test_provider_opaque_session_cred_scope_and_inflight_isolation():
+    """Credential cache scopes must be opaque random session IDs (never derived from secrets)
+    and isolate repeated, replaced, removed, anonymous, cleared, and in-flight requests."""
+    import io
+    import json
+    import cache as cache_mod
     import providers
 
-    class _Dummy(providers.MetadataProvider):
-        def __init__(self, tok):
-            super().__init__()
-            self._tok = tok
-        def _secret_values(self):
-            return (self._tok,) if self._tok else ()
+    class _FakeResp(io.BytesIO):
+        def __init__(self, payload):
+            super().__init__(json.dumps(payload).encode("utf-8"))
+            self.headers = {"Cache-Control": "max-age=300"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            self.close()
 
-    assert _Dummy("")._cred_scope() == "anon"
-    s1 = _Dummy("tok_alpha_12345")._cred_scope()
-    s2 = _Dummy("tok_beta_67890")._cred_scope()
-    assert len(s1) == 12 and s1 != s2
-    assert "tok_alpha" not in s1
+    ram = cache_mod.MetadataCache()
+    calls = {"n": 0}
+
+    def _opener(req, timeout=10):
+        calls["n"] += 1
+        return _FakeResp({"call": calls["n"]})
+
+    # 1. Anonymous vs authenticated + opaque non-secret scope IDs
+    anon_p = providers.HardcoverProvider(api_token="", min_interval=0.0, opener=_opener, cache=ram)
+    assert anon_p._cred_scope() == "anon"
+    p1 = providers.HardcoverProvider(api_token="secret_tok_alpha", min_interval=0.0, opener=_opener, cache=ram)
+    p2 = providers.HardcoverProvider(api_token="secret_tok_beta", min_interval=0.0, opener=_opener, cache=ram)
+    s1, s2 = p1._cred_scope(), p2._cred_scope()
+    assert s1.startswith("auth-") and s2.startswith("auth-") and s1 != s2
+    assert "secret_tok" not in s1 and "secret_tok" not in s2
+
+    # 2. Repeated requests with unchanged credentials hit RAM cache
+    r1 = p1._request_json("https://api.example/book", cache_key="hc:b1")
+    r2 = p1._request_json("https://api.example/book", cache_key="hc:b1")
+    assert r1 == r2 == {"call": 1} and calls["n"] == 1
+    assert ram.stats()["storage"] == "memory"
+    for ck in ram._entries:
+        assert "secret_tok" not in ck
+
+    # 3. Different provider instance is isolated (no cache reuse across credentials)
+    r_p2 = p2._request_json("https://api.example/book", cache_key="hc:b1")
+    assert r_p2 == {"call": 2} and calls["n"] == 2
+
+    # 4. Credential replacement rotates scope -> cache miss
+    p1.api_token = "secret_tok_gamma"
+    assert p1._cred_scope() != s1
+    r3 = p1._request_json("https://api.example/book", cache_key="hc:b1")
+    assert r3 == {"call": 3} and calls["n"] == 3
+
+    # 5. Credential removal switches to 'anon' -> isolated from authenticated entries
+    p1.api_token = ""
+    assert p1._cred_scope() == "anon"
+    r4 = p1._request_json("https://api.example/book", cache_key="hc:b1")
+    assert r4 == {"call": 4} and calls["n"] == 4
+
+    # 6. Session cache clearing evicts entries cleanly
+    ram.clear_provider("hardcover")
+    assert ram.stats()["meta_entries"] == 0
+
+    # 7. In-flight request during credential change MUST NOT be cached under stale or new scope
+    p_fly = providers.HardcoverProvider(api_token="tok_inflight_1", min_interval=0.0, cache=ram)
+
+    def _mutating_opener(req, timeout=10):
+        calls["n"] += 1
+        # Simulate user changing token while HTTP request is in flight
+        p_fly.api_token = "tok_inflight_2"
+        return _FakeResp({"call": calls["n"]})
+
+    p_fly._opener = _mutating_opener
+    res_fly = p_fly._request_json("https://api.example/fly", cache_key="hc:fly")
+    assert res_fly["call"] == 5
+    assert ram.stats()["meta_entries"] == 0
+
+    # 8. ProviderManager clears cached entries on credential change/reset
+    pm = providers.ProviderManager(cache=ram)
+    ram.set("hc:old:auth-123", "hardcover", "search", {"ok": True}, headers={"Cache-Control": "max-age=300"})
+    assert ram.stats()["meta_entries"] == 1
+    pm.clear_runtime_credentials()
+    assert ram.stats()["meta_entries"] == 0
 
 

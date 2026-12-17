@@ -1,5 +1,5 @@
 """Online metadata & cover providers: Hardcover, Open Library, and Google Books (stdlib + Pillow)."""
-import copy, hashlib, hmac, io, ipaddress, json, os, re, socket, threading, time, unicodedata
+import copy, hashlib, io, ipaddress, json, os, re, socket, threading, time, unicodedata, uuid
 import urllib.error, urllib.parse, urllib.request
 from dataclasses import dataclass, field
 
@@ -613,9 +613,6 @@ def deduplicate_covers(covers, near_threshold=4):
     return out
 
 
-_SESSION_SCOPE_KEY = os.urandom(32)
-
-
 # ---- Base Provider
 class MetadataProvider:
     """Base interface for online metadata & cover providers."""
@@ -632,17 +629,25 @@ class MetadataProvider:
             cache = MetadataCache()
         self.cache = cache
         self._lock = threading.Lock()
+        self._scope_lock = threading.Lock()
+        self._scope_id = f'auth-{uuid.uuid4().hex[:12]}'
         self._last_req = 0.0
 
     def _secret_values(self):
         return ()
 
+    def rotate_cred_scope(self):
+        """Assign a fresh opaque, session-only cache scope ID (never derived from secrets)."""
+        with self._scope_lock:
+            self._scope_id = f'auth-{uuid.uuid4().hex[:12]}'
+            return self._scope_id
+
     def _cred_scope(self):
-        """Return a per-session keyed HMAC scope tag so RAM cache entries are never shared across keys."""
-        vals = [str(v) for v in self._secret_values() if v]
-        if not vals:
+        """Return an opaque, session-only scope ID isolating authenticated RAM cache entries without hashing secrets."""
+        if not any(self._secret_values()):
             return 'anon'
-        return hmac.new(_SESSION_SCOPE_KEY, '\x00'.join(vals).encode('utf-8'), hashlib.sha256).hexdigest()[:12]
+        with self._scope_lock:
+            return self._scope_id
 
     def _redact(self, text):
         return redact_secrets(text, self._secret_values())
@@ -664,7 +669,8 @@ class MetadataProvider:
 
     def _request_json(self, url, data=None, headers=None, cache_key=None, cache_kind='search',
                       cancel_event=None, use_cache=True, force_refresh=False):
-        ck = f'{cache_key or f"{self.provider_id}:{url}"}:{self._cred_scope()}'
+        scope_before = self._cred_scope()
+        ck = f'{cache_key or f"{self.provider_id}:{url}"}:{scope_before}'
         if use_cache and not force_refresh and self.cache is not None:
             hit = self.cache.get(ck)
             if hit is not None:
@@ -692,7 +698,7 @@ class MetadataProvider:
                 raise ProviderError(self._redact(f'{self.name}: HTTP {e.code}')) from e
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise ProviderError(self._redact(f'{self.name}: network error ({e})')) from e
-        if use_cache and parsed is not None and self.cache is not None:
+        if use_cache and parsed is not None and self.cache is not None and self._cred_scope() == scope_before:
             self.cache.set(ck, self.provider_id, cache_kind, parsed, headers=resp_headers)
         return parsed
 
@@ -963,7 +969,18 @@ class GoogleBooksProvider(MetadataProvider):
 
     def __init__(self, api_key='', timeout=10, min_interval=0.5, opener=None, cache=None):
         super().__init__(timeout=timeout, min_interval=min_interval, opener=opener, cache=cache)
-        self.api_key = (api_key or '').strip()
+        self._api_key = (api_key or '').strip()
+
+    @property
+    def api_key(self):
+        return self._api_key
+
+    @api_key.setter
+    def api_key(self, value):
+        new_val = (value or '').strip()
+        if new_val != self._api_key:
+            self._api_key = new_val
+            self.rotate_cred_scope()
 
     def _secret_values(self):
         return (self.api_key,) if self.api_key else ()
@@ -1169,7 +1186,18 @@ class HardcoverProvider(MetadataProvider):
 
     def __init__(self, api_token='', timeout=10, min_interval=0.6, opener=None, cache=None):
         super().__init__(timeout=timeout, min_interval=min_interval, opener=opener, cache=cache)
-        self.api_token = (api_token or '').strip()
+        self._api_token = (api_token or '').strip()
+
+    @property
+    def api_token(self):
+        return self._api_token
+
+    @api_token.setter
+    def api_token(self, value):
+        new_val = (value or '').strip()
+        if new_val != self._api_token:
+            self._api_token = new_val
+            self.rotate_cred_scope()
 
     def _secret_values(self):
         return (self.api_token,) if self.api_token else ()
@@ -1569,10 +1597,14 @@ class ProviderManager:
         else:
             self.providers['openlibrary'].cache = self.cache
         if 'googlebooks' not in self.providers or getattr(self.providers['googlebooks'], 'api_key', None) != gb_key:
+            if 'googlebooks' in self.providers and self.cache is not None:
+                self.cache.clear_provider('googlebooks')
             self.providers['googlebooks'] = GoogleBooksProvider(api_key=gb_key, cache=self.cache)
         else:
             self.providers['googlebooks'].cache = self.cache
         if 'hardcover' not in self.providers or getattr(self.providers['hardcover'], 'api_token', None) != hc_tok:
+            if 'hardcover' in self.providers and self.cache is not None:
+                self.cache.clear_provider('hardcover')
             self.providers['hardcover'] = HardcoverProvider(api_token=hc_tok, cache=self.cache)
         else:
             self.providers['hardcover'].cache = self.cache
@@ -1582,6 +1614,9 @@ class ProviderManager:
             self.providers['googlebooks'].api_key = ''
         if 'hardcover' in self.providers:
             self.providers['hardcover'].api_token = ''
+        if self.cache is not None:
+            self.cache.clear_provider('googlebooks')
+            self.cache.clear_provider('hardcover')
         self.last_status.pop('googlebooks', None)
         self.last_status.pop('hardcover', None)
 

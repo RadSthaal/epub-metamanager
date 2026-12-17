@@ -323,6 +323,15 @@ class MetadataCache:
                 self._remove_cover_locked(oldest)
         return True
 
+    def clear_provider(self, provider):
+        """Remove all RAM-cached metadata and cover entries for a specific provider."""
+        target = str(provider or '')
+        with self._lock:
+            for k in [k for k, v in self._entries.items() if v.get('provider') == target]:
+                self._remove_entry_locked(k)
+            for k in [k for k, v in self._covers.items() if v.get('provider') == target]:
+                self._remove_cover_locked(k)
+
     def clear_all(self):
         with self._lock:
             self._entries.clear()
