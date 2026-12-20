@@ -983,6 +983,10 @@ DEFAULTS = {
     'desc_height': 5,
     'field_visibility': {},
     'show_change_indicators': True,
+    'normalization_profile': 'standard',      # 'conservative', 'standard', 'advanced', 'custom'
+    'normalization_custom_rules': [],
+    'normalization_author_order': 'keep',     # 'keep', 'family', 'given'
+    'normalization_use_genre_aliases': True,
 }
 
 _GEOM_RE = re.compile(r'^(\d{3,5})x(\d{3,5})(?:([+-]\d+)([+-]\d+))?$')
@@ -991,7 +995,7 @@ _BOOL_KEYS = {
     'require_manual_approval', 'use_additional_providers', 'preserve_manual_edits',
     'skip_ambiguous', 'setup_wizard_seen', 'auto_rename_on_save', 'auto_next_after_save',
     'auto_select_parent_genres', 'window_maximized', 'sort_rev', 'menu_hover_open',
-    'show_change_indicators',
+    'show_change_indicators', 'normalization_use_genre_aliases',
 }
 _ENUM_KEYS = {
     'theme': {'system', 'light', 'dark'},
@@ -1003,6 +1007,8 @@ _ENUM_KEYS = {
     'rename_collision_policy': {'skip', 'disambiguate', 'ask'},
     'genre_display_mode': {'alphabetical', 'grouped'},
     'cleanup_preview_mode': {'hover', 'panel', 'disabled'},
+    'normalization_profile': {'conservative', 'standard', 'advanced', 'custom'},
+    'normalization_author_order': {'keep', 'family', 'given'},
 }
 _VALID_POLICIES = {'keep', 'fill', 'replace', 'suggest', 'merge'}
 _KNOWN_PROVIDERS = {'openlibrary', 'googlebooks', 'hardcover'}
@@ -1045,6 +1051,18 @@ def validate_settings(raw):
             s[sk] = raw[sk]
     if isinstance(raw.get('recent_dirs'), list):
         s['recent_dirs'] = [str(d) for d in raw['recent_dirs'] if isinstance(d, str) and d.strip()][:12]
+    if isinstance(raw.get('normalization_custom_rules'), list):
+        try:
+            from metadata_normalizer.profiles import ADVANCED as _NORM_ALL_RULES
+            allowed_rules = set(_NORM_ALL_RULES)
+        except Exception:
+            allowed_rules = None
+        rules_clean = []
+        for r_id in raw['normalization_custom_rules']:
+            if isinstance(r_id, str) and r_id.strip() and (allowed_rules is None or r_id in allowed_rules):
+                if r_id not in rules_clean:
+                    rules_clean.append(r_id)
+        s['normalization_custom_rules'] = rules_clean
     if isinstance(raw.get('providers'), list):
         provs = [p for p in raw['providers'] if isinstance(p, str) and p in _KNOWN_PROVIDERS]
         for p in DEFAULTS['providers']:

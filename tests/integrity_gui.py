@@ -29,16 +29,18 @@ def check(app, root, which):
         _, p = build_synthetic_fixtures(root)
         app.load_paths([p], async_load=False)
         app.update()
-        for action in (dialogs.open_content_cleanup, dialogs.open_review_all_changes):
+        for action, expected in (
+            (dialogs.open_content_cleanup, ["Close", "Apply Selected Cleanup…"]),
+            (dialogs.open_review_all_changes, ["Close"]),
+            (dialogs.open_validate_documents, ["Validate", "Close"]),
+            (dialogs.open_normalize_metadata, ["Analyze", "Apply Approved to Staged", "Close"]),
+            (dialogs.open_collection_consistency, ["Analyze", "Close"]),
+        ):
             action(app)
             app.update()
             dlg = app._open_dialogs[-1]
             btn = buttons(dlg)
-            for name in (
-                ["Close", "Apply Selected Cleanup…"]
-                if action == dialogs.open_content_cleanup
-                else ["Close"]
-            ):
+            for name in expected:
                 w = btn[name]
                 assert (
                     w.winfo_ismapped() and w.winfo_width() >= w.winfo_reqwidth() - 4

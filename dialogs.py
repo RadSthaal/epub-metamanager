@@ -3043,3 +3043,647 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     d._validate_state = state
     d._start_validation = _start_validation
     return d
+
+
+def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
+    """Transaction-safe Normalize Metadata dialog staging approved proposals into memory only."""
+    import normalization as nm
+    from metadata_normalizer.profiles import ADVANCED, STANDARD
+
+    if not app.books:
+        messagebox.showinfo('Normalize Metadata', 'Load one or more documents first.', parent=app)
+        return
+
+    d = _prep_dialog(app, 'Normalize Metadata (Staged Preview)', 1000, 640)
+    d.minsize(740, 480)
+
+    sel_books = app.selected_books() if hasattr(app, 'selected_books') else []
+    default_scope = initial_scope or ('selected' if len(sel_books) > 1 else ('current' if app.cur else 'all'))
+    scope_var = tk.StringVar(value=default_scope)
+    prof_var = tk.StringVar(value=initial_profile or app.settings.get('normalization_profile', 'standard'))
+    use_aliases_var = tk.BooleanVar(value=bool(app.settings.get('normalization_use_genre_aliases', True)))
+    custom_rules = list(app.settings.get('normalization_custom_rules') or STANDARD)
+
+    state = {
+        'plans': [],
+        'selected': {},       # (book_key, proposal_id) -> bool
+        'prop_map': {},       # iid -> (plan, proposal)
+        'book_map': {},       # book_key -> Book
+        'custom_rules': custom_rules,
+    }
+
+    ctrl = ttk.Frame(d)
+    ctrl.pack(fill='x', padx=10, pady=(8, 4))
+    ttk.Label(ctrl, text='Scope:').pack(side='left')
+    for val, lbl in (('current', 'Current'), ('selected', 'Selected'), ('all', 'All loaded')):
+        ttk.Radiobutton(ctrl, text=lbl, value=val, variable=scope_var).pack(side='left', padx=(4, 6))
+    ttk.Separator(ctrl, orient='vertical').pack(side='left', fill='y', padx=8)
+    ttk.Label(ctrl, text='Profile:').pack(side='left')
+    prof_cb = ttk.Combobox(
+        ctrl, textvariable=prof_var, state='readonly', width=14,
+        values=nm.PROFILE_NAMES,
+    )
+    prof_cb.pack(side='left', padx=(4, 6))
+
+    def _edit_custom_rules():
+        cd = _prep_dialog(app, 'Custom Normalization Rules', 520, 460, modal=True)
+        ttk.Label(cd, text='Select rules enabled for the Custom profile:').pack(anchor='w', padx=10, pady=(8, 4))
+        bt_c = ttk.Frame(cd)
+        bt_c.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
+        box = ttk.Frame(cd)
+        box.pack(fill='both', expand=True, padx=10, pady=4)
+        canvas = tk.Canvas(box, highlightthickness=0)
+        sb = ttk.Scrollbar(box, orient='vertical', command=canvas.yview)
+        inner = ttk.Frame(canvas)
+        inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.create_window((0, 0), window=inner, anchor='nw')
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        vars_map = {}
+        active = set(state['custom_rules'])
+        for r_id in ADVANCED:
+            v = tk.BooleanVar(value=(r_id in active))
+            vars_map[r_id] = v
+            ttk.Checkbutton(inner, text=r_id, variable=v).pack(anchor='w', padx=4, pady=1)
+
+        def _save_rules():
+            chosen = [r for r in ADVANCED if vars_map[r].get()]
+            if not chosen:
+                messagebox.showwarning('Custom Rules', 'Select at least one rule.', parent=cd)
+                return
+            state['custom_rules'] = chosen
+            app.settings['normalization_custom_rules'] = list(chosen)
+            save_settings(app.settings)
+            prof_var.set('custom')
+            cd.destroy()
+
+        ttk.Button(bt_c, text='Save Rules', command=_save_rules).pack(side='left', padx=2)
+        ttk.Button(bt_c, text='Cancel', command=cd.destroy).pack(side='right', padx=2)
+
+    custom_btn = ttk.Button(ctrl, text='Custom Rules…', command=_edit_custom_rules)
+    custom_btn.pack(side='left', padx=4)
+    ttk.Checkbutton(ctrl, text='Use genre catalog aliases (read-only)', variable=use_aliases_var).pack(side='left', padx=(8, 4))
+
+    ttk.Label(
+        d,
+        text='Approved changes are staged in memory only (never written directly to disk). '
+             'Use Review Changes… and Save / Save All to persist via the shared transaction protocol. '
+             'Ambiguous and review-required proposals are unchecked by default.',
+        wraplength=960, justify='left', foreground='#666666',
+    ).pack(fill='x', padx=10, pady=(0, 4))
+
+    sel_bar = ttk.Frame(d)
+    sel_bar.pack(fill='x', padx=10, pady=(0, 4))
+    sel_safe_btn = ttk.Button(sel_bar, text='Select Low-Risk Only')
+    sel_safe_btn.pack(side='left', padx=(0, 4))
+    sel_all_btn = ttk.Button(sel_bar, text='Select All (Non-Conflicting)')
+    sel_all_btn.pack(side='left', padx=4)
+    desel_btn = ttk.Button(sel_bar, text='Deselect All')
+    desel_btn.pack(side='left', padx=4)
+    summary_var = tk.StringVar(value='Click Analyze to scan metadata and generate proposals.')
+    ttk.Label(sel_bar, textvariable=summary_var).pack(side='left', padx=(12, 4))
+
+    # Reserve action bar BEFORE expandable results pane (high-DPI / 1024x768)
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
+    analyze_btn = ttk.Button(bt, text='Analyze')
+    analyze_btn.pack(side='left', padx=(0, 4))
+    apply_btn = ttk.Button(bt, text='Apply Approved to Staged', state='disabled')
+    apply_btn.pack(side='left', padx=4)
+    review_btn = ttk.Button(bt, text='Review Changes…', command=lambda: open_review_all_changes(app))
+    review_btn.pack(side='left', padx=4)
+    close_btn = ttk.Button(bt, text='Close', command=d.destroy)
+    close_btn.pack(side='right')
+
+    pw = ttk.PanedWindow(d, orient='vertical')
+    pw.pack(fill='both', expand=True, padx=10, pady=2)
+
+    top_pane = ttk.Frame(pw)
+    cols = ('sel', 'document', 'field', 'original', 'proposed', 'rule', 'risk', 'review', 'explanation')
+    tv = ttk.Treeview(top_pane, columns=cols, show='headings', height=12)
+    for cid, lbl, w in (
+        ('sel', 'Apply', 48),
+        ('document', 'Document', 135),
+        ('field', 'Field', 95),
+        ('original', 'Original', 145),
+        ('proposed', 'Proposed', 145),
+        ('rule', 'Rule ID', 110),
+        ('risk', 'Risk', 75),
+        ('review', 'Review', 60),
+        ('explanation', 'Explanation', 200),
+    ):
+        tv.heading(cid, text=lbl)
+        tv.column(cid, width=w, minwidth=44)
+    vsb = ttk.Scrollbar(top_pane, orient='vertical', command=tv.yview)
+    hsb = ttk.Scrollbar(top_pane, orient='horizontal', command=tv.xview)
+    tv.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+    tv.grid(row=0, column=0, sticky='nsew')
+    vsb.grid(row=0, column=1, sticky='ns')
+    hsb.grid(row=1, column=0, sticky='ew')
+    top_pane.rowconfigure(0, weight=1)
+    top_pane.columnconfigure(0, weight=1)
+    pw.add(top_pane, weight=3)
+
+    det_pane = ttk.LabelFrame(pw, text='Selected Proposal / Advisory Observations')
+    det_txt = tk.Text(det_pane, height=6, wrap='word', font='TkDefaultFont', padx=6, pady=6)
+    det_vsb = ttk.Scrollbar(det_pane, orient='vertical', command=det_txt.yview)
+    det_txt.configure(yscrollcommand=det_vsb.set, state='disabled')
+    det_txt.pack(side='left', fill='both', expand=True)
+    det_vsb.pack(side='right', fill='y')
+    pw.add(det_pane, weight=1)
+
+    def _set_detail(text):
+        det_txt.config(state='normal')
+        det_txt.delete('1.0', 'end')
+        det_txt.insert('1.0', text)
+        det_txt.config(state='disabled')
+
+    def _targets():
+        sc = scope_var.get()
+        if sc == 'current':
+            return [app.cur] if app.cur is not None else []
+        if sc == 'selected':
+            s = app.selected_books() if hasattr(app, 'selected_books') else []
+            return s or ([app.cur] if app.cur is not None else [])
+        return [app.books[k] for k in app.book_order if k in app.books]
+
+    def _refresh_counts():
+        n_sel = sum(1 for v in state['selected'].values() if v)
+        n_tot = len(state['prop_map'])
+        n_obs = sum(len(pl.findings) for pl in state['plans'])
+        summary_var.set(f'{n_tot} proposal(s) ({n_sel} selected), {n_obs} observation(s) across {len(state["plans"])} document(s).')
+        apply_btn.config(state=('normal' if n_sel > 0 else 'disabled'))
+
+    def _conflicts_for(plan, pid):
+        out = set()
+        for grp in plan.conflicts:
+            if pid in grp:
+                out.update(grp)
+        out.discard(pid)
+        return out
+
+    def _toggle_iid(iid):
+        entry = state['prop_map'].get(iid)
+        if not entry:
+            return
+        plan, prop = entry
+        key = (plan.book_key, prop.id)
+        new_val = not state['selected'].get(key, False)
+        if new_val:
+            # Prevent selecting conflicting proposals for the same field path
+            for other_id in _conflicts_for(plan, prop.id):
+                okey = (plan.book_key, other_id)
+                if state['selected'].get(okey):
+                    state['selected'][okey] = False
+                    for oiid, (opl, oprop) in state['prop_map'].items():
+                        if opl.book_key == plan.book_key and oprop.id == other_id:
+                            tv.set(oiid, 'sel', '☐')
+        state['selected'][key] = new_val
+        tv.set(iid, 'sel', '✓' if new_val else '☐')
+        _refresh_counts()
+
+    def _on_click(ev):
+        iid = tv.identify_row(ev.y)
+        if iid:
+            _toggle_iid(iid)
+
+    def _on_select(_ev=None):
+        sel = tv.selection()
+        if not sel:
+            return
+        entry = state['prop_map'].get(sel[0])
+        if not entry:
+            return
+        plan, prop = entry
+        cfl = _conflicts_for(plan, prop.id)
+        lines = [
+            f'Document: {plan.document_name} ({plan.format_token})  |  Profile: {plan.profile_name}',
+            f'Field: {nm.format_field_path(prop.field)}  |  Rule: {prop.rule_id}',
+            f'Risk: {prop.risk}  |  Explicit Review Required: {"Yes" if prop.review_required else "No"}',
+            f'Original: {prop.original!r}',
+            f'Proposed: {prop.proposed!r}',
+            f'Explanation: {prop.explanation}',
+        ]
+        if prop.warning:
+            lines.append(f'Warning: {prop.warning}')
+        if cfl:
+            lines.append(f'Conflict: Mutually exclusive with {len(cfl)} other proposal(s) for this field.')
+        _set_detail('\n'.join(lines))
+
+    tv.bind('<ButtonRelease-1>', _on_click)
+    tv.bind('<space>', lambda e: [_toggle_iid(i) for i in tv.selection()])
+    tv.bind('<<TreeviewSelect>>', _on_select)
+
+    def _select_mode(mode):
+        used_conflicts = set()
+        for iid, (plan, prop) in state['prop_map'].items():
+            key = (plan.book_key, prop.id)
+            if mode == 'none':
+                pick = False
+            elif mode == 'safe':
+                pick = (prop.risk == 'low' and not prop.review_required)
+            else:
+                pick = True
+            if pick:
+                cfl = _conflicts_for(plan, prop.id)
+                if any((plan.book_key, cid) in used_conflicts for cid in cfl):
+                    pick = False
+                else:
+                    used_conflicts.add(key)
+            state['selected'][key] = pick
+            tv.set(iid, 'sel', '✓' if pick else '☐')
+        _refresh_counts()
+
+    def _analyze():
+        targets = _targets()
+        if not targets:
+            messagebox.showinfo('Normalize Metadata', 'No documents match the selected scope.', parent=d)
+            return
+        app.settings['normalization_profile'] = prof_var.get()
+        app.settings['normalization_use_genre_aliases'] = bool(use_aliases_var.get())
+        save_settings(app.settings)
+
+        plans = nm.analyze_books(
+            targets,
+            app.settings,
+            catalog=app.catalog if use_aliases_var.get() else None,
+            profile_name=prof_var.get(),
+            custom_rules=state['custom_rules'],
+        )
+        state['plans'] = plans
+        state['book_map'] = {str(b.path): b for b in targets}
+        state['selected'].clear()
+        state['prop_map'].clear()
+        tv.delete(*tv.get_children())
+
+        idx = 0
+        obs_lines = []
+        for plan in plans:
+            if plan.error:
+                obs_lines.append(f'[ERROR] {plan.document_name}: {plan.error}')
+                continue
+            for f in plan.findings:
+                obs_lines.append(f'[{f.risk}] {plan.document_name} {nm.format_field_path(f.field)} ({f.rule_id}): {f.explanation}')
+            used_cfl = set()
+            for prop in plan.proposals:
+                # Default-select ONLY low-risk non-conflicting proposals; never auto-select ambiguous/review
+                auto_pick = (prop.risk == 'low' and not prop.review_required)
+                if auto_pick:
+                    cfl = _conflicts_for(plan, prop.id)
+                    if any((plan.book_key, cid) in used_cfl for cid in cfl):
+                        auto_pick = False
+                    else:
+                        used_cfl.add((plan.book_key, prop.id))
+                iid = f'p{idx}'
+                idx += 1
+                state['selected'][(plan.book_key, prop.id)] = auto_pick
+                state['prop_map'][iid] = (plan, prop)
+                tv.insert(
+                    '', 'end', iid=iid,
+                    values=(
+                        '✓' if auto_pick else '☐',
+                        plan.document_name,
+                        nm.format_field_path(prop.field),
+                        '' if prop.original is None else str(prop.original),
+                        str(prop.proposed),
+                        prop.rule_id,
+                        prop.risk,
+                        'Yes' if prop.review_required else 'No',
+                        prop.explanation,
+                    ),
+                )
+        _set_detail('\n'.join(obs_lines) if obs_lines else 'No advisory observations.')
+        _refresh_counts()
+
+    def _apply():
+        by_book = {}
+        needs_review_count = 0
+        for iid, (plan, prop) in state['prop_map'].items():
+            if state['selected'].get((plan.book_key, prop.id)):
+                by_book.setdefault(plan.book_key, (plan, []))[1].append(prop.id)
+                if prop.review_required:
+                    needs_review_count += 1
+        if not by_book:
+            return
+        if needs_review_count:
+            ok = messagebox.askyesno(
+                'Confirm Review-Required Changes',
+                f'{needs_review_count} selected proposal(s) require explicit review (ambiguous or editorial).\n'
+                'Apply approved proposals to staged in-memory metadata?\n'
+                '(Nothing is written to disk until you click Save / Save All.)',
+                parent=d,
+            )
+            if not ok:
+                return
+
+        affected_books = [state['book_map'][k] for k in by_book if k in state['book_map']]
+        before_snap = app.history.snapshot(affected_books)
+        applied_books = 0
+        applied_fields = 0
+        errors = []
+        for bkey, (plan, pids) in by_book.items():
+            book = state['book_map'].get(bkey)
+            if book is None or book not in app.books.values():
+                errors.append(f'{plan.document_name}: document is no longer loaded.')
+                continue
+            try:
+                changed = nm.apply_approved_proposals(
+                    book, plan, pids,
+                    reviewed=True,
+                    current_catalog=app.catalog if use_aliases_var.get() else None,
+                )
+                if changed:
+                    applied_books += 1
+                    applied_fields += len(changed)
+                    app.refresh_row(book)
+            except Exception as exc:
+                errors.append(f'{plan.document_name}: {exc}')
+
+        if applied_fields:
+            app.history.push(
+                f'Normalize metadata ({prof_var.get()})',
+                before_snap,
+                app.history.snapshot(affected_books),
+            )
+            if app.cur in affected_books:
+                app.populate(app.cur)
+            app.status_var.set(
+                f'Staged {applied_fields} normalized field(s) across {applied_books} document(s). Save to write to disk.'
+            )
+        if errors:
+            messagebox.showwarning(
+                'Normalize Metadata',
+                'Some documents could not be updated (re-analyze to refresh):\n\n' + '\n'.join(errors),
+                parent=d,
+            )
+        elif applied_fields:
+            messagebox.showinfo(
+                'Normalize Metadata',
+                f'Applied {applied_fields} normalized field change(s) to staged metadata across {applied_books} document(s).\n'
+                'Use Review Changes… and Save / Save All to persist.',
+                parent=d,
+            )
+        _analyze()
+
+    analyze_btn.config(command=_analyze)
+    apply_btn.config(command=_apply)
+    sel_safe_btn.config(command=lambda: _select_mode('safe'))
+    sel_all_btn.config(command=lambda: _select_mode('all'))
+    desel_btn.config(command=lambda: _select_mode('none'))
+    d.bind('<Escape>', lambda e: d.destroy())
+    d._norm_state = state
+    d._analyze = _analyze
+    d._apply = _apply
+    return d
+
+
+def open_collection_consistency(app):
+    """Non-blocking Collection Consistency Analysis dialog (review-only suggestions, never auto-merges)."""
+    import normalization as nm
+
+    if not app.books:
+        messagebox.showinfo('Collection Consistency', 'Load one or more documents first.', parent=app)
+        return
+
+    d = _prep_dialog(app, 'Collection Consistency Analysis (Review Only)', 920, 580)
+    d.minsize(700, 440)
+
+    state = {'run_id': 0, 'cancel_event': None, 'running': False, 'report': None, 'obs_map': {}}
+
+    ttk.Label(
+        d,
+        text='Identifies spelling/case variants across authors, publishers, genres, and series, missing sort keys '
+             '(where supported), duplicate identifiers, and conflicting titles sharing an identifier. '
+             'Similarity groupings are review suggestions only — distinct works or people are never merged automatically.',
+        wraplength=880, justify='left', foreground='#666666',
+    ).pack(fill='x', padx=10, pady=(8, 4))
+
+    summary_var = tk.StringVar(value=f'Ready to analyze {len(app.books)} loaded document(s).')
+    ttk.Label(d, textvariable=summary_var, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
+
+    # Reserve action bar BEFORE expandable pane
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
+    run_btn = ttk.Button(bt, text='Analyze')
+    run_btn.pack(side='left', padx=(0, 4))
+    cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
+    cancel_btn.pack(side='left', padx=4)
+    copy_btn = ttk.Button(bt, text='Copy Report', state='disabled')
+    copy_btn.pack(side='left', padx=4)
+    exp_btn = ttk.Button(bt, text='Export JSON…', state='disabled')
+    exp_btn.pack(side='left', padx=4)
+    ttk.Button(bt, text='Metadata Audit…', command=lambda: open_audit_dialog(app)).pack(side='left', padx=4)
+    ttk.Button(bt, text='Detect Duplicates…', command=lambda: open_duplicates_dialog(app)).pack(side='left', padx=4)
+    ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
+
+    pw = ttk.PanedWindow(d, orient='vertical')
+    pw.pack(fill='both', expand=True, padx=10, pady=2)
+
+    top_pane = ttk.Frame(pw)
+    cols = ('rule', 'field', 'count', 'examples', 'explanation')
+    tv = ttk.Treeview(top_pane, columns=cols, show='headings', height=11)
+    for cid, lbl, w in (
+        ('rule', 'Rule ID', 145),
+        ('field', 'Field', 95),
+        ('count', 'Documents', 80),
+        ('examples', 'Examples / Variants', 260),
+        ('explanation', 'Explanation', 280),
+    ):
+        tv.heading(cid, text=lbl)
+        tv.column(cid, width=w, minwidth=50)
+    vsb = ttk.Scrollbar(top_pane, orient='vertical', command=tv.yview)
+    hsb = ttk.Scrollbar(top_pane, orient='horizontal', command=tv.xview)
+    tv.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+    tv.grid(row=0, column=0, sticky='nsew')
+    vsb.grid(row=0, column=1, sticky='ns')
+    hsb.grid(row=1, column=0, sticky='ew')
+    top_pane.rowconfigure(0, weight=1)
+    top_pane.columnconfigure(0, weight=1)
+    pw.add(top_pane, weight=3)
+
+    det_pane = ttk.LabelFrame(pw, text='Selected Consistency Group')
+    det_txt = tk.Text(det_pane, height=6, wrap='word', font='TkDefaultFont', padx=6, pady=6)
+    det_vsb = ttk.Scrollbar(det_pane, orient='vertical', command=det_txt.yview)
+    det_txt.configure(yscrollcommand=det_vsb.set, state='disabled')
+    det_txt.pack(side='left', fill='both', expand=True)
+    det_vsb.pack(side='right', fill='y')
+    pw.add(det_pane, weight=1)
+
+    def _set_detail(text):
+        det_txt.config(state='normal')
+        det_txt.delete('1.0', 'end')
+        det_txt.insert('1.0', text)
+        det_txt.config(state='disabled')
+
+    def _on_select(_ev=None):
+        sel = tv.selection()
+        if not sel:
+            return
+        obs = state['obs_map'].get(sel[0])
+        if obs is None:
+            return
+        lines = [
+            f'Rule: {obs.rule_id}  |  Field: {obs.field}',
+            f'Explanation: {obs.explanation}',
+            f'Examples: {", ".join(obs.examples) if obs.examples else "(none)"}',
+            f'Affected Documents ({len(obs.document_names)}):',
+            *[f'  • {name}' for name in obs.document_names],
+        ]
+        _set_detail('\n'.join(lines))
+
+    tv.bind('<<TreeviewSelect>>', _on_select)
+
+    def _cancel():
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+        summary_var.set('Cancelling collection analysis…')
+
+    def _start():
+        if state['running']:
+            return
+        books_snap = [app.books[k] for k in app.book_order if k in app.books]
+        if not books_snap:
+            return
+        # Extract detached plain snapshots on GUI thread
+        detached = []
+        for b in books_snap:
+            fmt, rec, _ = nm.book_to_record(b)
+            caps = getattr(b, 'capabilities', None)
+            writable = set(getattr(caps, 'writable_fields', ()))
+            if 'title_sort' not in writable:
+                rec['title_sort'] = '__unsupported__'
+            if 'author_sort' not in writable:
+                rec['author_sort'] = '__unsupported__'
+            detached.append((str(b.path), Path(b.path).name, writable, rec))
+
+        state['run_id'] += 1
+        rid = state['run_id']
+        cev = threading.Event()
+        state['cancel_event'] = cev
+        state['running'] = True
+        state['report'] = None
+        tv.delete(*tv.get_children())
+        state['obs_map'].clear()
+        _set_detail('')
+        run_btn.config(state='disabled')
+        cancel_btn.config(state='normal')
+        copy_btn.config(state='disabled')
+        exp_btn.config(state='disabled')
+        summary_var.set(f'Analyzing 0 of {len(detached)} document(s)…')
+
+        def _prog(done, total):
+            def _ui():
+                if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
+                    return
+                summary_var.set(f'Analyzing {done} of {total} document(s)…')
+            app._post(_ui)
+
+        def _worker():
+            import time
+            import metadata_normalizer as mn
+            t0 = time.perf_counter()
+            col = mn.analyze_collection(
+                [item[3] for item in detached],
+                cancel=cev.is_set,
+                progress=_prog,
+            )
+            obs_list = []
+            for grp in col.groups:
+                indices = list(grp.records)
+                if grp.rule_id == 'collection.sort':
+                    indices = [idx for idx in indices if grp.field in detached[idx][2]]
+                    if not indices:
+                        continue
+                obs_list.append(
+                    nm.CollectionObservation(
+                        rule_id=grp.rule_id,
+                        field=grp.field,
+                        document_names=tuple(detached[idx][1] for idx in indices),
+                        document_keys=tuple(detached[idx][0] for idx in indices),
+                        examples=tuple(grp.examples),
+                        explanation=grp.explanation,
+                    )
+                )
+            rep = nm.CollectionAnalysisReport(
+                scanned=col.scanned,
+                complete=col.complete,
+                cancelled=col.cancelled,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+                reason=col.reason,
+                observations=tuple(obs_list),
+            )
+
+            def _finish():
+                if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
+                    return
+                state['running'] = False
+                state['report'] = rep
+                run_btn.config(state='normal')
+                cancel_btn.config(state='disabled')
+                copy_btn.config(state='normal')
+                exp_btn.config(state='normal')
+                summary_var.set(
+                    f'Done ({rep.elapsed_ms:.0f} ms) — Scanned {rep.scanned} document(s), '
+                    f'{len(rep.observations)} consistency observation(s)'
+                    + (' [CANCELLED]' if rep.cancelled else (f' [{rep.reason}]' if not rep.complete else ''))
+                )
+                for i, obs in enumerate(rep.observations):
+                    iid = f'c{i}'
+                    state['obs_map'][iid] = obs
+                    tv.insert(
+                        '', 'end', iid=iid,
+                        values=(
+                            obs.rule_id,
+                            obs.field,
+                            str(len(obs.document_names)),
+                            ', '.join(obs.examples),
+                            obs.explanation,
+                        ),
+                    )
+            app._post(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _copy():
+        rep = state['report']
+        if rep is None:
+            return
+        d.clipboard_clear()
+        d.clipboard_append(rep.to_text())
+        app.status_var.set('Collection consistency report copied to clipboard.')
+
+    def _export_json():
+        rep = state['report']
+        if rep is None:
+            return
+        out = filedialog.asksaveasfilename(
+            parent=d, title='Export Collection Consistency Report',
+            defaultextension='.json', filetypes=[('JSON files', '*.json')],
+            initialfile='collection_consistency.json',
+        )
+        if not out:
+            return
+        try:
+            Path(out).write_text(rep.to_json(), 'utf-8')
+            app.status_var.set(f'Collection report exported to {Path(out).name}.')
+        except OSError as exc:
+            messagebox.showerror('Export Report', f'Could not save report:\n{exc}', parent=d)
+
+    run_btn.config(command=_start)
+    cancel_btn.config(command=_cancel)
+    copy_btn.config(command=_copy)
+    exp_btn.config(command=_export_json)
+
+    def _on_destroy(_ev=None):
+        state['run_id'] += 1
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+
+    d.bind('<Destroy>', lambda e: _on_destroy() if e.widget is d else None)
+    d.bind('<Escape>', lambda e: d.destroy())
+    d._col_state = state
+    d._start = _start
+    return d
