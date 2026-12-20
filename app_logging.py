@@ -11,6 +11,15 @@ _LOG_FILE = None
 _SECRETS_PROVIDER = None
 
 
+class _SafeFormatter(logging.Formatter):
+    def format(self, record):
+        try:
+            extras = list(_SECRETS_PROVIDER() or ()) if callable(_SECRETS_PROVIDER) else []
+            return redact_secrets(super().format(record), extras)
+        except Exception:
+            return '[log record withheld]'
+
+
 class _RedactingFilter(logging.Filter):
     def filter(self, record):
         extras = []
@@ -66,7 +75,7 @@ def setup_logging(base_config_dir=None, level=logging.INFO, secrets_provider=Non
         ldir.mkdir(parents=True, exist_ok=True)
         lf = ldir / 'app.log'
         fh = RotatingFileHandler(str(lf), maxBytes=1_048_576, backupCount=3, encoding='utf-8')
-        fh.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(name)s: %(message)s'))
+        fh.setFormatter(_SafeFormatter('%(asctime)s [%(levelname)s] %(name)s: %(message)s'))
         fh.addFilter(filt)
         root_log.addHandler(fh)
         _LOG_FILE = lf

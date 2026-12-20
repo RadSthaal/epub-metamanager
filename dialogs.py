@@ -7,6 +7,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+import mutations
 import app_info, app_logging, batch, content_cleanup, documents, epub_metadata as em, renamer
 from credentials import redact_secrets
 from epub_metadata import (APP_DESCRIPTION, APP_NAME, APP_VERSION, KEYS, LISTS, active_config_mode, app_base_dir,
@@ -143,6 +144,8 @@ def open_cover_browser(app, book):
             from PIL import Image
             from gui import make_tk_photo
             with Image.open(io.BytesIO(c.raw_bytes)) as raw_im:
+                if raw_im.width * raw_im.height > em.MAX_COVER_PIXELS:
+                    raise em.EpubError('Cover exceeds safe pixel limit')
                 raw_im.load()
                 im = raw_im.copy()
             im.thumbnail((420, 360))
@@ -177,6 +180,8 @@ def open_cover_browser(app, book):
             if c.raw_bytes:
                 try:
                     with Image.open(io.BytesIO(c.raw_bytes)) as raw_im:
+                        if raw_im.width * raw_im.height > em.MAX_COVER_PIXELS:
+                            raise em.EpubError('Cover exceeds safe pixel limit')
                         raw_im.load()
                         im = raw_im.copy()
                     im.thumbnail((56, 78))
@@ -506,6 +511,8 @@ def open_review_all_changes(app):
             if raw:
                 try:
                     with Image.open(io.BytesIO(raw)) as rim:
+                        if rim.width * rim.height > em.MAX_COVER_PIXELS:
+                            raise em.EpubError('Cover exceeds safe pixel limit')
                         rim.load()
                         im = rim.copy()
                     im.thumbnail((84, 118))
@@ -622,7 +629,7 @@ def open_review_all_changes(app):
         populate()
 
     bt = ttk.Frame(d)
-    bt.pack(fill='x', padx=8, pady=6)
+    bt.pack(side='bottom', fill='x', padx=8, pady=6, before=d.pack_slaves()[0])
     ttk.Button(bt, text='Revert Selected Field', command=revert_field).pack(side='left', padx=3)
     ttk.Button(bt, text='Revert Entire Book', command=revert_book).pack(side='left', padx=3)
     ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
@@ -667,7 +674,6 @@ def open_extended_batch_lookup(app):
     scope = tk.StringVar(value='selected' if len(app.tree.selection()) > 1 else 'all')
     fill_only = tk.BooleanVar(value=True)
     merge_genres = tk.BooleanVar(value=True)
-    skip_amb = tk.BooleanVar(value=app.settings.get('skip_ambiguous', True))
     req_ed_isbn = tk.BooleanVar(value=True)
     field_vars = {k: tk.BooleanVar(value=(k in ('tags', 'description', 'series', 'series_index', 'publisher', 'date', 'language', 'isbn')))
                   for k in ('tags', 'description', 'isbn', 'series', 'series_index', 'publisher', 'date', 'language', 'cover')}
@@ -682,7 +688,7 @@ def open_extended_batch_lookup(app):
     r2 = ttk.Frame(top); r2.pack(fill='x', padx=6, pady=2)
     ttk.Checkbutton(r2, text='Fill missing fields only', variable=fill_only).pack(side='left', padx=4)
     ttk.Checkbutton(r2, text='Merge genres', variable=merge_genres).pack(side='left', padx=4)
-    ttk.Checkbutton(r2, text='Skip ambiguous matches', variable=skip_amb).pack(side='left', padx=4)
+    ttk.Label(r2, text='Ambiguous matches are skipped').pack(side='left', padx=4)
     ttk.Checkbutton(r2, text='Require verified edition for ISBN', variable=req_ed_isbn).pack(side='left', padx=4)
 
     ff = ttk.LabelFrame(d, text='Fields to retrieve')
@@ -734,17 +740,29 @@ def open_extended_batch_lookup(app):
             pol['tags'] = 'merge'
         opts = dict(app.settings, auto_apply_metadata=True, require_manual_approval=False)
 
+        require_edition = req_ed_isbn.get()
+        inputs = {bk: (bk.snapshot, copy.deepcopy(bk.fields), copy.deepcopy(bk.info),
+                       bk.cover_new, bk.cover_path, app.cache.epoch) for bk in books}
+
         def worker():
             counts = {'matched': 0, 'updated': 0, 'ambiguous': 0, 'skipped': 0, 'errors': 0}
             for i, bk in enumerate(books, 1):
                 if cancel_ev.is_set() or app.closing.is_set():
                     break
+                revision, original, info, cover, cover_path, epoch = inputs[bk]
+                caps = getattr(bk, 'capabilities', documents.EPUB_CAPS)
+                fields = sel_fields & caps.writable_fields
+                if caps.supports_cover_replace and 'cover' in sel_fields:
+                    fields = fields | {'cover'}
+                if not fields:
+                    counts['skipped'] += 1
+                    continue
                 try:
                     res = app.provider.lookup(
-                        bk.fields['title'], list(bk.fields['authors']), extract_isbns(bk.fields, bk.info),
+                        original['title'], list(original['authors']), extract_isbns(original, info),
                         cancel_event=app._combined_cancel(cancel_ev), catalog=app.catalog,
-                        strategy=app.settings.get('lookup_strategy', 'preferred_fallback'),
-                        wanted_fields=sel_fields,
+                        strategy=opts.get('lookup_strategy', 'preferred_fallback'),
+                        wanted_fields=fields,
                     )
                 except LookupCancelled:
                     break
@@ -755,19 +773,19 @@ def open_extended_batch_lookup(app):
 
                 if res.status == 'ok' and res.record:
                     counts['matched'] += 1
-                    plan = plan_metadata_updates(bk.fields, res.record, app.catalog, policies=pol,
-                                                 options=opts, selected_fields=sel_fields)
-                    upd = dict(plan['auto'])
-                    if not req_ed_isbn.get() and 'isbn' in plan['suggest']:
+                    plan = plan_metadata_updates(original, res.record, app.catalog, policies=pol,
+                                                 options=opts, selected_fields=fields)
+                    upd = {k: v for k, v in plan['auto'].items() if k in fields and k in caps.writable_fields}
+                    if not require_edition and 'isbn' in fields and 'isbn' in plan['suggest']:
                         upd['isbn'] = plan['suggest']['isbn']['value']
                     cov_bytes = None
-                    if 'cover' in sel_fields and not (bk.cover_new or bk.cover_path) and res.record.cover_url:
+                    if 'cover' in fields and not (cover or cover_path) and res.record.cover_url:
                         try:
                             cov_bytes = download_cover(res.record.cover_url, cache=app.cache)[0]
                         except CoverError:
                             cov_bytes = None
                     if upd or cov_bytes:
-                        staged_updates[bk] = {'fields': upd, 'cover': cov_bytes, 'source': res.source}
+                        staged_updates[bk] = {'fields': upd, 'cover': cov_bytes, 'source': res.source, 'base': inputs[bk]}
                         counts['updated'] += 1
                         desc = ', '.join(list(upd.keys()) + (['cover'] if cov_bytes else []))
                         st_txt = f'Updated {len(upd) + (1 if cov_bytes else 0)} field(s)'
@@ -814,6 +832,11 @@ def open_extended_batch_lookup(app):
         if not staged_updates:
             return
         targets = list(staged_updates.keys())
+        for bk in targets:
+            now = (bk.snapshot, bk.fields, bk.info, bk.cover_new, bk.cover_path, app.cache.epoch)
+            if bk not in app.books.values() or now != staged_updates[bk]['base']:
+                messagebox.showwarning('Batch Lookup', 'Books or provider state changed. Run lookup again.', parent=d)
+                return
         before = app.history.snapshot(targets)
         for bk, data in staged_updates.items():
             st = app._sugg_state(bk)
@@ -829,7 +852,7 @@ def open_extended_batch_lookup(app):
                     pass
         app.history.push('Batch metadata lookup', before, app.history.snapshot(targets))
         app.refresh_all()
-        messagebox.showinfo('Batch Lookup', f'Staged updates for {len(targets)} book(s). Save to write EPUB files.', parent=d)
+        messagebox.showinfo('Batch Lookup', f'Staged updates for {len(targets)} book(s). Save to write files.', parent=d)
         d.destroy()
 
     start_btn.config(command=start)
@@ -1039,20 +1062,40 @@ def open_smart_batch_dialog(app):
             return
         cancel_ev.clear()
         before = app.history.snapshot(books)
+        revisions = [b.snapshot for b in books]
+        epoch = app.cache.epoch
+        drafts = [mutations.freeze(b) for b in books]
+        selected_steps = copy.deepcopy(steps)
+        settings = copy.deepcopy(app.settings)
         run_btn.config(state='disabled'); stop_btn.config(state='normal')
 
         def worker():
-            res = batch.run_workflow(books, steps, catalog=app.catalog, provider=app.provider,
-                                     settings=app.settings, cancel_event=app._combined_cancel(cancel_ev))
+            try:
+                res = batch.run_workflow(drafts, selected_steps, catalog=app.catalog, provider=app.provider,
+                                         settings=settings, cancel_event=app._combined_cancel(cancel_ev))
+            except Exception:
+                logging.getLogger(__name__).exception('Smart Batch preview failed')
+                res = None
+
             def done():
                 if not d.winfo_exists():
                     return
+                run_btn.config(state='normal'); stop_btn.config(state='disabled')
+                if res is None or cancel_ev.is_set() or app.closing.is_set():
+                    if res is None:
+                        messagebox.showwarning('Smart Batch', 'Workflow failed. No changes applied.', parent=d)
+                    return
+                if (epoch != app.cache.epoch or any(b not in app.books.values() for b in books)
+                        or revisions != [b.snapshot for b in books] or before != app.history.snapshot(books)):
+                    messagebox.showwarning('Smart Batch', 'Books or provider state changed. Run again.', parent=d)
+                    return
+                for book, draft in zip(books, drafts):
+                    book.fields, book.cover_new, book.strip = draft.fields, draft.cover_new, draft.strip
                 app.history.push('Smart Batch workflow', before, app.history.snapshot(books))
                 app.refresh_all()
                 lines = [f'{b.fields["title"] or b.path.name}: {"; ".join(ns) if ns else "no changes"}'
                          for b, ns in res['changes']]
                 log.config(state='normal'); log.delete('1.0', 'end'); log.insert('1.0', '\n'.join(lines)); log.config(state='disabled')
-                run_btn.config(state='normal'); stop_btn.config(state='disabled')
             app._post(done)
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1305,6 +1348,14 @@ def detect_epubcheck_jar(configured=''):
     return ''
 
 
+def _read_diagnostic(path, limit, *, truncate=False):
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit and not truncate:
+        raise ValueError('EPUBCheck report exceeds the size limit')
+    return raw[:limit].decode('utf-8', errors='replace')
+
+
 def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_event=None, proc_holder=None):
     """Run local W3C EPUBCheck read-only via explicit subprocess argument list (never shell=True).
 
@@ -1377,8 +1428,8 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
             if proc_holder is not None:
                 proc_holder['proc'] = None
 
-        stdout = stdout_p.read_bytes()[:4096].decode('utf-8', errors='replace') if stdout_p.is_file() else ''
-        stderr = stderr_p.read_bytes()[:4096].decode('utf-8', errors='replace') if stderr_p.is_file() else ''
+        stdout = _read_diagnostic(stdout_p, 4096, truncate=True) if stdout_p.is_file() else ''
+        stderr = _read_diagnostic(stderr_p, 4096, truncate=True) if stderr_p.is_file() else ''
 
         if not json_out.is_file():
             detail = (stderr or stdout or '').strip()[:500]
@@ -1388,7 +1439,7 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
                 'returncode': proc.returncode, 'counts': {}, 'diagnostics': [],
             }
         try:
-            data = json.loads(json_out.read_text('utf-8', errors='replace'))
+            data = json.loads(_read_diagnostic(json_out, 16 * 1024 * 1024))
         except Exception as e:
             return {'ok': False, 'passed': False, 'error': f'Could not parse EPUBCheck JSON output: {e}', 'counts': {}, 'diagnostics': []}
         if not isinstance(data, dict) or not isinstance(data.get('messages'), list):
@@ -1687,21 +1738,27 @@ def open_restore_backup(app, book=None):
             parent=d,
         ):
             return
+        result = None
         try:
-            pre = restore_backup(
-                b.path, info['path'],
+            result = restore_backup(
+                b.path, info['path'], expected=b.snapshot, return_result=True,
                 validator=lambda p: documents.validate_document(p, structural_only=True, format_hint=getattr(b, 'format_id', None)),
             )
+            pre = result.backup
             reloaded = documents.open_document(b.path)
             app.replace_loaded_book(b, reloaded)
             app.status_var.set(f'Restored backup {info["name"]}')
             msg = f'Restored "{info["name"]}" successfully.'
             if pre is not None:
                 msg += f'\n\nPrevious version preserved as:\n{pre.name}'
-            messagebox.showinfo('Backup Restored', msg, parent=d)
+            messagebox.showinfo('Backup Restored', msg + '\n' + result.warning, parent=d)
             d.destroy()
         except Exception as e:
-            messagebox.showerror('Restore Failed', f'Original file was not modified.\n\n{e}', parent=d)
+            if result is not None:
+                b.needs_reload = True
+                messagebox.showwarning('Backup restored', f'File replaced. Reload required. Previous version: {result.backup}\n{e}', parent=d)
+            else:
+                messagebox.showerror('Restore Failed', f'Restore did not complete.\n\n{e}', parent=d)
 
     bt = ttk.Frame(d)
     bt.pack(fill='x', padx=10, pady=8)
@@ -2216,15 +2273,15 @@ def open_content_cleanup(app):
             messagebox.showinfo('Content Cleanup', 'No items are checked for removal.', parent=d)
             return
         dirty_books = [bk.path.name for bk in by_book if bk.dirty]
-        warn_dirty = (
-            '\n\nWarning: the following book(s) have unsaved metadata edits in memory that will be discarded on reload '
-            'unless saved first:\n  • ' + '\n  • '.join(dirty_books[:10])
-        ) if dirty_books else ''
+        if dirty_books:
+            messagebox.showwarning('Resolve pending edits', 'Save or discard edits, then rescan before cleanup.\n' +
+                                   '\n'.join(dirty_books), parent=d)
+            return
         total_f = sum(len(v) for v in by_book.values())
         if not messagebox.askyesno(
             'Confirm Content Cleanup',
             f'Apply {total_f} cleanup change(s) across {len(by_book)} EPUB file(s)?\n\n'
-            'A backup (.bak) will be created before modifying each file, and each EPUB will be validated before atomic replacement.' + warn_dirty,
+            'A backup (.bak) will be created before modifying each file, and each EPUB will be validated before atomic replacement.',
             parent=d,
         ):
             return
@@ -2248,10 +2305,14 @@ def open_content_cleanup(app):
                         bk, scan_state['domains'], opts, approved_ids={f.finding_id for f in fnds},
                         backup=True, expected_config=exp_cfg,
                     )
-                    reloaded = documents.open_document(bk.path)
-                    app.replace_loaded_book(bk, reloaded)
+                    notice = res['commit'].warning
+                    if res['commit'].refreshed:
+                        try:
+                            app.replace_loaded_book(bk, bk)
+                        except Exception:
+                            notice += ' File saved. Reopen to update the interface.'
                     bak_name = res['backup_path'].name if res.get('backup_path') else 'none'
-                    ok_lines.append(f'{bk.path.name}: {res["applied"]} item(s) cleaned (backup: {bak_name})')
+                    ok_lines.append(f'{bk.path.name}: {res["applied"]} item(s) cleaned (backup: {bak_name}) {notice}')
                 except Exception as e:
                     logging.getLogger(__name__).exception('Content Cleanup apply failed for %s', bk.path.name)
                     fail_lines.append(f'{bk.path.name}: {e}')
@@ -2268,12 +2329,18 @@ def open_content_cleanup(app):
         (messagebox.showwarning if fail_lines else messagebox.showinfo)('Content Cleanup Summary', msg, parent=d)
         d.destroy()
 
-    bt = ttk.Frame(d); bt.pack(fill='x', padx=10, pady=8)
+    # Reserve the commit and close row before the expanding preview body.
+    actions = ttk.Frame(d)
+    actions.pack(side='bottom', fill='x', padx=10, pady=4, before=d.pack_slaves()[0])
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=4, after=actions)
     ttk.Button(bt, text='Scan (Preview Only)', command=do_scan).pack(side='left', padx=2)
     ttk.Button(bt, text='Select All', command=lambda: set_all_rows(True)).pack(side='left', padx=2)
     ttk.Button(bt, text='Deselect All', command=lambda: set_all_rows(False)).pack(side='left', padx=2)
     preview_btn = ttk.Button(bt, text='Preview Window…', command=preview_selected, state='disabled')
     preview_btn.pack(side='left', padx=(8, 2))
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=2, after=actions)
     ttk.Label(bt, text='Preview:').pack(side='left', padx=(8, 2))
     for mlbl, mval in (('Hover', 'hover'), ('Panel', 'panel'), ('Disabled', 'disabled')):
         ttk.Radiobutton(
@@ -2282,9 +2349,9 @@ def open_content_cleanup(app):
         ).pack(side='left', padx=2)
     err_btn = ttk.Button(bt, text='View Errors…', command=show_scan_errors, state='disabled')
     err_btn.pack(side='left', padx=(6, 2))
-    apply_btn = ttk.Button(bt, text='Apply Selected Cleanup…', command=do_apply, state='disabled')
+    apply_btn = ttk.Button(actions, text='Apply Selected Cleanup…', command=do_apply, state='disabled')
     apply_btn.pack(side='left', padx=(8, 2))
-    ttk.Button(bt, text='Close', command=_on_cleanup_close).pack(side='right')
+    ttk.Button(actions, text='Close', command=_on_cleanup_close).pack(side='right')
     d._cleanup_hooks = {
         'dom_var': dom_var, 'scope': scope, 'do_scan': do_scan, 'do_apply': do_apply,
         'toggle_row': toggle_row, 'set_all_rows': set_all_rows, 'tv': tv,
@@ -2525,6 +2592,8 @@ def open_about(app):
                 from PIL import Image
                 from gui import make_tk_photo
                 with Image.open(p) as raw_im:
+                    if raw_im.width * raw_im.height > em.MAX_COVER_PIXELS:
+                        raise em.EpubError('Cover exceeds safe pixel limit')
                     raw_im.load()
                     im = raw_im.copy()
                 im.thumbnail((72, 72))

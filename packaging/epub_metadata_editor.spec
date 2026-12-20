@@ -54,6 +54,10 @@ a = Analysis(
     excludes=['pytest', '_pytest', 'pip_audit', 'tkinterdnd2'],
     noarchive=False,
 )
+# Use the Linux system C++ runtime for Pillow's AVIF codec. A build-host
+# libstdc++ can require a newer glibc and shadow system desktop libraries.
+if sys.platform.startswith('linux'):
+    a.binaries = [entry for entry in a.binaries if Path(entry[0]).name != 'libstdc++.so.6']
 pyz = PYZ(a.pure)
 
 exe = EXE(

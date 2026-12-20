@@ -257,14 +257,14 @@ class LookupResult:
 
 # ---- ISBN validation & smart normalization
 def is_valid_isbn10(s):
-    if len(s) != 10 or not s[:9].isdigit() or (not s[9].isdigit() and s[9] != 'X'):
+    if not s.isascii() or len(s) != 10 or not s[:9].isdigit() or (not s[9].isdigit() and s[9] != 'X'):
         return False
     total = sum((10 - i) * (10 if c == 'X' else int(c)) for i, c in enumerate(s))
     return total % 11 == 0
 
 
 def is_valid_isbn13(s):
-    if len(s) != 13 or not s.isdigit() or not s.startswith(('978', '979')):
+    if not s.isascii() or len(s) != 13 or not s.isdigit() or not s.startswith(('978', '979')):
         return False
     total = sum((1 if i % 2 == 0 else 3) * int(c) for i, c in enumerate(s))
     return total % 10 == 0
@@ -492,10 +492,10 @@ def validate_and_inspect_cover(data, convert_webp=True):
     if not data or len(data) > MAX_COVER_BYTES:
         raise CoverError('Cover image is empty or exceeds size limit')
     from PIL import Image
-    prev_max = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = MAX_COVER_PIXELS
     try:
         with Image.open(io.BytesIO(data)) as im:
+            if im.width * im.height > MAX_COVER_PIXELS:
+                raise CoverError('Cover image exceeds safe pixel limit')
             im.verify()
         with Image.open(io.BytesIO(data)) as im:
             im.load()
@@ -522,8 +522,6 @@ def validate_and_inspect_cover(data, convert_webp=True):
         raise
     except Exception as e:
         raise CoverError(f'Invalid or corrupted image: {e}') from e
-    finally:
-        Image.MAX_IMAGE_PIXELS = prev_max
     return out_bytes, w, h, fmt, hashlib.sha256(out_bytes).hexdigest(), dh
 
 
@@ -545,6 +543,7 @@ def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True, 
         validate_cover_url(url)
     prov = provider or ('googlebooks' if _is_google_books_url(url) else '')
     if cache is not None:
+        epoch = cache.epoch
         cached = cache.get_cover(url)
         if cached:
             try:
@@ -578,7 +577,7 @@ def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True, 
         raise CoverError(f'Cover download failed: {redact_secrets(str(e))}') from e
     res = validate_and_inspect_cover(raw)
     if cache is not None:
-        cache.put_cover(url, res[0], provider=prov, headers=resp_headers)
+        cache.put_cover(url, res[0], provider=prov, headers=resp_headers, epoch=epoch)
     return res
 
 
@@ -614,6 +613,25 @@ def deduplicate_covers(covers, near_threshold=4):
 
 
 # ---- Base Provider
+class _SameOrigin(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        source, target = map(urllib.parse.urlsplit, (req.full_url, newurl))
+        if target.scheme != 'https' or target.netloc.lower() != source.netloc.lower():
+            raise urllib.error.URLError('Blocked cross-origin provider redirect')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _json_response(response):
+    limit = 8 * 1024 * 1024
+    data = bytearray()
+    while len(data) <= limit:
+        chunk = response.read(min(65536, limit + 1 - len(data)))
+        if not chunk:
+            return json.loads(data.decode('utf-8'))
+        data.extend(chunk)
+    raise ValueError('Provider response exceeds 8 MiB')
+
+
 class MetadataProvider:
     """Base interface for online metadata & cover providers."""
     provider_id = ''
@@ -629,7 +647,7 @@ class MetadataProvider:
             cache = MetadataCache()
         self.cache = cache
         self._lock = threading.Lock()
-        self._scope_lock = threading.Lock()
+        self._scope_lock = threading.RLock()
         self._scope_id = f'auth-{uuid.uuid4().hex[:12]}'
         self._last_req = 0.0
 
@@ -668,8 +686,12 @@ class MetadataProvider:
             self._last_req = time.monotonic()
 
     def _request_json(self, url, data=None, headers=None, cache_key=None, cache_kind='search',
-                      cancel_event=None, use_cache=True, force_refresh=False):
-        scope_before = self._cred_scope()
+                      cancel_event=None, use_cache=True, force_refresh=False, request_scope=None):
+        with self._scope_lock:
+            scope_before = request_scope or self._cred_scope()
+            epoch = self.cache.epoch if self.cache is not None else None
+            if scope_before != self._cred_scope():
+                use_cache = False
         ck = f'{cache_key or f"{self.provider_id}:{url}"}:{scope_before}'
         if use_cache and not force_refresh and self.cache is not None:
             hit = self.cache.get(ck)
@@ -682,11 +704,11 @@ class MetadataProvider:
         req = urllib.request.Request(url, data=data, headers=hdrs)
         resp_headers = {}
         try:
-            open_fn = self._opener or urllib.request.urlopen
+            open_fn = self._opener or urllib.request.build_opener(_SameOrigin()).open
             with open_fn(req, timeout=self.timeout) as resp:
                 if hasattr(resp, 'headers') and resp.headers is not None:
                     resp_headers = dict(resp.headers.items())
-                parsed = json.loads(resp.read().decode('utf-8'))
+                parsed = _json_response(resp)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 parsed = None
@@ -698,8 +720,9 @@ class MetadataProvider:
                 raise ProviderError(self._redact(f'{self.name}: HTTP {e.code}')) from e
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             raise ProviderError(self._redact(f'{self.name}: network error ({e})')) from e
-        if use_cache and parsed is not None and self.cache is not None and self._cred_scope() == scope_before:
-            self.cache.set(ck, self.provider_id, cache_kind, parsed, headers=resp_headers)
+        with self._scope_lock:
+            if use_cache and self.cache is not None and parsed is not None and self._cred_scope() == scope_before:
+                self.cache.set(ck, self.provider_id, cache_kind, parsed, headers=resp_headers, epoch=epoch)
         return parsed
 
     def _classify_http_error(self, code, body=''):
@@ -978,9 +1001,10 @@ class GoogleBooksProvider(MetadataProvider):
     @api_key.setter
     def api_key(self, value):
         new_val = (value or '').strip()
-        if new_val != self._api_key:
-            self._api_key = new_val
-            self.rotate_cred_scope()
+        with self._scope_lock:
+            if new_val != self._api_key:
+                self._api_key = new_val
+                self.rotate_cred_scope()
 
     def _secret_values(self):
         return (self.api_key,) if self.api_key else ()
@@ -993,16 +1017,16 @@ class GoogleBooksProvider(MetadataProvider):
         req = urllib.request.Request(url, headers={'User-Agent': self.UA, 'Accept': 'application/json'})
         try:
             self._throttle(cancel_event)
-            open_fn = self._opener or urllib.request.urlopen
+            open_fn = self._opener or urllib.request.build_opener(_SameOrigin()).open
             with open_fn(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
+                data = _json_response(resp)
             if isinstance(data, dict) and 'kind' in data:
                 return STATUS_OK, 'Google Books responded normally.'
             return STATUS_UNAVAILABLE, 'Unexpected response from Google Books.'
         except urllib.error.HTTPError as e:
             body = ''
             try:
-                body = e.read().decode('utf-8', 'replace')[:400]
+                body = e.read(400).decode('utf-8', 'replace')
             except Exception:
                 pass
             st, msg = self._classify_http_error(e.code, body)
@@ -1014,13 +1038,15 @@ class GoogleBooksProvider(MetadataProvider):
 
     def _search(self, q, max_results=6, cancel_event=None, force_refresh=False):
         params = {'q': q, 'maxResults': str(max_results)}
-        if self.api_key:
-            params['key'] = self.api_key
+        with self._scope_lock:
+            scope = self._cred_scope()
+            if self.api_key:
+                params['key'] = self.api_key
         url = f'{self.BASE}?{urllib.parse.urlencode(params)}'
         ck = f'gb:search:{_fold_text(q)}:{max_results}'
         try:
             # RAM-only session cache strictly gated by HTTP Cache-Control / Expires headers (Google APIs ToS §5(e))
-            data = self._request_json(url, cache_key=ck, cache_kind='search',
+            data = self._request_json(url, cache_key=ck, cache_kind='search', request_scope=scope,
                                       cancel_event=cancel_event, force_refresh=force_refresh)
         except ProviderError as e:
             if '429' in str(e) and not self.api_key:
@@ -1195,9 +1221,10 @@ class HardcoverProvider(MetadataProvider):
     @api_token.setter
     def api_token(self, value):
         new_val = (value or '').strip()
-        if new_val != self._api_token:
-            self._api_token = new_val
-            self.rotate_cred_scope()
+        with self._scope_lock:
+            if new_val != self._api_token:
+                self._api_token = new_val
+                self.rotate_cred_scope()
 
     def _secret_values(self):
         return (self.api_token,) if self.api_token else ()
@@ -1214,9 +1241,9 @@ class HardcoverProvider(MetadataProvider):
         )
         try:
             self._throttle(cancel_event)
-            open_fn = self._opener or urllib.request.urlopen
+            open_fn = self._opener or urllib.request.build_opener(_SameOrigin()).open
             with open_fn(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
+                data = _json_response(resp)
             if isinstance(data, dict) and data.get('errors'):
                 err = self._redact(str(data['errors'][0].get('message', 'GraphQL error')))
                 if 'auth' in err.lower() or 'token' in err.lower() or 'unauthor' in err.lower():
@@ -1228,7 +1255,7 @@ class HardcoverProvider(MetadataProvider):
         except urllib.error.HTTPError as e:
             ebody = ''
             try:
-                ebody = e.read().decode('utf-8', 'replace')[:400]
+                ebody = e.read(400).decode('utf-8', 'replace')
             except Exception:
                 pass
             st, msg = self._classify_http_error(e.code, ebody)
@@ -1237,14 +1264,17 @@ class HardcoverProvider(MetadataProvider):
             return STATUS_NETWORK, 'Could not reach Hardcover. Check your internet connection.'
 
     def _gql(self, query, variables, cache_key, cache_kind='search', cancel_event=None, force_refresh=False):
-        if not self.api_token:
-            raise ProviderError('Hardcover: API token required (configure in Settings)')
-        auth = self.api_token if self.api_token.lower().startswith('bearer ') else f'Bearer {self.api_token}'
+        with self._scope_lock:
+            token = self.api_token
+            scope = self._cred_scope()
+            if not token:
+                raise ProviderError('Hardcover: API token required (configure in Settings)')
+            auth = token if token.lower().startswith('bearer ') else f'Bearer {token}'
         body = json.dumps({'query': query, 'variables': variables}).encode('utf-8')
         data = self._request_json(
             self.ENDPOINT, data=body,
             headers={'Authorization': auth, 'Content-Type': 'application/json'},
-            cache_key=f'hc:{cache_key}', cache_kind=cache_kind,
+            cache_key=f'hc:{cache_key}', cache_kind=cache_kind, request_scope=scope,
             cancel_event=cancel_event, force_refresh=force_refresh,
         )
         if not isinstance(data, dict):
@@ -1598,12 +1628,14 @@ class ProviderManager:
             self.providers['openlibrary'].cache = self.cache
         if 'googlebooks' not in self.providers or getattr(self.providers['googlebooks'], 'api_key', None) != gb_key:
             if 'googlebooks' in self.providers and self.cache is not None:
+                self.providers['googlebooks'].rotate_cred_scope()
                 self.cache.clear_provider('googlebooks')
             self.providers['googlebooks'] = GoogleBooksProvider(api_key=gb_key, cache=self.cache)
         else:
             self.providers['googlebooks'].cache = self.cache
         if 'hardcover' not in self.providers or getattr(self.providers['hardcover'], 'api_token', None) != hc_tok:
             if 'hardcover' in self.providers and self.cache is not None:
+                self.providers['hardcover'].rotate_cred_scope()
                 self.cache.clear_provider('hardcover')
             self.providers['hardcover'] = HardcoverProvider(api_token=hc_tok, cache=self.cache)
         else:

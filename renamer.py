@@ -3,7 +3,8 @@ import ctypes, errno, os, re, sys, unicodedata, uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from epub_metadata import EpubError, ExternalChange
+from epub_metadata import EpubError, ExternalChange, list_backups
+import persistence as tx
 import documents
 
 TEMPLATE_PRESETS = [
@@ -190,6 +191,8 @@ def is_case_insensitive_dir(directory):
                     pass
     except OSError:
         result = (sys.platform == 'win32')
+    if len(_DIR_CI_CACHE) >= 256:
+        _DIR_CI_CACHE.pop(next(iter(_DIR_CI_CACHE)), None)
     _DIR_CI_CACHE[key] = bool(result)
     return bool(result)
 
@@ -361,31 +364,47 @@ def execute_renames(plans, ask_callback=None):
             failed.append((pl, f'Source file no longer exists: {old.name}'))
             continue
         try:
-            b._check_unchanged()
+            if old.resolve() != b.path or old.parent.resolve() != new.parent.resolve():
+                raise ExternalChange('Rename plan no longer matches the document')
+            ci = is_case_insensitive_dir(old.parent)
+            is_case_only = ci and old.name != new.name and _is_same_file(old, new)
+            with tx.directory_lock(old.parent):
+                b._check_unchanged()
+                if not is_case_only and os.path.lexists(new):
+                    raise FileExistsError(new)
+                # Retain original recovery copies. Publish verified aliases as
+                # independent files before switching the live document name.
+                if not is_case_only:
+                    if list_backups(new):
+                        raise EpubError('Target already has a backup history')
+                    for item in reversed(list_backups(old)):
+                        kind = '.pre-restore.bak' if item['name'][len(old.name):].startswith('.pre-restore.') else '.bak'
+                        tx.publish_backup(tx.Snapshot.read(item['path']), new, kind)
+                b._check_unchanged()
+                if is_case_only:
+                    mid = old.with_name(f'.rename-{uuid.uuid4().hex[:8]}.tmp')
+                    _atomic_rename_noreplace(old, mid)
+                    try:
+                        _atomic_rename_noreplace(mid, new)
+                    except OSError:
+                        try:
+                            _atomic_rename_noreplace(mid, old)
+                        except OSError:
+                            pass
+                        raise
+                else:
+                    _atomic_rename_noreplace(old, new)
+                b.path = new.resolve()
+                renamed.append((pl, f'{old.name} -> {new.name}'))
+                try:
+                    b.snapshot = tx.Snapshot.read(b.path)
+                    st = b.path.stat()
+                    b.sig = (st.st_mtime_ns, st.st_size)
+                except (OSError, EpubError):
+                    b.needs_reload = True
+                    renamed[-1] = (pl, f'Renamed to {new.name}. Reload required.')
         except ExternalChange as e:
             skipped.append((pl, str(e)))
-            continue
-
-        ci = is_case_insensitive_dir(old.parent)
-        is_case_only = ci and old.name != new.name and _is_same_file(old, new)
-        try:
-            if is_case_only:
-                mid = old.with_name(f'.rename-{uuid.uuid4().hex[:8]}.tmp')
-                _atomic_rename_noreplace(old, mid)
-                try:
-                    _atomic_rename_noreplace(mid, new)
-                except OSError:
-                    try:
-                        _atomic_rename_noreplace(mid, old)
-                    except OSError:
-                        pass
-                    raise
-            else:
-                _atomic_rename_noreplace(old, new)
-            st = new.stat()
-            b.path = new.resolve()
-            b.sig = (st.st_mtime_ns, st.st_size)
-            renamed.append((pl, f'{old.name} -> {new.name}'))
         except FileExistsError:
             skipped.append((pl, f'Target already exists (collision during rename): {new.name}'))
         except (OSError, EpubError) as e:

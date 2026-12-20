@@ -1,0 +1,4 @@
+# Optional independent PDF fixture and validator. Install in a QA venv only.
+# Keep separate from runtime and PyInstaller environments.
+pikepdf==10.18.5
+reportlab==4.4.10

@@ -13,6 +13,9 @@ from pathlib import Path
 
 from lxml import etree
 
+import mutations
+import persistence as tx
+
 from epub_metadata import (
     EpubError, ExternalChange, MAX_XML_BYTES, Opf, _open, _parse_xml_safe, _read_bounded, validate_epub,
 )
@@ -188,10 +191,10 @@ def _elem_tree_path(el):
     return '/'.join(parts) if parts else 'root'
 
 
-def _stable_finding_id(location, kind, target_path, sub_slot, before_text):
-    """Content- and structure-addressed finding ID invariant to options and other findings."""
-    sig_src = f'{location}|{kind}|{target_path}|{sub_slot}|{before_text}'
-    digest = hashlib.sha256(sig_src.encode('utf-8', errors='replace')).hexdigest()[:16]
+def _stable_finding_id(book, cfg, location, kind, target_path, sub_slot, before_text):
+    """Bind the operation and full input to the exact scan revision."""
+    sig_src = repr((book.snapshot, cfg, location, kind, target_path, sub_slot, before_text))
+    digest = hashlib.sha256(sig_src.encode('utf-8', errors='replace')).hexdigest()
     return f'{kind}:{digest}'
 
 
@@ -356,13 +359,23 @@ def _unwrap_anchor(a_el, keep_text=True, preserve_anchor_ids=None):
     parent.remove(a_el)
 
 
+def _protected_ids(root, entry_ref_ids):
+    # CSS, SMIL, SVG, scripts and external bookmarks can use targets that
+    # the link scanner cannot see. Protect every local target in both passes.
+    protected = set(entry_ref_ids or ())
+    for node in root.iter():
+        if isinstance(node.tag, str):
+            protected.update(_element_ids(node))
+    return protected
+
+
 def _discover_xhtml_plan(root, cfg: ScanConfig, book, entry_name, entry_ref_ids=None):
     """Pure read-only discovery pass: returns list of (CleanupFinding, plan_record).
 
     Every plan_record binds directly to the original lxml Element object so later mutations
     never shift or alias another finding's target.
     """
-    ref_ids = set(entry_ref_ids or ())
+    ref_ids = _protected_ids(root, entry_ref_ids)
     results = []
     seen_ids = set()
     file_sig = getattr(book, 'sig', None)
@@ -398,7 +411,7 @@ def _discover_xhtml_plan(root, cfg: ScanConfig, book, entry_name, entry_ref_ids=
                 continue
             tpath = _elem_tree_path(el)
             before_str = f'<a href="{href}">{inner}</a>'
-            fid = _stable_finding_id(entry_name, 'hyperlink', tpath, 'el', before_str)
+            fid = _stable_finding_id(book, cfg, entry_name, 'hyperlink', tpath, 'el', before_str)
             own_ref = bool(_element_ids(el) & ref_ids)
             if keep_this:
                 after_preview = inner + (' (anchor ID preserved)' if own_ref else '')
@@ -432,7 +445,7 @@ def _discover_xhtml_plan(root, cfg: ScanConfig, book, entry_name, entry_ref_ids=
             low = txt.casefold()
             if any(ph in low for ph in cfg.promo_phrases):
                 tpath = _elem_tree_path(el)
-                fid = _stable_finding_id(entry_name, 'promo_paragraph', tpath, 'el', txt[:180])
+                fid = _stable_finding_id(book, cfg, entry_name, 'promo_paragraph', tpath, 'el', txt)
                 fnd = CleanupFinding(
                     fid, book, entry_name, 'promo_paragraph',
                     before=txt[:180], after='(paragraph removed)',
@@ -464,7 +477,7 @@ def _discover_xhtml_plan(root, cfg: ScanConfig, book, entry_name, entry_ref_ids=
                 if hit:
                     tpath = _elem_tree_path(el)
                     before_str = val.strip()[:180]
-                    fid = _stable_finding_id(entry_name, 'plain_url', tpath, attr, before_str)
+                    fid = _stable_finding_id(book, cfg, entry_name, 'plain_url', tpath, attr, val)
                     fnd = CleanupFinding(
                         fid, book, entry_name, 'plain_url',
                         before=before_str, after=new_val.strip()[:180] or '(removed)',
@@ -483,7 +496,7 @@ def _apply_xhtml_plan(root, plan_items, allowed_ids, cfg: ScanConfig, entry_ref_
 
     Returns (applied_ids, modified_bool). Never mutates unapproved items or breaks referenced anchors.
     """
-    ref_ids = set(entry_ref_ids or ())
+    ref_ids = _protected_ids(root, entry_ref_ids)
     applied_ids = []
     modified = False
     touched_parents = []
@@ -523,6 +536,13 @@ def _apply_xhtml_plan(root, plan_items, allowed_ids, cfg: ScanConfig, entry_ref_
                 continue
             if _subtree_referenced_ids(el, ref_ids):
                 continue
+            # The tail belongs to the surrounding text, outside the approval.
+            if el.tail:
+                previous = el.getprevious()
+                if previous is None:
+                    par.text = (par.text or '') + el.tail
+                else:
+                    previous.tail = (previous.tail or '') + el.tail
             par.remove(el)
             touched_parents.append(par)
             applied_ids.append(fnd.finding_id)
@@ -576,7 +596,7 @@ def _discover_metadata_findings(book, cfg: ScanConfig):
             if hit_any:
                 loc = f'metadata:{k}'
                 before_s = '; '.join(val)[:180]
-                fid = _stable_finding_id(loc, 'metadata', k, 'field', before_s)
+                fid = _stable_finding_id(book, cfg, loc, 'metadata', k, 'field', repr(val))
                 out.append((
                     CleanupFinding(
                         fid, book, loc, 'metadata',
@@ -593,7 +613,7 @@ def _discover_metadata_findings(book, cfg: ScanConfig):
             if hit:
                 loc = f'metadata:{k}'
                 before_s = val[:180]
-                fid = _stable_finding_id(loc, 'metadata', k, 'field', before_s)
+                fid = _stable_finding_id(book, cfg, loc, 'metadata', k, 'field', repr(val))
                 out.append((
                     CleanupFinding(
                         fid, book, loc, 'metadata',
@@ -669,33 +689,38 @@ def apply_content_cleanup(book, raw_domains, options, approved_ids, backup=True,
     cfg = make_scan_config(raw_domains, options)
     if expected_config is not None and cfg != expected_config:
         raise EpubError('Cleanup options or domains changed since scanning; please rescan before applying.')
-    book._check_unchanged()
-
+    if book.dirty or book.needs_reload:
+        raise EpubError('Save or discard pending edits and reload before cleanup.')
+    plan = tx.Approval(book.snapshot, 'cleanup', (('ids', tuple(sorted(allowed))),))
+    draft = mutations.freeze(book)
+    validation = {}
     replacements = {}
     applied_ids = set()
     discovered_ids = set()
 
-    z, opf_name = _open(book.path)
-    tmp = None
-    bak_path = None
-    try:
+    def current():
+        if book.dirty or book.needs_reload or book.snapshot != plan.source:
+            raise EpubError('Book changed since cleanup approval. Please rescan.')
+
+    def write(tmp):
+        z, opf_name = _open(draft.path)
         with z:
             ref_map = _collect_internal_referenced_ids(z, opf_name)
             for entry in _content_xhtml_entries(z, opf_name):
                 raw = _read_bounded(z, entry, MAX_XML_BYTES)
                 root = _parse_xml_safe(raw)
-                plan = _discover_xhtml_plan(root, cfg, book, entry, entry_ref_ids=ref_map.get(entry))
-                discovered_ids.update(fnd.finding_id for fnd, _ in plan)
-                hit_ids, changed = _apply_xhtml_plan(root, plan, allowed, cfg, entry_ref_ids=ref_map.get(entry))
+                entry_plan = _discover_xhtml_plan(root, cfg, draft, entry, entry_ref_ids=ref_map.get(entry))
+                discovered_ids.update(fnd.finding_id for fnd, _ in entry_plan)
+                hit_ids, changed = _apply_xhtml_plan(root, entry_plan, allowed, cfg, entry_ref_ids=ref_map.get(entry))
                 if hit_ids and changed:
                     new_bytes = etree.tostring(root.getroottree(), xml_declaration=True, encoding='utf-8')
                     if new_bytes != raw:
                         replacements[entry] = new_bytes
                         applied_ids.update(hit_ids)
 
-            meta_plan = _discover_metadata_findings(book, cfg)
+            meta_plan = _discover_metadata_findings(draft, cfg)
             discovered_ids.update(fnd.finding_id for fnd, _ in meta_plan)
-            new_fields = copy.deepcopy(book.fields)
+            new_fields = copy.deepcopy(draft.fields)
             meta_changed = False
             for fnd, rec in meta_plan:
                 if fnd.finding_id in allowed:
@@ -711,24 +736,22 @@ def apply_content_cleanup(book, raw_domains, options, approved_ids, backup=True,
                     'Please rescan before applying.'
                 )
 
-            if meta_changed:
+            if applied_ids != allowed:
+                raise EpubError('Cleanup did not apply exactly the approved findings.')
+            if meta_changed or replacements:
                 opf = Opf(z.read(opf_name))
                 opf.read()
-                opf.write(new_fields, book.orig)
+                if meta_changed:
+                    opf.write(new_fields, draft.orig)
                 opf.touch()
                 replacements[opf_name] = opf.tobytes()
-
             if not replacements:
-                return {'applied': 0, 'backup_path': None, 'validation': validate_epub(book.path)}
-
-            fd, tmp_name = tempfile.mkstemp(prefix='.cleanup-', suffix='.tmp', dir=str(book.path.parent))
-            os.close(fd)
-            tmp = Path(tmp_name)
+                raise EpubError('No matching cleanup edits. Please rescan.')
             with zipfile.ZipFile(tmp, 'w') as zo:
                 if z.comment:
                     zo.comment = z.comment
                 mi = z.getinfo('mimetype')
-                zo.writestr(zipfile.ZipInfo('mimetype', mi.date_time), z.read('mimetype'), zipfile.ZIP_STORED)
+                zo.writestr(copy.copy(mi), z.read('mimetype'), zipfile.ZIP_STORED)
                 for zi in z.infolist():
                     if zi.filename == 'mimetype':
                         continue
@@ -741,29 +764,18 @@ def apply_content_cleanup(book, raw_domains, options, approved_ids, backup=True,
                         with z.open(zi, 'r') as src, zo.open(ni, 'w') as dst:
                             shutil.copyfileobj(src, dst, 65536)
 
-        val = validate_epub(tmp)
-        if not val['ok']:
-            raise EpubError('Cleaned EPUB failed validation: ' + '; '.join(val['errors']))
-        book._check_unchanged()
-        if backup:
-            b = book.path.with_name(book.path.name + '.bak')
-            n = 0
-            while b.exists():
-                n += 1
-                b = book.path.with_name(f'{book.path.name}.bak{n}')
-            shutil.copy2(book.path, b)
-            bak_path = b
-        shutil.copymode(book.path, tmp)
-        os.replace(tmp, book.path)
-        tmp = None
-    finally:
-        if tmp is not None and tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-    book.load()
-    return {'applied': len(applied_ids), 'backup_path': bak_path, 'validation': val}
+    def validate(tmp):
+        validation.update(validate_epub(tmp))
+        if not validation['ok']:
+            raise EpubError('Cleaned EPUB failed validation: ' + '; '.join(validation['errors']))
+        type(book)(tmp)
+        with zipfile.ZipFile(tmp) as z:
+            if any(z.read(name) != data for name, data in replacements.items()):
+                raise EpubError('Cleanup candidate differs from the approved changes')
+
+    result = mutations.apply(book, plan, write, validate, current, backup)
+    return {'applied': len(applied_ids), 'backup_path': result.backup,
+            'validation': validation, 'commit': result}
 
 
 def _safe_resolve_epub_resource(entry_name, rel_href, zip_names):

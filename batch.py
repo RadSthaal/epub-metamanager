@@ -240,16 +240,24 @@ def preview(books, rules):
 
 def apply(books, rules):
     """Stage rules in memory. Returns an undo snapshot."""
-    snap = [(b, copy.deepcopy(b.fields)) for b in books]
-    for b, changes, _ in preview(books, rules):
-        for k, (_, new) in changes.items():
-            b.fields[k] = new
-    return snap
+    snapshot = []
+    for book, changes, _ in preview(books, rules):
+        snapshot.append((book, copy.deepcopy(changes)))
+        for key, (_, new) in changes.items():
+            book.fields[key] = copy.deepcopy(new)
+    return snapshot
 
 
 def undo(snap):
-    for b, f in snap:
-        b.fields = f
+    """Apply the inverse only where the staged batch value is still present."""
+    conflicts = []
+    for book, changes in snap:
+        for key, (old, applied) in changes.items():
+            if book.fields[key] == applied:
+                book.fields[key] = copy.deepcopy(old)
+            else:
+                conflicts.append((book, key))
+    return conflicts
 
 
 # ---- presets
@@ -347,11 +355,18 @@ class HistoryStack:
         return [(b, copy.deepcopy(b.fields), b.cover_new, b.strip) for b in books]
 
     @staticmethod
-    def _restore(snap):
-        for b, fields, cover_new, strip in snap:
-            b.fields = copy.deepcopy(fields)
-            b.cover_new = cover_new
-            b.strip = strip
+    def _restore(target, expected):
+        """Replay a field only if its current value still matches our entry."""
+        for (book, fields, cover, strip), (owner, previous, prior_cover, prior_strip) in zip(target, expected):
+            if book is not owner:
+                raise ValueError('History document mismatch')
+            for key, value in fields.items():
+                if value != previous[key] and book.fields[key] == previous[key]:
+                    book.fields[key] = copy.deepcopy(value)
+            if book.cover_new == prior_cover:
+                book.cover_new = cover
+            if book.strip == prior_strip:
+                book.strip = strip
 
     def push(self, label, before_snap, after_snap):
         # Ignore no-op transactions
@@ -374,7 +389,7 @@ class HistoryStack:
         if not self._undo:
             return None
         label, before, after = self._undo.pop()
-        self._restore(before)
+        self._restore(before, after)
         self._redo.append((label, before, after))
         return label
 
@@ -382,7 +397,7 @@ class HistoryStack:
         if not self._redo:
             return None
         label, before, after = self._redo.pop()
-        self._restore(after)
+        self._restore(after, before)
         self._undo.append((label, before, after))
         return label
 
@@ -445,6 +460,8 @@ def detect_duplicates(books):
     # 4. Matching primary identifier
     by_pid = {}
     for b in books:
+        if getattr(b, 'format_id', '') == 'pdf':
+            continue  # PDF primary is display text, not an identifier
         pid = (b.info.get('primary') or '').strip()
         if pid:
             by_pid.setdefault(pid.casefold(), []).append(b)

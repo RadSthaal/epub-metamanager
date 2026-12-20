@@ -16,6 +16,7 @@ APP_ART="$("$ROOT/.venv/bin/python" -c 'import app_info; print(app_info.APP_ARTI
 APP_VER="$("$ROOT/.venv/bin/python" -c 'import app_info; print(app_info.APP_VERSION)')"
 
 "$ROOT/.venv/bin/python" -m PyInstaller --noconfirm --clean --workpath "$ROOT/build" --distpath "$ROOT/dist" "$ROOT/packaging/epub_metadata_editor.spec"
+"$ROOT/.venv/bin/python" "$ROOT/tools/check_linux_abi.py" "$ROOT/dist/$APP_NAME"
 "$ROOT/.venv/bin/python" "$ROOT/packaging/package_release.py" --platform Linux-x64
 
 # Assemble AppDir and build AppImage if appimagetool is available

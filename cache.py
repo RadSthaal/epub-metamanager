@@ -88,6 +88,9 @@ def compute_cache_ttl(headers, provider='', now=None, default_ttl=DEFAULT_SESSIO
                 return 0
             age = 0
 
+    date = _parse_http_date(hdrs.get('date'))
+    if date is not None:
+        age = max(age, int(max(0, now_ts - date)))
     cc = parse_cache_control(hdrs.get('cache-control', ''))
     if 'no-store' in cc or 'no-cache' in cc:
         return 0
@@ -95,7 +98,7 @@ def compute_cache_ttl(headers, provider='', now=None, default_ttl=DEFAULT_SESSIO
     # 1. Cache-Control: max-age takes precedence over Expires (RFC 9111 §5.2.2.1)
     if 'max-age' in cc:
         raw_ma = cc['max-age']
-        if isinstance(raw_ma, str) and raw_ma.isdigit():
+        if isinstance(raw_ma, str) and raw_ma.isascii() and raw_ma.isdigit() and len(raw_ma) <= 15:
             remaining = int(raw_ma) - age
             if remaining <= 0:
                 return 0
@@ -132,41 +135,42 @@ def migrate_legacy_persistent_cache(legacy_dir):
 
     # 1. Verify and remove obsolete metadata_cache.db only if it has no unrelated tables
     db_path = base / 'metadata_cache.db'
-    if db_path.is_file():
+    if db_path.is_file() and not db_path.is_symlink() and not base.is_symlink():
         can_remove = False
         try:
+            before = db_path.stat()
+            if any(Path(str(db_path) + ext).exists() for ext in ('-wal', '-shm', '-journal')):
+                res['skipped_unrelated'] = True
+                return res
             conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True, timeout=2.0)
             try:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                columns = {r[1] for r in conn.execute('PRAGMA table_info(entries)')}
             finally:
                 conn.close()
-            if tables.issubset(_KNOWN_LEGACY_TABLES):
+            if (tables.issubset(_KNOWN_LEGACY_TABLES) and 'entries' in tables
+                    and {'key', 'provider', 'kind', 'payload'} <= columns):
                 can_remove = True
             else:
                 res['skipped_unrelated'] = True
                 _LOG.warning('Skipped removing %s because it contains unexpected tables: %s', db_path.name, sorted(tables))
-        except sqlite3.DatabaseError:
-            # Corrupt legacy cache DB file with our exact legacy filename -> safe to remove
-            can_remove = True
-        except OSError as e:
-            res['errors'].append(str(e))
+        except (sqlite3.DatabaseError, OSError) as exc:
+            res['errors'].append(str(exc))
         if can_remove:
-            for side in (db_path, base / 'metadata_cache.db-wal', base / 'metadata_cache.db-shm',
-                         base / 'metadata_cache.db-journal', base / 'metadata_cache.db.corrupt'):
-                try:
-                    if side.is_file():
-                        side.unlink()
-                        if side == db_path:
-                            res['removed_db'] = True
-                except OSError as e:
-                    res['errors'].append(str(e))
+            try:
+                after = db_path.lstat()
+                if os.path.samestat(before, after) and before.st_mtime_ns == after.st_mtime_ns:
+                    db_path.unlink()
+                    res['removed_db'] = True
+            except OSError as exc:
+                res['errors'].append(str(exc))
 
     # 2. Remove only our obsolete *.img / *.tmp files inside legacy covers/ directory
     covers_dir = base / 'covers'
-    if covers_dir.is_dir():
+    if res['removed_db'] and covers_dir.is_dir() and not covers_dir.is_symlink():
         try:
             for p in list(covers_dir.iterdir()):
-                if p.is_file() and p.suffix.lower() in ('.img', '.tmp'):
+                if not p.is_symlink() and p.is_file() and p.suffix.lower() == '.img':
                     try:
                         p.unlink()
                         res['removed_covers'] += 1
@@ -192,11 +196,17 @@ class MetadataCache:
         self.max_meta_bytes = max(64 * 1024, int(max_meta_bytes))
         self.max_cover_bytes = max(1024 * 1024, int(max_cover_mb) * 1024 * 1024)
         self._lock = threading.RLock()
+        self._epoch = 0
         self._entries = OrderedDict()   # key -> dict(provider, kind, payload, size, expires_at)
         self._meta_bytes = 0
         self._covers = OrderedDict()    # url -> dict(data, provider, size, expires_at)
         self._cover_bytes = 0
         self.migration_result = migrate_legacy_persistent_cache(legacy_cache_dir) if legacy_cache_dir else None
+
+    @property
+    def epoch(self):
+        with self._lock:
+            return self._epoch
 
     def get(self, key, now=None):
         now_ts = time.time() if now is None else float(now)
@@ -210,7 +220,7 @@ class MetadataCache:
             self._entries.move_to_end(key)
             return item['payload']
 
-    def set(self, key, provider, kind, value, headers=None, ttl_seconds=None, now=None):
+    def set(self, key, provider, kind, value, headers=None, ttl_seconds=None, now=None, *, epoch=None):
         """Store a JSON-serializable response in RAM if permitted by HTTP cache headers / provider rules."""
         if value is None:
             return False
@@ -229,6 +239,8 @@ class MetadataCache:
         if raw_size > self.max_meta_bytes:
             return False
         with self._lock:
+            if epoch is not None and epoch != self._epoch:
+                return False
             self._purge_expired_locked(now_ts)
             if key in self._entries:
                 self._remove_entry_locked(key)
@@ -295,7 +307,7 @@ class MetadataCache:
             self._covers.move_to_end(url_key)
             return item['data']
 
-    def put_cover(self, url_key, data, provider='', headers=None, ttl_seconds=None, now=None):
+    def put_cover(self, url_key, data, provider='', headers=None, ttl_seconds=None, now=None, *, epoch=None):
         if not data or len(data) > self.max_cover_bytes:
             return False
         now_ts = time.time() if now is None else float(now)
@@ -308,6 +320,8 @@ class MetadataCache:
             return False
         sz = len(data)
         with self._lock:
+            if epoch is not None and epoch != self._epoch:
+                return False
             self._purge_expired_locked(now_ts)
             if url_key in self._covers:
                 self._remove_cover_locked(url_key)
@@ -327,6 +341,7 @@ class MetadataCache:
         """Remove all RAM-cached metadata and cover entries for a specific provider."""
         target = str(provider or '')
         with self._lock:
+            self._epoch += 1
             for k in [k for k, v in self._entries.items() if v.get('provider') == target]:
                 self._remove_entry_locked(k)
             for k in [k for k, v in self._covers.items() if v.get('provider') == target]:
@@ -334,6 +349,7 @@ class MetadataCache:
 
     def clear_all(self):
         with self._lock:
+            self._epoch += 1
             self._entries.clear()
             self._meta_bytes = 0
             self._covers.clear()

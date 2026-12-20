@@ -11,6 +11,8 @@ from pathlib import Path
 
 from lxml import etree
 
+import mutations
+
 from epub_metadata import (
     Book, EpubError, ExternalChange, KEYS, LISTS, MAX_ARCHIVE_ENTRIES, MAX_COVER_BYTES,
     MAX_ENTRY_BYTES as MAX_SINGLE_ENTRY, MAX_TOTAL_UNCOMPRESSED, MAX_XML_BYTES, _parse_xml_safe,
@@ -339,12 +341,22 @@ def _detect_pdf_signature(reader):
             if hasattr(fields, 'get_object'):
                 fields = fields.get_object()
             if isinstance(fields, list):
-                for ref in fields:
-                    fobj = ref.get_object() if hasattr(ref, 'get_object') else ref
-                    if isinstance(fobj, dict) and fobj.get('/FT') == '/Sig':
+                pending, seen = list(fields), set()
+                while pending:
+                    ref = pending.pop()
+                    obj = ref.get_object() if hasattr(ref, 'get_object') else ref
+                    if id(obj) in seen:
+                        continue
+                    seen.add(id(obj))
+                    if len(seen) > 10000 or not isinstance(obj, dict):
                         return True
+                    if obj.get('/FT') == '/Sig':
+                        return True
+                    children = obj.get('/Kids', [])
+                    pending.extend(children.get_object() if hasattr(children, 'get_object') else children)
     except Exception:
-        pass
+        # Uncertain signature state requires the same explicit consent.
+        return True
     return False
 
 
@@ -377,8 +389,9 @@ def _read_xmp_bytes(reader):
                 md = md.get_object()
             if hasattr(md, 'get_data'):
                 return md.get_data()
-    except Exception:
-        pass
+            raise EpubError('Unexpected PDF metadata object')
+    except Exception as exc:
+        raise EpubError('Cannot safely read PDF metadata') from exc
     return None
 
 
@@ -427,8 +440,13 @@ def _parse_xmp_fields(xmp_bytes):
         return out
 
     def _bag_or_text(ns, tag):
-        el = root.find(f'.//{{{ns}}}{tag}')
+        subjects = [d for d in root.findall(f'.//{{{RDF_NS}}}Description')
+                    if not d.get(f'{{{RDF_NS}}}about') and not d.get(f'{{{RDF_NS}}}nodeID')]
+        el = next((e for d in subjects for e in d.findall(f'{{{ns}}}{tag}')), None)
         if el is not None:
+            default = el.find('.//{'+RDF_NS+'}li[@{http://www.w3.org/XML/1998/namespace}lang="x-default"]')
+            if default is not None and default.text:
+                return [default.text.strip()]
             lis = [(''.join(li.itertext()).strip()) for li in el.findall(f'.//{{{RDF_NS}}}li')]
             lis = [x for x in lis if x]
             if lis:
@@ -436,7 +454,7 @@ def _parse_xmp_fields(xmp_bytes):
             t = ''.join(el.itertext()).strip()
             if t:
                 return [t]
-        for desc in root.findall(f'.//{{{RDF_NS}}}Description'):
+        for desc in subjects:
             attr_val = (desc.get(f'{{{ns}}}{tag}') or '').strip()
             if attr_val:
                 return [attr_val]
@@ -464,7 +482,7 @@ def _parse_xmp_fields(xmp_bytes):
     return out
 
 
-def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date_changed=True):
+def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date_changed=True, changed=None):
     """Update XMP XML namespace-aware while preserving unknown custom XMP namespaces and descriptions.
 
     Raises EpubError rather than silently discarding unparseable existing XMP metadata.
@@ -483,7 +501,8 @@ def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date
         if rdf is None:
             rdf = etree.SubElement(root, f'{{{RDF_NS}}}RDF', nsmap={'rdf': RDF_NS})
 
-    descs = list(rdf.findall(f'{{{RDF_NS}}}Description'))
+    descs = [node for node in rdf.findall(f'{{{RDF_NS}}}Description')
+             if not node.get(f'{{{RDF_NS}}}about') and not node.get(f'{{{RDF_NS}}}nodeID')]
     if descs:
         desc = descs[0]
     else:
@@ -503,6 +522,30 @@ def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date
                 del d.attrib[qname]
 
     def _set_alt(ns, tag, text):
+        name = f'{{{ns}}}{tag}'
+        lang = '{http://www.w3.org/XML/1998/namespace}lang'
+        existing = [el for node in descs for el in node.findall(name)]
+        if len(existing) > 1:
+            raise EpubError(f'Ambiguous XMP alternatives for {tag}')
+        if existing:
+            alt = existing[0].find(f'{{{RDF_NS}}}Alt')
+            if alt is not None:
+                defaults = [li for li in alt if li.get(lang) == 'x-default']
+                if len(defaults) > 1:
+                    raise EpubError(f'Duplicate x-default values for {tag}')
+                if not text and len(alt) > len(defaults):
+                    raise EpubError(f'Cannot clear multilingual {tag} without a language selection')
+                if text:
+                    if defaults:
+                        li = defaults[0]
+                    else:
+                        li = etree.Element(f'{{{RDF_NS}}}li')
+                        li.set(lang, 'x-default')
+                        alt.insert(0, li)
+                    if len(li):
+                        raise EpubError(f'Complex XMP value for {tag}')
+                    li.text = text
+                    return
         _clear_managed(ns, tag)
         if text:
             el = etree.SubElement(desc, f'{{{ns}}}{tag}')
@@ -512,6 +555,14 @@ def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date
             li.text = text
 
     def _set_seq_or_bag(ns, tag, container, items):
+        if tag in ('publisher', 'language'):
+            existing = [li for node in descs for li in node.findall(
+                f'{{{ns}}}{tag}/{{{RDF_NS}}}{container}/{{{RDF_NS}}}li')]
+            if len(existing) > 1:
+                if not items or len(existing[0]):
+                    raise EpubError(f'Cannot safely clear or replace complex XMP {tag}')
+                existing[0].text = items[0]
+                return
         _clear_managed(ns, tag)
         clean = [str(x).strip() for x in (items or []) if str(x).strip()]
         if clean:
@@ -527,15 +578,26 @@ def _update_xmp_packet(orig_xmp_bytes, fields, now_iso, date_cleared=False, date
             el = etree.SubElement(desc, f'{{{ns}}}{tag}')
             el.text = text
 
-    _set_alt(DC_NS, 'title', fields.get('title', ''))
-    _set_seq_or_bag(DC_NS, 'creator', 'Seq', fields.get('authors', []))
-    _set_alt(DC_NS, 'description', fields.get('description', ''))
-    _set_seq_or_bag(DC_NS, 'subject', 'Bag', fields.get('tags', []))
-    _set_seq_or_bag(DC_NS, 'publisher', 'Bag', [fields['publisher']] if fields.get('publisher') else [])
-    _set_seq_or_bag(DC_NS, 'language', 'Bag', [fields['language']] if fields.get('language') else [])
-    _set_alt(DC_NS, 'rights', fields.get('rights', ''))
-    _set_simple(PDF_NS, 'Keywords', ', '.join(fields.get('tags', [])))
-    _set_simple(PRISM_NS, 'isbn', fields.get('isbn', ''))
+    if changed is None:
+        changed = set(fields)
+    if 'title' in changed:
+        _set_alt(DC_NS, 'title', fields.get('title', ''))
+    if 'authors' in changed:
+        _set_seq_or_bag(DC_NS, 'creator', 'Seq', fields.get('authors', []))
+    if 'description' in changed:
+        _set_alt(DC_NS, 'description', fields.get('description', ''))
+    if 'tags' in changed:
+        _set_seq_or_bag(DC_NS, 'subject', 'Bag', fields.get('tags', []))
+    if 'publisher' in changed:
+        _set_seq_or_bag(DC_NS, 'publisher', 'Bag', [fields['publisher']] if fields.get('publisher') else [])
+    if 'language' in changed:
+        _set_seq_or_bag(DC_NS, 'language', 'Bag', [fields['language']] if fields.get('language') else [])
+    if 'rights' in changed:
+        _set_alt(DC_NS, 'rights', fields.get('rights', ''))
+    if 'tags' in changed:
+        _set_simple(PDF_NS, 'Keywords', ', '.join(fields.get('tags', [])))
+    if 'isbn' in changed:
+        _set_simple(PRISM_NS, 'isbn', fields.get('isbn', ''))
     if date_cleared:
         _clear_managed(XMP_NS, 'CreateDate')
         _clear_managed(DC_NS, 'date')
@@ -599,6 +661,7 @@ class PdfBook:
         self.path = Path(path).resolve()
         self.load()
 
+    @mutations.tracked_load
     def load(self):
         st = self.path.stat()
         if st.st_size > MAX_PDF_BYTES:
@@ -681,20 +744,19 @@ class PdfBook:
         raise EpubError('Cover replacement is not supported for PDF files (page 1 is document content).')
 
     def _check_unchanged(self):
-        try:
-            st = self.path.stat()
-        except OSError:
-            raise ExternalChange('File no longer accessible')
-        if (st.st_mtime_ns, st.st_size) != self.sig:
-            raise ExternalChange('File changed on disk since it was loaded')
+        self.snapshot.verify()
 
-    def save(self, backup=True, allow_signed=False):
-        """Write PDF Document Info + synchronized XMP metadata atomically while preserving pages/structure."""
-        if not self.dirty:
-            return False
-        if self.is_signed and not allow_signed:
+    def _verify_fields(self, reopened):
+        for key in PDF_WRITABLE:
+            if reopened.fields[key] != self.fields[key]:
+                raise EpubError(f'PDF round trip would change {key}. No file written.')
+
+    def save(self, backup=True, allow_signed=False, *, approved=None):
+        if self.dirty and self.is_signed and not allow_signed:
             raise EpubError('PDF is digitally signed; modifying metadata will invalidate its signature.')
-        self._check_unchanged()
+        return mutations.save(self, backup, approved)
+
+    def _write_candidate(self, tmp):
         PdfReader, PdfWriter = _require_pypdf()
         from pypdf.generic import DecodedStreamObject, NameObject, TextStringObject
 
@@ -702,86 +764,59 @@ class PdfBook:
         now_pdf = now.strftime('D:%Y%m%d%H%M%SZ')
         now_iso = now.strftime('%Y-%m-%dT%H:%M:%SZ')
 
-        tmp = None
-        try:
-            reader = PdfReader(str(self.path), strict=False)
-            if reader.is_encrypted:
-                raise EpubError('Encrypted or password-protected PDF; not supported')
-            orig_pages = len(reader.pages)
-            orig_xmp = _read_xmp_bytes(reader)
+        reader = PdfReader(str(self.path), strict=False)
+        if reader.is_encrypted:
+            raise EpubError('Encrypted or password-protected PDF; not supported')
+        orig_pages = len(reader.pages)
+        orig_xmp = _read_xmp_bytes(reader)
 
-            writer = PdfWriter(clone_from=reader)
-            # Preserve existing unknown Document Info keys while updating standard keys consistently
-            date_changed = (self.fields.get('date', '') != self.orig.get('date', ''))
-            date_cleared = date_changed and not str(self.fields.get('date') or '').strip()
-            new_meta = {}
-            for k, v in (reader.metadata or {}).items():
-                if isinstance(k, str) and v is not None:
-                    new_meta[k] = str(v)
-            new_meta['/Title'] = self.fields['title']
-            new_meta['/Author'] = ' & '.join(self.fields['authors'])
-            new_meta['/Subject'] = self.fields['description']
-            new_meta['/Keywords'] = ', '.join(self.fields['tags'])
-            if date_cleared:
-                new_meta.pop('/CreationDate', None)
-                info_ref = getattr(writer, '_info', None)
-                info_obj = info_ref.get_object() if hasattr(info_ref, 'get_object') else info_ref
-                if isinstance(info_obj, dict) and NameObject('/CreationDate') in info_obj:
-                    del info_obj[NameObject('/CreationDate')]
-            elif date_changed and self.fields['date']:
-                new_meta['/CreationDate'] = _to_pdf_date(self.fields['date'])
-            new_meta['/ModDate'] = now_pdf
-            writer.add_metadata(new_meta)
+        writer = PdfWriter(clone_from=reader)
+        # Preserve existing unknown Document Info keys while updating standard keys consistently
+        date_changed = (self.fields.get('date', '') != self.orig.get('date', ''))
+        date_cleared = date_changed and not str(self.fields.get('date') or '').strip()
+        changed = {k for k in PDF_WRITABLE if self.fields[k] != self.orig[k]}
+        # The cloned Info object retains custom types and unedited values.
+        new_meta = {}
+        for key, name, sep in (('title', '/Title', None), ('authors', '/Author', ' & '),
+                               ('description', '/Subject', None), ('tags', '/Keywords', ', ')):
+            if key in changed:
+                new_meta[name] = sep.join(self.fields[key]) if sep else self.fields[key]
+        if date_cleared:
+            new_meta.pop('/CreationDate', None)
+            info_ref = getattr(writer, '_info', None)
+            info_obj = info_ref.get_object() if hasattr(info_ref, 'get_object') else info_ref
+            if isinstance(info_obj, dict) and NameObject('/CreationDate') in info_obj:
+                del info_obj[NameObject('/CreationDate')]
+        elif date_changed and self.fields['date']:
+            new_meta['/CreationDate'] = _to_pdf_date(self.fields['date'])
+        new_meta['/ModDate'] = now_pdf
+        writer.add_metadata(new_meta)
 
-            # Synchronize catalog /Lang
-            if self.fields['language']:
-                writer._root_object[NameObject('/Lang')] = TextStringObject(self.fields['language'])
-            elif NameObject('/Lang') in writer._root_object:
-                del writer._root_object[NameObject('/Lang')]
+        # Synchronize catalog /Lang
+        if 'language' in changed and self.fields['language']:
+            writer._root_object[NameObject('/Lang')] = TextStringObject(self.fields['language'])
+        elif 'language' in changed and NameObject('/Lang') in writer._root_object:
+            del writer._root_object[NameObject('/Lang')]
 
-            # Synchronize XMP packet (preserving custom XMP namespaces; never silently discards corrupt XMP)
-            xmp_bytes = _update_xmp_packet(
-                orig_xmp, self.fields, now_iso, date_cleared=date_cleared, date_changed=date_changed
-            )
-            stream = DecodedStreamObject()
-            stream.set_data(xmp_bytes)
-            stream[NameObject('/Type')] = NameObject('/Metadata')
-            stream[NameObject('/Subtype')] = NameObject('/XML')
-            writer._root_object[NameObject('/Metadata')] = writer._add_object(stream)
+        # Synchronize XMP packet (preserving custom XMP namespaces; never silently discards corrupt XMP)
+        xmp_bytes = _update_xmp_packet(
+            orig_xmp, self.fields, now_iso, changed=changed, date_cleared=date_cleared, date_changed=date_changed
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(xmp_bytes)
+        stream[NameObject('/Type')] = NameObject('/Metadata')
+        stream[NameObject('/Subtype')] = NameObject('/XML')
+        writer._root_object[NameObject('/Metadata')] = writer._add_object(stream)
 
-            fd, tmp_name = tempfile.mkstemp(prefix='.pdfedit-', suffix='.tmp', dir=str(self.path.parent))
-            os.close(fd)
-            tmp = Path(tmp_name)
-            with open(tmp, 'wb') as f:
-                writer.write(f)
+        with open(tmp, 'wb') as f:
+            writer.write(f)
 
-            # Verify written PDF preserves page count and parses cleanly
-            verify_reader = PdfReader(str(tmp), strict=False)
-            if len(verify_reader.pages) != orig_pages:
-                raise EpubError('PDF verification failed: page count changed; original file untouched')
-
-            self._check_unchanged()
-            if backup:
-                b = self.path.with_name(self.path.name + '.bak')
-                n = 0
-                while b.exists():
-                    n += 1
-                    b = self.path.with_name(f'{self.path.name}.bak{n}')
-                shutil.copy2(self.path, b)
-            shutil.copymode(self.path, tmp)
-            os.replace(tmp, self.path)
-            tmp = None
-        finally:
-            if tmp is not None and tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        self.load()
-        return True
+        # Verify written PDF preserves page count and parses cleanly
+        verify_reader = PdfReader(str(tmp), strict=False)
+        if len(verify_reader.pages) != orig_pages:
+            raise EpubError('PDF verification failed: page count changed; original file untouched')
 
 
-# ---- FB2 & FB2.ZIP Support
 def _xml_ln(el):
     return etree.QName(el).localname.lower() if isinstance(el.tag, str) else ''
 
@@ -790,7 +825,7 @@ def _child(parent, local_name):
     if parent is None:
         return None
     for c in parent:
-        if _xml_ln(c) == local_name:
+        if c.tag == _tag_in_ns(parent, local_name):
             return c
     return None
 
@@ -798,7 +833,7 @@ def _child(parent, local_name):
 def _children(parent, local_name):
     if parent is None:
         return []
-    return [c for c in parent if _xml_ln(c) == local_name]
+    return [c for c in parent if c.tag == _tag_in_ns(parent, local_name)]
 
 
 def _tag_in_ns(parent, local_name):
@@ -868,6 +903,8 @@ def _fb2_make_person(parent, tag_name, full_name):
     s = str(full_name or '').strip()
     if ',' in s and s.count(',') == 1:
         last, first = [x.strip() for x in s.split(',', 1)]
+        if not (first and last):
+            raise EpubError('Enter a complete last, first name or a single nickname.')
         if first:
             etree.SubElement(el, _tag_in_ns(el, 'first-name')).text = first
         if last:
@@ -875,7 +912,7 @@ def _fb2_make_person(parent, tag_name, full_name):
     else:
         toks = s.split()
         if len(toks) == 1:
-            etree.SubElement(el, _tag_in_ns(el, 'last-name')).text = toks[0]
+            etree.SubElement(el, _tag_in_ns(el, 'nickname')).text = toks[0]
         elif len(toks) == 2:
             etree.SubElement(el, _tag_in_ns(el, 'first-name')).text = toks[0]
             etree.SubElement(el, _tag_in_ns(el, 'last-name')).text = toks[1]
@@ -909,27 +946,36 @@ _FB2_PUBLISH_INFO_ORDER = (
 _FB2_DESC_ORDER = (
     'title-info', 'src-title-info', 'document-info', 'publish-info', 'custom-info', 'output',
 )
-_FB2_VALID_GENRES = frozenset({
-    'sf_history', 'sf_action', 'sf_epic', 'sf_heroic', 'sf_detective', 'sf_cyberpunk',
-    'sf_space', 'sf_social', 'sf_horror', 'sf_humor', 'sf_fantasy', 'sf',
-    'det_classic', 'det_police', 'det_action', 'det_irony', 'det_history', 'det_espionage',
-    'det_crime', 'det_political', 'det_maniac', 'det_hard', 'thriller', 'detective',
-    'prose_classic', 'prose_history', 'prose_contemporary', 'prose_counter', 'prose_rus_classic',
-    'prose_su_classics', 'love_contemporary', 'love_history', 'love_detective', 'love_short',
-    'love_erotica', 'adv_western', 'adv_history', 'adv_indian', 'adv_maritime', 'adv_geo',
-    'adv_animal', 'adventure', 'child_tale', 'child_verse', 'child_prose', 'child_sf',
-    'child_det', 'child_adv', 'child_education', 'children', 'poetry', 'dramaturgy',
-    'antique_ant', 'antique_european', 'antique_russian', 'antique_east', 'antique_myths', 'antique',
-    'sci_history', 'sci_psychology', 'sci_culture', 'sci_religion', 'sci_philosophy', 'sci_politics',
-    'sci_business', 'sci_juris', 'sci_linguistic', 'sci_medicine', 'sci_phys', 'sci_math',
-    'sci_chem', 'sci_biology', 'sci_tech', 'science', 'comp_www', 'comp_programming',
-    'comp_hard', 'comp_soft', 'comp_db', 'comp_osnet', 'computers', 'ref_encyc', 'ref_dict',
-    'ref_ref', 'ref_guide', 'reference', 'nonf_biography', 'nonf_publicism', 'nonf_criticism',
-    'nonfiction', 'design', 'religion_rel', 'religion_esoterics', 'religion_self', 'religion',
-    'humor_anecdote', 'humor_prose', 'humor_verse', 'humor', 'home_cooking', 'home_pets',
-    'home_crafts', 'home_entertain', 'home_health', 'home_garden', 'home_diy', 'home_sport',
-    'home_sex', 'home', 'other',
-})
+# FictionBookGenres.xsd, gribuser/fb2 4d3740e. See THIRD_PARTY_NOTICES.md.
+_FB2_VALID_GENRES = frozenset("""
+accounting adv_animal adv_geo adv_history adv_maritime adv_western adventure antique
+antique_ant antique_east antique_european antique_myths antique_russian aphorism_quote
+architecture_book auto_regulations banking beginning_authors child_adv child_det
+child_education child_prose child_sf child_tale child_verse children cinema_theatre
+city_fantasy comp_db comp_hard comp_osnet comp_programming comp_soft comp_www computers design
+det_action det_classic det_crime det_espionage det_hard det_history det_irony det_police
+det_political detective dragon_fantasy dramaturgy economics essays fantasy_fight
+foreign_action foreign_adventure foreign_antique foreign_business foreign_children
+foreign_comp foreign_contemporary foreign_contemporary_lit foreign_desc foreign_detective
+foreign_dramaturgy foreign_edu foreign_fantasy foreign_home foreign_humor foreign_language
+foreign_love foreign_novel foreign_other foreign_poetry foreign_prose foreign_psychology
+foreign_publicism foreign_religion foreign_sf geo_guides geography_book global_economy
+historical_fantasy home home_cooking home_crafts home_diy home_entertain home_garden
+home_health home_pets home_sex home_sport humor humor_anecdote humor_fantasy humor_prose
+humor_verse industries job_hunting literature_18 literature_19 literature_20 love_contemporary
+love_detective love_erotica love_fantasy love_history love_sf love_short magician_book
+management marketing military_special music_dancing narrative newspapers nonf_biography
+nonf_criticism nonf_publicism nonfiction org_behavior paper_work pedagogy_book periodic
+personal_finance poetry popadanec popular_business prose_classic prose_counter prose_history
+prose_military prose_rus_classic prose_su_classics psy_alassic psy_childs psy_generic
+psy_personal psy_sex_and_family psy_social psy_theraphy real_estate ref_dict ref_encyc
+ref_guide ref_ref reference religion religion_esoterics religion_rel religion_self
+russian_contemporary russian_fantasy sci_biology sci_chem sci_culture sci_history sci_juris
+sci_linguistic sci_math sci_medicine sci_philosophy sci_phys sci_politics sci_religion
+sci_tech science sf sf_action sf_cyberpunk sf_detective sf_fantasy sf_heroic sf_history
+sf_horror sf_humor sf_social sf_space short_story sketch small_business sociology_book stock
+thriller unrecognised upbringing_book vampire_book visual_arts
+""".split())
 _FB2_LABEL_TO_CODE = {
     'science fiction': 'sf', 'sci-fi': 'sf', 'scifi': 'sf', 'space opera': 'sf_space',
     'fantasy': 'sf_fantasy', 'epic fantasy': 'sf_epic', 'heroic fantasy': 'sf_heroic',
@@ -986,9 +1032,11 @@ def _map_fb2_genres_and_keywords(tags):
         low = s.casefold()
         if low in _FB2_VALID_GENRES:
             code = low
-        elif low in _FB2_LABEL_TO_CODE:
+        elif _FB2_LABEL_TO_CODE.get(low) in _FB2_VALID_GENRES:
             code = _FB2_LABEL_TO_CODE[low]
         else:
+            if ',' in s:
+                raise EpubError('A FictionBook keyword cannot contain a comma.')
             if low not in seen_custom:
                 seen_custom.add(low)
                 custom.append(s)
@@ -997,7 +1045,7 @@ def _map_fb2_genres_and_keywords(tags):
             seen_codes.add(code)
             codes.append(code)
     if not codes:
-        codes = ['other']
+        raise EpubError('Select at least one FictionBook genre code alongside custom keywords.')
     return codes, custom
 
 
@@ -1175,6 +1223,7 @@ class Fb2Book:
         self.path = Path(path).resolve()
         self.load()
 
+    @mutations.tracked_load
     def load(self):
         st = self.path.stat()
         if st.st_size > MAX_FB2_BYTES:
@@ -1234,7 +1283,7 @@ class Fb2Book:
         ann = _child(ti, 'annotation')
         if ann is not None:
             f['description'] = '\n\n'.join(
-                ' '.join(''.join(p.itertext()).split()) for p in ann if ''.join(p.itertext()).strip()
+                ''.join(p.itertext()).strip() for p in ann if ''.join(p.itertext()).strip()
             ) or ' '.join(''.join(ann.itertext()).split())
         seq = _child(ti, 'sequence')
         if seq is not None:
@@ -1312,17 +1361,29 @@ class Fb2Book:
         self.cover_new = prepared
 
     def _check_unchanged(self):
-        try:
-            st = self.path.stat()
-        except OSError:
-            raise ExternalChange('File no longer accessible')
-        if (st.st_mtime_ns, st.st_size) != self.sig:
-            raise ExternalChange('File changed on disk since it was loaded')
+        self.snapshot.verify()
 
-    def save(self, backup=True):
-        if not self.dirty:
-            return False
-        self._check_unchanged()
+    def _verify_fields(self, reopened):
+        for key in FB2_WRITABLE:
+            expected = self.fields[key]
+            if expected != self.orig[key]:
+                if key == 'tags':
+                    codes, keywords = _map_fb2_genres_and_keywords(expected)
+                    expected = codes + keywords
+                elif key in ('authors', 'translators'):
+                    expected = [' '.join(reversed([p.strip() for p in v.split(',')]))
+                                if v.count(',') == 1 else v.strip() for v in expected]
+                elif key == 'date':
+                    expected = '-'.join(x for x in _validate_calendar_date(expected) if x)
+                else:
+                    expected = expected.strip()
+            if reopened.fields[key] != expected:
+                raise EpubError(f'FictionBook round trip would change {key}. No file written.')
+
+    def save(self, backup=True, *, approved=None):
+        return mutations.save(self, backup, approved)
+
+    def _write_candidate(self, tmp):
         ch = {k for k in FB2_WRITABLE if self.fields[k] != self.orig[k]}
 
         # Format-aware validation BEFORE mutating XML
@@ -1330,7 +1391,14 @@ class Fb2Book:
             raise EpubError('FictionBook <book-title> is required and cannot be empty.')
         if 'language' in ch and not self.fields['language'].strip():
             raise EpubError('FictionBook <lang> is required and cannot be empty.')
-        if 'series_index' in ch and self.fields['series_index'].strip():
+        if 'authors' in ch and not self.fields['authors']:
+            raise EpubError('FictionBook requires at least one author.')
+        for key in ('authors', 'translators'):
+            if key in ch and any(not name.strip() for name in self.fields[key]):
+                raise EpubError('FictionBook names cannot be empty.')
+        if ch & {'series', 'series_index'} and self.fields['series_index'].strip():
+            if not self.fields['series'].strip():
+                raise EpubError('Enter a series name before setting its position.')
             if not re.fullmatch(r'-?\d+', self.fields['series_index'].strip()):
                 raise EpubError(f'FictionBook <sequence number="..."> must be an integer, got {self.fields["series_index"]!r}')
         parsed_date = None
@@ -1360,7 +1428,7 @@ class Fb2Book:
                     el = etree.Element(_tag_in_ns(ti, 'author'))
                     _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
                     # Populate person sub-elements directly
-                    tmp_p = etree.Element('tmp')
+                    tmp_p = etree.Element(_tag_in_ns(ti, 'tmp'))
                     built = _fb2_make_person(tmp_p, 'author', name)
                     for sub in list(built):
                         el.append(sub)
@@ -1377,16 +1445,17 @@ class Fb2Book:
                 else:
                     el = etree.Element(_tag_in_ns(ti, 'translator'))
                     _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
-                    tmp_p = etree.Element('tmp')
+                    tmp_p = etree.Element(_tag_in_ns(ti, 'tmp'))
                     built = _fb2_make_person(tmp_p, 'translator', name)
                     for sub in list(built):
                         el.append(sub)
         if 'tags' in ch:
             codes, custom_kw = _map_fb2_genres_and_keywords(self.fields['tags'])
+            existing = {(g.text or '').strip(): g for g in _children(ti, 'genre')}
             for old in _children(ti, 'genre'):
                 ti.remove(old)
             for code in codes:
-                g_el = etree.Element(_tag_in_ns(ti, 'genre'))
+                g_el = existing[code] if code in existing else etree.Element(_tag_in_ns(ti, 'genre'))
                 g_el.text = code
                 _insert_in_schema_order(ti, g_el, _FB2_TITLE_INFO_ORDER)
             kw_el = _child(ti, 'keywords')
@@ -1483,45 +1552,25 @@ class Fb2Book:
             new_xml = etree.tostring(root.getroottree(), xml_declaration=True, encoding=out_enc)
         except (LookupError, UnicodeEncodeError):
             new_xml = etree.tostring(root.getroottree(), xml_declaration=True, encoding='utf-8')
-        tmp = None
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix='.fb2edit-', suffix='.tmp', dir=str(self.path.parent))
-            os.close(fd)
-            tmp = Path(tmp_name)
-            _fb2_container_write(self.path, tmp, new_xml, self.container_kind, self.fb2_entry)
-            val = validate_fb2(tmp)
-            if not val['ok']:
-                raise EpubError('FB2 save verification failed: ' + '; '.join(val['errors']))
-            # Post-save round-trip verification of edited fields & cover reference
-            chk_raw, _ = _fb2_container_read(tmp, self.container_kind)
-            chk_root = _parse_xml_safe(chk_raw)
-            chk_ti = _child(_child(chk_root, 'description'), 'title-info')
-            if 'title' in ch and ((_child(chk_ti, 'book-title').text or '').strip() != self.fields['title'].strip()):
-                raise EpubError('FB2 save verification failed: reloaded title mismatch')
-            if new_cover_id is not None:
-                if _fb2_cover_href(chk_ti) != new_cover_id:
-                    raise EpubError('FB2 save verification failed: cover reference mismatch')
-                cov_bin = next((b for b in _children(chk_root, 'binary') if (b.get('id') or '').strip() == new_cover_id), None)
-                if cov_bin is None or base64.b64decode((cov_bin.text or '').strip()) != self.cover_new:
-                    raise EpubError('FB2 save verification failed: cover binary mismatch')
-            self._check_unchanged()
-            if backup:
-                b, n = self.path.with_name(self.path.name + '.bak'), 0
-                while b.exists():
-                    n += 1
-                    b = self.path.with_name(f'{self.path.name}.bak{n}')
-                shutil.copy2(self.path, b)
-            shutil.copymode(self.path, tmp)
-            os.replace(tmp, self.path)
-            tmp = None
-        finally:
-            if tmp is not None and tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        self.load()
-        return True
+        _fb2_container_write(self.path, tmp, new_xml, self.container_kind, self.fb2_entry)
+        val = validate_fb2(tmp)
+        if not val['ok']:
+            raise EpubError('FB2 save verification failed: ' + '; '.join(val['errors']))
+        # Post-save round-trip verification of edited fields & cover reference
+        chk_raw, _ = _fb2_container_read(tmp, self.container_kind)
+        if chk_raw != new_xml:
+            raise EpubError('FictionBook candidate XML differs from approved content')
+        chk_root = _parse_xml_safe(chk_raw)
+        chk_ti = _child(_child(chk_root, 'description'), 'title-info')
+        if 'title' in ch and ((_child(chk_ti, 'book-title').text or '').strip() != self.fields['title'].strip()):
+            raise EpubError('FB2 save verification failed: reloaded title mismatch')
+        if new_cover_id is not None:
+            if _fb2_cover_href(chk_ti) != new_cover_id:
+                raise EpubError('FB2 save verification failed: cover reference mismatch')
+            cov_bin = next((b for b in _children(chk_root, 'binary') if (b.get('id') or '').strip() == new_cover_id), None)
+            if cov_bin is None or base64.b64decode((cov_bin.text or '').strip()) != self.cover_new:
+                raise EpubError('FB2 save verification failed: cover binary mismatch')
+
 
 
 # ---- Shared ComicInfo.xml Metadata + CBZ (ZIP) / CBT (TAR) Container Support
@@ -1571,7 +1620,7 @@ def _parse_comicinfo_xml(ci_raw):
         raise EpubError('ComicInfo.xml root element is not <ComicInfo>')
 
     def _gt(name):
-        el = _child(root, name.lower())
+        el = _child(root, name)
         return (el.text or '').strip() if el is not None else ''
 
     f['title'] = _gt('Title')
@@ -1604,7 +1653,8 @@ def _build_comicinfo_xml(orig_raw, fields, orig_fields):
 
     # Strict format-aware validation BEFORE serializing
     if 'format' in ch and fields['format'].strip():
-        if not re.fullmatch(r'-?\d+', fields['format'].strip()):
+        value = fields['format'].strip()
+        if not re.fullmatch(r'-?[0-9]{1,10}', value) or not -(2**31) <= int(value) < 2**31:
             raise EpubError(
                 f'ComicInfo Volume must be a whole integer (e.g. 1, 2024), got {fields["format"]!r}'
             )
@@ -1621,7 +1671,7 @@ def _build_comicinfo_xml(orig_raw, fields, orig_fields):
         parsed_date = _validate_calendar_date(fields['date'])
 
     def _set_el(tag_name, val):
-        el = _child(root, tag_name.lower())
+        el = _child(root, tag_name)
         v = str(val or '').strip()
         if v:
             if el is None:
@@ -1724,6 +1774,7 @@ class _ComicBookBase:
     def _validate_file(self, path):
         raise NotImplementedError
 
+    @mutations.tracked_load
     def load(self):
         st = self.path.stat()
         self._pages, self._ci_name, self._ci_raw = self._read_container(self.path)
@@ -1762,67 +1813,41 @@ class _ComicBookBase:
         raise EpubError(f'{self.format_label} cover replacement is disabled to preserve original comic pages.')
 
     def _check_unchanged(self):
-        try:
-            st = self.path.stat()
-        except OSError:
-            raise ExternalChange('File no longer accessible')
-        if (st.st_mtime_ns, st.st_size) != self.sig:
-            raise ExternalChange('File changed on disk since it was loaded')
+        self.snapshot.verify()
 
-    def save(self, backup=True):
-        if not self.dirty:
-            return False
-        self._check_unchanged()
+    def save(self, backup=True, *, approved=None):
+        return mutations.save(self, backup, approved)
+
+    def _write_candidate(self, tmp):
         ch = {k for k in CBZ_WRITABLE if self.fields[k] != self.orig[k]}
         new_xml = _build_comicinfo_xml(self._ci_raw, self.fields, self.orig)
         ci_target = self._ci_name or 'ComicInfo.xml'
-        tmp = None
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix=f'.{self.format_id}edit-', suffix='.tmp', dir=str(self.path.parent))
-            os.close(fd)
-            tmp = Path(tmp_name)
-            self._write_container(tmp, ci_target, new_xml)
-            val = self._validate_file(tmp)
-            if not val['ok']:
-                raise EpubError(f'{self.format_label} save verification failed: ' + '; '.join(val['errors']))
-            # Post-save round-trip verification of edited metadata and page order
-            chk_pages, _, chk_ci_raw = self._read_container(tmp)
-            if chk_pages != self._pages:
-                raise EpubError(f'{self.format_label} save verification failed: comic page list/order changed')
-            chk_fields = _parse_comicinfo_xml(chk_ci_raw)
-            for k in ch:
-                exp = self.fields[k]
-                got = chk_fields[k]
-                if isinstance(exp, list):
-                    exp_norm = [str(x).strip() for x in exp if str(x).strip()]
-                    if got != exp_norm:
-                        raise EpubError(f'{self.format_label} save verification failed for "{k}": expected {exp_norm!r}, got {got!r}')
+        self._write_container(tmp, ci_target, new_xml)
+        val = self._validate_file(tmp)
+        if not val['ok']:
+            raise EpubError(f'{self.format_label} save verification failed: ' + '; '.join(val['errors']))
+        # Post-save round-trip verification of edited metadata and page order
+        chk_pages, _, chk_ci_raw = self._read_container(tmp)
+        if chk_pages != self._pages:
+            raise EpubError(f'{self.format_label} save verification failed: comic page list/order changed')
+        if chk_ci_raw != new_xml:
+            raise EpubError('ComicInfo candidate XML differs from approved content')
+        chk_fields = _parse_comicinfo_xml(chk_ci_raw)
+        for k in ch:
+            exp = self.fields[k]
+            got = chk_fields[k]
+            if isinstance(exp, list):
+                exp_norm = [str(x).strip() for x in exp if str(x).strip()]
+                if got != exp_norm:
+                    raise EpubError(f'{self.format_label} save verification failed for "{k}": expected {exp_norm!r}, got {got!r}')
+            else:
+                if k == 'date':
+                    yr_s, mo_s, dy_s = _validate_calendar_date(exp)
+                    exp_norm = '-'.join(p for p in (yr_s, mo_s, dy_s) if p)
                 else:
-                    if k == 'date':
-                        yr_s, mo_s, dy_s = _validate_calendar_date(exp)
-                        exp_norm = '-'.join(p for p in (yr_s, mo_s, dy_s) if p)
-                    else:
-                        exp_norm = str(exp or '').strip()
-                    if got != exp_norm:
-                        raise EpubError(f'{self.format_label} save verification failed for "{k}": expected {exp_norm!r}, got {got!r}')
-            self._check_unchanged()
-            if backup:
-                b, n = self.path.with_name(self.path.name + '.bak'), 0
-                while b.exists():
-                    n += 1
-                    b = self.path.with_name(f'{self.path.name}.bak{n}')
-                shutil.copy2(self.path, b)
-            shutil.copymode(self.path, tmp)
-            os.replace(tmp, self.path)
-            tmp = None
-        finally:
-            if tmp is not None and tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        self.load()
-        return True
+                    exp_norm = str(exp or '').strip()
+                if got != exp_norm:
+                    raise EpubError(f'{self.format_label} save verification failed for "{k}": expected {exp_norm!r}, got {got!r}')
 
 
 class CbzBook(_ComicBookBase):
@@ -1999,7 +2024,7 @@ def validate_document(path, structural_only=False, format_hint=None):
         # Distinguish gzipped TAR (.cbt) from gzipped FictionBook (.fb2.gz)
         try:
             with tarfile.open(p, 'r:gz') as tf:
-                if tf.getmembers():
+                if tf.next() is not None:
                     return validate_cbt(p)
         except Exception:
             pass

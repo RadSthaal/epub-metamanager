@@ -3,6 +3,7 @@ import contextlib, copy, errno, hashlib, json, os, re, tempfile, time, unicodeda
 from pathlib import Path
 
 from epub_metadata import config_path
+from persistence import directory_lock
 
 DEFAULT_GENRES = [
     'Action', 'Adventure', 'Biography', 'Children', 'Comedy', 'Contemporary', 'Crime',
@@ -154,7 +155,10 @@ class GenreCatalog:
         self.corrupt, self.access_error, self.error = False, '', ''
         self._file_sig = None
         try:
+            self._file_sig = _file_sig(self.path)
             raw = _read_text_with_retry(self.path)
+            if self._file_sig is None or self._file_sig != _file_sig(self.path):
+                raise OSError('Catalog changed during load. Reload it before saving.')
         except FileNotFoundError:
             self._load_defaults_in_memory()
             try:
@@ -218,7 +222,6 @@ class GenreCatalog:
                         self.parents[ks] = cleaned
             self.favorites = _clean_list(data.get('favorites', []) if isinstance(data.get('favorites'), list) else [])
             self.recent = _clean_list(data.get('recent', []) if isinstance(data.get('recent'), list) else [], sort_items=False)[:MAX_RECENT]
-            self._file_sig = _file_sig(self.path)
         except (ValueError, UnicodeDecodeError) as e:
             self.corrupt = True
             self.access_error = ''
@@ -237,27 +240,30 @@ class GenreCatalog:
         }
 
     def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with directory_lock(self.path.parent):
+                self._save_locked()
+        except BlockingIOError as exc:
+            raise CatalogConflictError('Genre catalog busy. Reload before saving.') from exc
+
+    def _save_locked(self):
         if self.access_error:
             raise PermissionError(
                 f'Refusing to overwrite {self.path.name} because the existing file could not be read '
                 f'({self.access_error}). Resolve file permissions or locks and reload first.'
             )
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.corrupt and self.path.exists():
-            cur_sig = _file_sig(self.path)
-            if self._file_sig is not None and cur_sig is not None and cur_sig != self._file_sig:
-                raise CatalogConflictError(
+        cur_sig = _file_sig(self.path)
+        if cur_sig != self._file_sig or (cur_sig is None and self.path.exists()):
+            raise CatalogConflictError(
                     f'{self.path.name} was modified externally since it was loaded; '
                     'reload the genre catalog before saving to avoid losing concurrent changes.'
                 )
         if self.corrupt and self.path.exists():
-            bak = self.path.with_name(self.path.name + '.corrupt')
-            n = 0
-            while bak.exists():
-                n += 1
-                bak = self.path.with_name(f'{self.path.name}.corrupt{n}')
-            _replace_with_retry(self.path, bak)
-            self.corrupt, self.error = False, ''
+            # Preserve the unreadable file even if the subsequent write fails.
+            from persistence import publish_backup, Snapshot
+            publish_backup(Snapshot.read(self.path), self.path, '.corrupt')
         payload = self.to_dict()
         data_txt = json.dumps(payload, indent=2, ensure_ascii=False)
         tmp_path = None
@@ -268,7 +274,12 @@ class GenreCatalog:
             ) as tf:
                 tmp_path = Path(tf.name)
                 tf.write(data_txt)
+                tf.flush()
+                os.fsync(tf.fileno())
+            if _file_sig(self.path) != cur_sig:
+                raise CatalogConflictError('Genre catalog changed during save. Reload first.')
             _replace_with_retry(tmp_path, self.path)
+            self.corrupt, self.error = False, ''
             tmp_path = None
         finally:
             if tmp_path is not None and tmp_path.exists():

@@ -4,6 +4,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
+import mutations
 import app_info, batch, dialogs, documents, epub_metadata as em, renamer
 from cache import MetadataCache
 from credentials import (CorruptCredentialsError, CredentialError, CredentialStore, ENCRYPTED_MODES,
@@ -994,7 +995,7 @@ class App(tk.Tk):
         self.loading, self.undo_snap, self.photo = False, None, None
         self.sugg = {}
         self.ids = itertools.count()
-        self.keep = {k: tk.BooleanVar(value=self.settings['keep'].get(k, True)) for k in KEYS + ['cover']}
+        self.keep = {k: tk.BooleanVar(value=self.settings['keep'].get(k, True)) for k in KEYS}
         self.vars, self.widgets, self.kinds, self.shown, self.prov_lbls = {}, {}, {}, {}, {}
         self.field_lbls, self._default_field_labels, self._field_rows = {}, {}, {}
         self.change_badges = {}
@@ -1816,7 +1817,7 @@ class App(tk.Tk):
         self.find_cov_btn = ttk.Button(row, text='Find Covers…',
                                        command=lambda: dialogs.open_cover_browser(self, self.cur) if self.cur else None)
         self.find_cov_btn.pack(side='left', padx=2, pady=2)
-        ttk.Checkbutton(row, text='Keep', variable=self.keep['cover']).pack(side='left')
+        # Clear unchecked never removes a document resource.
         inf = ttk.LabelFrame(top, text='Info')
         inf.pack(side='left', fill='both', expand=True, padx=4)
         inf.columnconfigure(1, weight=1)
@@ -1835,12 +1836,18 @@ class App(tk.Tk):
         self._actions_bar = cl = ttk.Frame(right)
         cl.pack(fill='x', pady=2)
         ttk.Label(cl, text='Actions:').pack(side='left', padx=4)
-        for t, c in (('Review Online…', lambda: dialogs.open_review_online(self, self.cur) if self.cur else None),
+        for index, (t, c) in enumerate((('Review Online…', lambda: dialogs.open_review_online(self, self.cur) if self.cur else None),
                      ('Manual Search…', lambda: dialogs.open_manual_search(self, self.cur) if self.cur else None),
                      ('Select all', lambda: self.set_keep(True)), ('Deselect all', lambda: self.set_keep(False)),
                      ('Profiles…', lambda: dialogs.open_cleanup_profiles(self)),
-                     ('Clear unchecked…', self.clear_unchecked), ('Reset current', self.reset_cur)):
-            ttk.Button(cl, text=t, command=c).pack(side='left', padx=2)
+                     ('Clear unchecked…', self.clear_unchecked), ('Reset current', self.reset_cur))):
+            button = ttk.Button(cl, text=t, command=c)
+            if self.winfo_screenwidth() / self.winfo_fpixels('1i') < 12:
+                for widget in cl.pack_slaves():
+                    widget.pack_forget()
+                button.grid(row=index // 3, column=index % 3, padx=2, sticky='ew')
+            else:
+                button.pack(side='left', padx=2)
         nb = ttk.Notebook(right)
         nb.pack(fill='both', expand=True)
         basic_sf, adv_sf = ScrollableFrame(nb), ScrollableFrame(nb)
@@ -2482,6 +2489,8 @@ class App(tk.Tk):
                 self.cover_lbl.config(image='', text='No cover')
                 return
             with Image.open(io.BytesIO(data)) as raw_im:
+                if raw_im.width * raw_im.height > em.MAX_COVER_PIXELS:
+                    raise EpubError('Cover exceeds safe pixel limit')
                 raw_im.load()
                 im = raw_im.copy()
             im.thumbnail(COVER_BOX)
@@ -2530,6 +2539,7 @@ class App(tk.Tk):
         st['busy'] = True
         st['req_id'] += 1
         req_id = st['req_id']
+        st['request_base'] = (b.snapshot, copy.deepcopy(b.fields), self.cache.epoch)
         st['status'] = 'Looking up genres…' if genres_only else 'Fetching metadata…'
         if not self._op_busy:
             self.start_progress(st['status'], total=0, cancellable=False, lock_ops=False)
@@ -2605,6 +2615,9 @@ class App(tk.Tk):
         st = self._sugg_state(b)
         if st['req_id'] != req_id:
             return
+        if st.get('request_base') != (b.snapshot, b.fields, self.cache.epoch):
+            self._on_lookup_cancelled(b, req_id)
+            return
         st['busy'] = False
         st['diagnostics'] = list(res.diagnostics or [])
         if not self._op_busy:
@@ -2642,6 +2655,7 @@ class App(tk.Tk):
         st['busy'] = True
         st['req_id'] += 1
         req_id = st['req_id']
+        st['request_base'] = (b.snapshot, copy.deepcopy(b.fields), self.cache.epoch)
         st['status'] = f'{cand.source or "Provider"}: Fetching metadata…'
         if self.cur is b:
             self._refresh_genre_widget(b)
@@ -2663,6 +2677,9 @@ class App(tk.Tk):
             return
         st = self._sugg_state(b)
         if st['req_id'] != req_id:
+            return
+        if st.get('request_base') != (b.snapshot, b.fields, self.cache.epoch):
+            self._on_lookup_cancelled(b, req_id)
             return
         st['busy'] = False
         st['lookup_state'] = 'ok'
@@ -2704,10 +2721,12 @@ class App(tk.Tk):
         can_rep_cov = getattr(caps, 'supports_cover_replace', caps.supports_cover)
         need_cov = can_rep_cov and ((cpol == 'fill' and not (b.cover_new or b.cover_path)) or (cpol == 'replace'))
         if need_cov and rec.cover_url and self.settings.get('auto_apply_metadata', False) and not self.settings.get('require_manual_approval', True):
+            ticket = (b.snapshot, b.cover_new, b.cover_path, self.cache.epoch, object())
+            b._cover_ticket = ticket
             def cov_worker():
                 try:
                     raw = download_cover(rec.cover_url, cache=self.cache)[0]
-                    self._post(lambda: self._apply_auto_cover(b, raw))
+                    self._post(lambda: self._apply_auto_cover(b, raw, ticket))
                 except CoverError:
                     pass
             threading.Thread(target=cov_worker, daemon=True).start()
@@ -2719,7 +2738,11 @@ class App(tk.Tk):
         if self.cur is b:
             self.populate(b)
 
-    def _apply_auto_cover(self, b, raw):
+    def _apply_auto_cover(self, b, raw, ticket=None):
+        if (ticket is None or getattr(b, '_cover_ticket', None) is not ticket
+                or ticket[:4] != (b.snapshot, b.cover_new, b.cover_path, self.cache.epoch)):
+            return
+        b._cover_ticket = None
         if not self._ui_alive() or b not in self.books.values():
             return
         try:
@@ -3304,13 +3327,22 @@ class App(tk.Tk):
             self.status_var.set('Nothing to save.')
             messagebox.showinfo('Save', 'Nothing to save.')
             return False
+        # Capture the user's save command before Tk can service another callback.
+        approved = {}
         ok, failed, skipped, ren_notes = [], [], [], []
+        for book in dirty_books:
+            try:
+                approved[book] = mutations.approval(book)
+            except EpubError as exc:
+                skipped.append(f'{book.path.name}: {exc}')
         auto_ren = bool(self.settings.get('auto_rename_on_save', False))
         total = len(dirty_books)
         cancelled = False
         self.start_progress('Saving books…', total=total, cancellable=(total > 1), lock_ops=True)
         try:
             for idx, b in enumerate(dirty_books, 1):
+                if b not in approved:
+                    continue
                 # Cancellation is checked ONLY between books — never mid-atomic-save
                 if self._op_cancel.is_set() or self.closing.is_set():
                     cancelled = True
@@ -3333,9 +3365,14 @@ class App(tk.Tk):
                         ):
                             skipped.append(f'{name}: Skipped digitally signed PDF')
                             continue
-                        b.save(self.settings['backup'], allow_signed=True)
+                        b.save(self.settings['backup'], allow_signed=True, approved=approved[b])
                     else:
-                        b.save(self.settings['backup'])
+                        b.save(self.settings['backup'], approved=approved[b])
+                    if b.last_commit.warning:
+                        ren_notes.append(f'{name}: {b.last_commit.warning}')
+                    if b.needs_reload:
+                        ok.append(name)
+                        continue
                     st = self._sugg_state(b)
                     st['manual_fields'].clear()
                     st['auto_applied'].clear()
@@ -3358,7 +3395,7 @@ class App(tk.Tk):
             self.finish_progress(summary)
         if failed or skipped or ren_notes or len(books) > 1:
             msg = f'Saved: {len(ok)}   Failed: {len(failed)}   Skipped: {len(skipped)}'
-            for t, lst in (('Rename notes', ren_notes), ('Failed (unsaved changes kept)', failed),
+            for t, lst in (('Save and rename notices', ren_notes), ('Failed (unsaved changes kept)', failed),
                            ('Skipped (unsaved changes kept)', skipped)):
                 if lst:
                     msg += f'\n\n{t}:\n' + '\n'.join(lst[:15])
@@ -3404,7 +3441,8 @@ class App(tk.Tk):
         if not p:
             return
         try:
-            self.cur.set_cover(Path(p).read_bytes())
+            with Path(p).open('rb') as cover:
+                self.cur.set_cover(cover.read(em.MAX_COVER_BYTES + 1))
         except (EpubError, OSError) as e:
             messagebox.showerror('Cover not replaced', str(e))
             return
@@ -3422,10 +3460,10 @@ class App(tk.Tk):
         def prev(books):
             km = self.keep_map()
             return '\n'.join(f'{b.fields["title"]}: {", ".join(k for k in KEYS if not km[k] and k not in ("title", "language") and b.fields[k]) or "nothing to clear"}'
-                             for b in books[:30])
+                             for b in books)
         sc = self.ask_scope('Clear unchecked fields',
-                            'Stages removal of optional fields whose Keep box is unchecked. Title, language, identifiers '
-                            'and structural data are protected. Nothing is written until you save.', prev)
+                            'Stages removal of optional fields whose Keep box is unchecked. Title, language and the primary identifier are protected. '
+                            'Unchecked ISBN, ASIN and other secondary identifiers can be removed. Nothing is written until you save.', prev)
         if sc:
             km = self.keep_map()
             for b in self.scope_books(sc):
@@ -3526,7 +3564,9 @@ class App(tk.Tk):
 
         def do_undo():
             if self.undo_snap:
-                batch.undo(self.undo_snap)
+                conflicts = batch.undo(self.undo_snap)
+                if conflicts:
+                    messagebox.showwarning('Undo batch', f'Kept {len(conflicts)} later edits.', parent=d)
                 self.undo_snap = None
                 self.refresh_all()
             else:
@@ -3589,6 +3629,9 @@ class App(tk.Tk):
             nb.pack(fill='x', padx=6)
 
         def apply():
+            if batch.preview(books, rules) != res:
+                messagebox.showwarning('Batch edit', 'Values changed. Preview the batch again.', parent=w)
+                return
             self.undo_snap = batch.apply(books, rules)
             self.refresh_all()
             w.destroy()
@@ -3722,13 +3765,15 @@ class App(tk.Tk):
             if not staged_map:
                 return
             import copy
-            self.undo_snap = [(b, copy.deepcopy(b.fields)) for b in staged_map]
+            self.undo_snap = []
+            original_tags = {b: list(b.fields['tags']) for b in staged_map}
             for bk, genres in staged_map.items():
                 sel_cf = {s.casefold() for s in bk.fields['tags']}
                 for g in genres:
                     if g.casefold() not in sel_cf:
                         bk.fields['tags'].append(g)
                         sel_cf.add(g.casefold())
+                self.undo_snap.append((bk, {'tags': (original_tags[bk], list(bk.fields['tags']))}))
                 st = self._sugg_state(bk)
                 st['suggested'] = [s for s in st['suggested'] if s.casefold() not in sel_cf]
             self.refresh_all()
@@ -4945,7 +4990,11 @@ class App(tk.Tk):
         )
         if not is_max:
             self.settings['geometry'] = self.geometry()
-        save_settings(self.settings)
+        if not save_settings(self.settings):
+            messagebox.showwarning(
+                'Settings not saved',
+                'Check write access and settings.json before restarting. '
+                'Existing settings were left in place.', parent=self)
         self.destroy()
 
 

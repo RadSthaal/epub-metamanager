@@ -172,17 +172,13 @@ def decrypt_payload(env, secret):
 
 def _atomic_write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), 'utf-8')
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    from persistence import sibling
+    with sibling(path, 'credentials') as tmp:
+        with tmp.open('w', encoding='utf-8') as stream:
+            json.dump(obj, stream, indent=2, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
 
 
 class CredentialStore:

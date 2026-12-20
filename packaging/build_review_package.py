@@ -9,7 +9,7 @@ import app_info
 EXCLUDED_DIRS = {
     '.venv', '.dev_tmp', '.dev_cache', '.test_config', '.test_data',
     '.pytest_cache', '__pycache__', 'build', 'dist', 'release', '.git',
-    '.vscode', '.idea', 'data',
+    '.vscode', '.idea', 'data', '.tools', '.ruff_cache',
 }
 EXCLUDED_FILES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',
@@ -17,6 +17,20 @@ EXCLUDED_FILES = {
 }
 EXCLUDED_SUFFIXES = {'.epub', '.pdf', '.bak', '.tmp', '.log', '.pyc', '.pyo', '.db'}
 SECRET_RX = re.compile(r'(AIza[0-9A-Za-z_\-]{20,}|ghp_[0-9A-Za-z]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)', re.I)
+
+
+def allowed_review_path(rel):
+    if (rel.is_absolute() or '..' in rel.parts or not rel.parts or ':' in str(rel)
+            or any(part.lower().startswith('.env') or '.bak' in part.lower() for part in rel.parts)):
+        return False
+    if len(rel.parts) == 1:
+        return (rel.name in ('LICENSE', '.gitignore','icon.png') or
+                rel.name.startswith('requirements') and rel.suffix == '.txt' or
+                rel.suffix in ('.md','.py','.sh','.bat','.command'))
+    allowed = {'tests': {'.py'}, 'tools': {'.py'}, '.github': {'.yml','.yaml','.md'},
+               'docs': {'.md','.jpg','.png','.jpeg'}, 'assets': {'.ico','.png','.icns','.svg'},
+               'packaging': {'.py','.sh','.spec','.ps1'}, 'review_bundle': {'.md'}}
+    return rel.suffix.lower() in allowed.get(rel.parts[0], set()) or rel.as_posix() == 'packaging/sbom.cdx.json'
 
 
 def build_review_package(extra_files=None):
@@ -28,10 +42,12 @@ def build_review_package(extra_files=None):
 
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(ROOT.rglob('*')):
-            if not p.is_file():
+            if p.is_symlink() or not p.is_file():
                 continue
             rel = p.relative_to(ROOT)
             if any(part in EXCLUDED_DIRS for part in rel.parts):
+                continue
+            if not allowed_review_path(rel):
                 continue
             lname = p.name.lower()
             if lname in EXCLUDED_FILES or p.suffix.lower() in EXCLUDED_SUFFIXES or '.bak' in lname:
@@ -46,7 +62,11 @@ def build_review_package(extra_files=None):
             added.append(arc)
 
         for arc_rel, content_bytes in (extra_files or []):
-            arc = f'{base}/{arc_rel}'
+            rel = Path(str(arc_rel).replace('\\', '/'))
+            if (not allowed_review_path(rel) or SECRET_RX.search(content_bytes.decode('utf-8', errors='ignore'))
+                    or f'{base}/{rel.as_posix()}' in added):
+                raise ValueError(f'Unsafe review attachment: {rel}')
+            arc = f'{base}/{rel.as_posix()}'
             zf.writestr(arc, content_bytes)
             added.append(arc)
 

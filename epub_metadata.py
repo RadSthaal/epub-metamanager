@@ -5,6 +5,9 @@ from urllib.parse import unquote
 
 from lxml import etree
 
+import mutations
+import persistence as tx
+
 from app_info import (APP_DESCRIPTION, APP_ID, APP_NAME, APP_VERSION, CONFIG_DIR_NAME, COPYRIGHT,
                       LEGACY_CONFIG_DIR_NAMES, LICENSE_NAME, MACOS_BUNDLE_ID, RELEASES_URL, REPO_URL)
 
@@ -37,12 +40,7 @@ UUID_RE = re.compile(r'^(urn:uuid:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 OPF_MT = 'application/oebps-package+xml'
 
 
-class EpubError(Exception):
-    pass
-
-
-class ExternalChange(EpubError):
-    pass
+from persistence import IntegrityError as EpubError, ExternalChange
 
 
 def q(ns, t):
@@ -345,7 +343,14 @@ class Opf:
                 if not self.v3:
                     self.set_role(el, 'aut')
                 return el
-            self.sync('authors', new['authors'], make)
+            # A single creator correction keeps the existing identity, sort,
+            # role and refinements. Reordering still follows names.
+            if len(new['authors']) == len(self.E['authors']) == 1:
+                creator = self.E['authors'][0]
+                creator.text = new['authors'][0]
+                self.T[creator] = creator.text
+            else:
+                self.sync('authors', new['authors'], make)
         if 'author_sort' in ch:
             auth, val = self.E['authors'], new['author_sort']
             if val and not auth:
@@ -417,7 +422,7 @@ class Opf:
         p = self.resolve(opf_dir, it.get('href')) if it is not None else None
         return p if p in names else None
 
-    def apply_cover(self, mt, names, opf_dir):
+    def apply_cover(self, mt, names, opf_dir, *, separate=False):
         """Adjust manifest for a new cover; return the archive entry to write."""
         man, it = self.manifest(), self.cover_item()
         if man is None:
@@ -426,9 +431,17 @@ class Opf:
             p = self.resolve(opf_dir, it.get('href'))
             if p not in names:
                 raise EpubError('Existing cover file is not inside the EPUB; cannot replace it safely')
-            if it.get('media-type') != mt:
-                it.set('media-type', mt)
-            return p
+            if not separate:
+                if it.get('media-type') != mt:
+                    it.set('media-type', mt)
+                return p
+            # Retain the old manifest item and all references to it. Only
+            # the designated cover identity is redirected.
+            props = [v for v in it.get('properties', '').split() if v != 'cover-image']
+            if props:
+                it.set('properties', ' '.join(props))
+            else:
+                it.attrib.pop('properties', None)
         ext, n, ids = ('.png' if mt == 'image/png' else '.jpg'), 0, set(self.root.xpath('//@id'))
         while True:
             sfx = str(n or '')
@@ -526,6 +539,7 @@ class Book:
         self.path = Path(path).resolve()
         self.load()
 
+    @mutations.tracked_load
     def load(self):
         st = self.path.stat()
         z, self.opf_name = _open(self.path)
@@ -586,11 +600,13 @@ class Book:
         Avoids unnecessary re-encoding when format already matches and no EXIF rotation is present.
         """
         from PIL import Image, ImageOps
-        prev_max = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = MAX_COVER_PIXELS
+        if not data or len(data) > MAX_COVER_BYTES:
+            raise EpubError('Cover image is empty or too large')
         try:
             with Image.open(io.BytesIO(data)) as im:
                 fmt = (im.format or '').upper()
+                if im.width * im.height > MAX_COVER_PIXELS:
+                    raise EpubError('Cover image exceeds safe pixel limit')
                 im.verify()
             if fmt not in ('JPEG', 'PNG'):
                 raise EpubError('Cover must be JPEG or PNG')
@@ -624,8 +640,6 @@ class Book:
             raise
         except Exception as e:
             raise EpubError(f'Not a valid image: {e}') from e
-        finally:
-            Image.MAX_IMAGE_PIXELS = prev_max
 
     def set_cover(self, data):
         opf = Opf(self.raw)
@@ -635,70 +649,94 @@ class Book:
             Opf(self.raw).apply_cover(_MT[out_fmt], set(z.namelist()), posixpath.dirname(self.opf_name))
         self.cover_new = prepared
 
-    def save(self, backup=True):
-        """Write pending changes atomically. Returns False if nothing to do."""
-        if not self.dirty:
+    def save(self, backup=True, *, approved=None):
+        return mutations.save(self, backup, approved)
+
+    def _cover_may_be_shared(self, archive, opf):
+        """Conservative copy-on-write. Only reuse a demonstrably simple cover.
+
+        An image-bearing chapter, other rendition, dynamic content or CSS
+        reference is enough to keep the old bytes, even on a false positive.
+        """
+        if not self.cover_path:
             return False
-        self._check_unchanged()
-        opf_dir, tmp = posixpath.dirname(self.opf_name), None
+        item = opf.cover_item()
+        if item is None:
+            return True
+        if sum(opf.resolve(posixpath.dirname(self.opf_name), e.get('href'))
+               == self.cover_path for e in opf.manifest().findall(q(OPF,'item'))) != 1:
+            return True
+        if item.get('id') and self.raw.count(('"' + item.get('id') + '"').encode()) > 2:
+            return True
+        for zi in archive.infolist():
+            name = zi.filename.lower()
+            if zi.filename in (self.cover_path, self.opf_name, 'META-INF/container.xml', 'mimetype'):
+                continue
+            if name.endswith(('.jpg', '.jpeg', '.png', '.gif', '.webp', '.woff', '.woff2', '.ttf', '.otf')):
+                continue
+            if zi.file_size > MAX_XML_BYTES:
+                return True
+            if name.endswith('.css'):
+                css = archive.read(zi).lower()
+                if any(marker in css for marker in (b'url', b'import', b'\\', b'\0', b'image', b'/**/')):
+                    return True
+            elif name.endswith(('.html', '.xhtml', '.htm')):
+                try:
+                    root = _parse_xml_safe(archive.read(zi))
+                except EpubError:
+                    return True
+                if any(node.attrib or (isinstance(node.tag, str) and etree.QName(node).localname.lower()
+                       in ('style','script','img','image','object','svg','video','picture','source'))
+                       for node in root.iter()):
+                    return True
+            else:
+                return True
+        return False
+
+    def _write_candidate(self, tmp):
+        opf_dir = posixpath.dirname(self.opf_name)
         z, _ = _open(self.path)
-        try:
-            with z:
-                names = set(z.namelist())
-                opf = Opf(self.raw); opf.read()
-                opf.write(self.fields, self.orig)
-                if self.strip:
-                    opf.strip_unknown()
-                cover_name = cover_data = None
-                if self.cover_new:
-                    from PIL import Image
-                    with Image.open(io.BytesIO(self.cover_new)) as im:
-                        cover_name = opf.apply_cover(_MT[im.format], names, opf_dir)
-                    cover_data = self.cover_new
-                opf.touch()
-                new_opf = opf.tobytes()
-                back, _ = Opf(new_opf).read()
-                for k in KEYS:
-                    if self.fields[k] != self.orig[k]:
-                        expected = list(dict.fromkeys(self.fields[k])) if k in LISTS else self.fields[k]
-                        if back[k] != expected:
-                            raise EpubError(f'Verification failed for "{k}"; file not modified')
-                fd, tmp = tempfile.mkstemp(suffix='.tmp', prefix='.epubedit-', dir=self.path.parent)
-                os.close(fd)
-                self._write_zip(z, tmp, new_opf, cover_name, cover_data)
-                self._verify(z, tmp, names, cover_name)
-            self._check_unchanged()
-            if backup:
-                b, n = self.path.with_name(self.path.name + '.bak'), 0
-                while b.exists():
-                    n += 1; b = self.path.with_name(f'{self.path.name}.bak{n}')
-                shutil.copy2(self.path, b)
-            shutil.copymode(self.path, tmp)
-            os.replace(tmp, self.path)
-            tmp = None
-        finally:
-            if tmp and os.path.exists(tmp):
-                os.remove(tmp)
-        self.load()
-        return True
+        with z:
+            names = set(z.namelist())
+            opf = Opf(self.raw); opf.read()
+            opf.write(self.fields, self.orig)
+            if self.strip:
+                opf.strip_unknown()
+            cover_name = cover_data = None
+            if self.cover_new:
+                from PIL import Image
+                with Image.open(io.BytesIO(self.cover_new)) as im:
+                    cover_name = opf.apply_cover(_MT[im.format], names, opf_dir,
+                                                 separate=self._cover_may_be_shared(z, opf))
+                cover_data = self.cover_new
+            opf.touch()
+            new_opf = opf.tobytes()
+            back, _ = Opf(new_opf).read()
+            for k in KEYS:
+                if self.fields[k] != self.orig[k]:
+                    expected = list(dict.fromkeys(self.fields[k])) if k in LISTS else self.fields[k]
+                    if back[k] != expected:
+                        raise EpubError(f'Verification failed for "{k}"; file not modified')
+            self._write_zip(z, tmp, new_opf, cover_name, cover_data)
+            self._verify(z, tmp, names, cover_name)
+            with zipfile.ZipFile(tmp) as output:
+                if _read_bounded(output, self.opf_name, MAX_XML_BYTES) != new_opf:
+                    raise EpubError('OPF candidate differs from the approved changes')
 
     def _check_unchanged(self):
-        try:
-            st = self.path.stat()
-        except OSError:
-            raise ExternalChange('File no longer accessible')
-        if (st.st_mtime_ns, st.st_size) != self.sig:
-            raise ExternalChange('File changed on disk since it was loaded')
+        self.snapshot.verify()
 
     def _write_zip(self, zin, tmp, new_opf, cover_name, cover_data):
         with zipfile.ZipFile(tmp, 'w') as zo:
+            zo.comment = zin.comment
             mi = zin.getinfo('mimetype')
-            zo.writestr(zipfile.ZipInfo('mimetype', mi.date_time), zin.read('mimetype'), zipfile.ZIP_STORED)
+            zo.writestr(copy.copy(mi), zin.read('mimetype'), zipfile.ZIP_STORED)
             for zi in zin.infolist():
                 if zi.filename == 'mimetype':
                     continue
                 ni = zipfile.ZipInfo(zi.filename, zi.date_time)
                 ni.external_attr, ni.compress_type = zi.external_attr, zi.compress_type
+                ni.comment = zi.comment
                 if zi.filename == self.opf_name:
                     zo.writestr(ni, new_opf)
                 elif zi.filename == cover_name:
@@ -725,6 +763,8 @@ class Book:
                     o = zt.getinfo(zi.filename)
                     if o.CRC != zi.CRC or o.file_size != zi.file_size:
                         raise EpubError(f'Verification failed: {zi.filename} differs')
+            if cover_name and _read_bounded(zt, cover_name, MAX_COVER_BYTES) != self.cover_new:
+                raise EpubError('Cover verification failed')
             Opf(zt.read(self.opf_name)).read()
 
 
@@ -771,8 +811,8 @@ def validate_epub(path, structural_only=False):
     errors, warnings, version = [], [], ''
     p = Path(path)
     try:
-        z = zipfile.ZipFile(p)
-    except (zipfile.BadZipFile, OSError) as e:
+        z, _ = _open(p)
+    except (EpubError, zipfile.BadZipFile, OSError) as e:
         return {'ok': False, 'errors': [f'Invalid ZIP archive: {e}'], 'warnings': [], 'version': ''}
     with z:
         try:
@@ -1104,7 +1144,8 @@ def list_backups(target_path):
     out = []
     try:
         for cand in p.parent.iterdir():
-            if cand.is_file() and cand.name.startswith(prefix) and '.bak' in cand.name[len(p.name):]:
+            if (not cand.is_symlink() and cand.is_file() and cand.name.startswith(prefix)
+                    and re.fullmatch(r'(?:pre-restore\.)?bak[0-9]*', cand.name[len(prefix):])):
                 st = cand.stat()
                 out.append({'path': cand, 'name': cand.name, 'mtime': st.st_mtime, 'size': st.st_size})
     except OSError:
@@ -1113,49 +1154,36 @@ def list_backups(target_path):
     return out
 
 
-def restore_backup(target_path, backup_path, validator=None):
-    """Safely validate and atomically restore a backup, preserving the current file as a pre-restore backup."""
+def restore_backup(target_path, backup_path, validator=None, *, expected=None, return_result=False):
+    """Restore only a byte-verified, normally openable file of the target subtype."""
+    import documents
     target = Path(target_path).resolve()
-    backup = Path(backup_path).resolve()
-    if not backup.is_file():
-        raise EpubError(f'Backup file not found: {backup.name}')
-    val_fn = validator or (lambda p: validate_epub(p, structural_only=True))
-    res = val_fn(backup)
-    if not res.get('ok'):
-        errs = '; '.join(res.get('errors') or ['validation failed'])
-        raise EpubError(f'Backup validation failed ({backup.name}): {errs}')
+    backup = tx.Snapshot.read(backup_path)
+    source = expected or tx.Snapshot.read(target)
+    if source.path != target or backup.path == target:
+        raise EpubError('Unexpected restore path')
+    plan = tx.Approval(source, 'restore', (('backup', backup.digest.hex()),))
 
-    # Preserve current file before overwriting it
-    pre_bak = None
-    if target.exists():
-        pre_bak = target.with_name(target.name + '.pre-restore.bak')
-        n = 0
-        while pre_bak.exists():
-            n += 1
-            pre_bak = target.with_name(f'{target.name}.pre-restore.bak{n}')
-        shutil.copy2(target, pre_bak)
+    def write(tmp):
+        backup.verify()
+        shutil.copyfile(backup.path, tmp)
+        backup.verify()
 
-    tmp = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(prefix='.restore-', suffix='.tmp', dir=str(target.parent))
-        os.close(fd)
-        tmp = Path(tmp_name)
-        shutil.copy2(backup, tmp)
-        # Verify restored temp copy before atomic replace
-        res2 = val_fn(tmp)
-        if not res2.get('ok'):
-            raise EpubError('Restored copy failed verification; original file untouched')
-        if target.exists():
-            shutil.copymode(target, tmp)
-        os.replace(tmp, target)
-        tmp = None
-    finally:
-        if tmp is not None and tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-    return pre_bak
+    def validate(tmp):
+        try:
+            if tx.Snapshot.read(tmp).digest != backup.digest:
+                raise EpubError('Backup copy differs')
+            documents.open_document(tmp)
+            result = (validator(tmp) if validator else
+                      documents.validate_document(tmp, structural_only=True))
+            if not result.get('ok'):
+                raise EpubError('; '.join(result.get('errors') or ['invalid document']))
+        except Exception as exc:
+            raise EpubError(f'Backup validation failed ({backup.path.name}): {exc}') from exc
+
+    result = tx.commit(plan, write, validate, check=backup.verify,
+                       backup_kind='.pre-restore.bak', suffix=documents.document_extension(target))
+    return result if return_result else result.backup
 
 
 def config_dir():
@@ -1208,19 +1236,33 @@ def config_path():
     return config_dir() / 'settings.json'
 
 
+class _FallbackSettings(dict):
+    """Defaults from a failed read must never replace that file on exit."""
+
+    def __init__(self, path):
+        super().__init__(copy.deepcopy(DEFAULTS))
+        self.unread_path = path.absolute()
+
+
 def load_settings(path=None):
+    p = Path(path or config_path())
     try:
-        loaded = json.loads(Path(path or config_path()).read_text('utf-8'))
+        loaded = json.loads(p.read_text('utf-8'))
+        if not isinstance(loaded, dict):
+            raise ValueError('Expected settings object')
     except FileNotFoundError:
         return copy.deepcopy(DEFAULTS)
     except (OSError, ValueError) as e:
         _LOG.warning('Could not load settings from %s: %s (using defaults)', path or config_path(), e)
-        return copy.deepcopy(DEFAULTS)
+        return _FallbackSettings(p)
     return validate_settings(loaded)
 
 
 def save_settings(s, path=None):
     p = Path(path or config_path())
+    if isinstance(s, _FallbackSettings) and s.unread_path == p.absolute():
+        _LOG.warning('Preserving unread settings at %s', p)
+        return False
     tmp = None
     try:
         p.parent.mkdir(parents=True, exist_ok=True)

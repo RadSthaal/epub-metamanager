@@ -17,6 +17,12 @@
 
 ---
 
+## Integrity review build
+
+This is a source checkpoint on the beta.3 baseline. See [CHECKPOINT.md](CHECKPOINT.md), [TRANSACTIONS.md](TRANSACTIONS.md), [VERIFICATION.md](VERIFICATION.md) and [AUDIT_MATRIX.md](AUDIT_MATRIX.md). The published downloads, historical test counts and desktop coverage below describe previous builds. The public beta.2 Linux binary failed the audit's GUI startup test. This checkpoint was exercised on Linux only. New Linux packages use the system libstdc++ runtime.
+
+Save or discard pending edits before Content Cleanup. Applying the selected cleanup writes immediately. Keep verified backups enabled. Some edits are refused when a format cannot represent them safely, including a FictionBook genre replacement without a standard code.
+
 ## Download (`v1.0.0-beta.2`)
 
 Standalone portable archives are available on the [GitHub Release page](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-beta.2) — no Python installation required:
@@ -83,7 +89,7 @@ Standalone portable archives are available on the [GitHub Release page](https://
 - **Optional Local EPUBCheck Validation:** **Tools → Validate EPUB with EPUBCheck…** runs a user-configured local W3C `epubcheck.jar` + Java runtime read-only against the selected EPUB, displaying structured Fatal/Error/Warning diagnostics with resource locations and local Markdown/JSON export. Java and EPUBCheck are strictly optional and never downloaded automatically.
 
 ### File Safety and Integrity
-- **In-memory staging:** Edits, cleanups, and batch rules are staged in memory until you click **Save** or **Save All**.
+- **In-memory staging:** Manual metadata edits and batch rules are staged until **Save** or **Save All**. Content Cleanup has its own apply action.
 - **Atomic writes and automatic backups:** Saves write to a temporary file and swap into place with `os.replace`, creating non-overwriting `.bak` (`.bak1`, …) backups by default.
 - **Backup restoration and external-change protection:** Detects if a file was modified externally since loading and refuses silent overwrite. **Tools → Restore Backup…** validates `.bak` files and preserves the current file as `.pre-restore.bak` before restoring.
 - **Archive-entry preservation (EPUB):** Unmodified archive entries retain their original uncompressed content byte-for-byte with `mimetype` kept first and uncompressed (`ZIP_STORED`).
@@ -109,14 +115,14 @@ Standalone portable archives are available on the [GitHub Release page](https://
 
 ## Testing and Verification
 
-- **Automated test suite:** **141 tests across 14 modules** (`pytest -v tests`; **140 passed, 0 failed, 1 skipped** locally on Windows 11 / Python 3.13.17; **139 passed, 0 failed, 2 skipped** in Ubuntu 26.04 WSL2 / Python 3.14.4 under Xvfb) covering EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT round-trips, simplified locally authored FictionBook 2.0 and ComicInfo XSD subset checks on synthetic fixtures (full official-schema and large-scale real-world FB2/comic audits remain deferred), archive-entry content preservation, atomic saves, fault-injection file-safety tests, Content Cleanup selection/scope integrity, copyright/anchor preservation & aligned Visual Preview modes, Metadata Change Review, optional EPUBCheck CLI integration, batch rules, credential encryption, RAM-only caching, safe renaming, genre catalog transactional/permission/lock/concurrency/merge safety, resizable/customizable metadata layout, session change indicators, and GUI layout/theme/menu regressions.
+- **Original automated test suite:** **141 tests across 14 modules** (`pytest -v tests`; **140 passed, 0 failed, 1 skipped** locally on Windows 11 / Python 3.13.17; **139 passed, 0 failed, 2 skipped** in Ubuntu 26.04 WSL2 / Python 3.14.4 under Xvfb) covering EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT round-trips, simplified locally authored FictionBook 2.0 and ComicInfo XSD subset checks on synthetic fixtures (full official-schema and large-scale real-world FB2/comic audits remain deferred), archive-entry content preservation, atomic saves, fault-injection file-safety tests, Content Cleanup selection/scope integrity, copyright/anchor preservation & aligned Visual Preview modes, Metadata Change Review, optional EPUBCheck CLI integration, batch rules, credential encryption, RAM-only caching, safe renaming, genre catalog transactional/permission/lock/concurrency/merge safety, resizable/customizable metadata layout, session change indicators, and GUI layout/theme/menu regressions.
 - **Cross-platform CI:** [GitHub Actions CI](https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml) runs the public suite on Ubuntu, Windows, and macOS (Python 3.11 and 3.13) with pinned dependency constraints (`requirements-constraints.txt`), `pip-audit`, and W3C EPUBCheck `v5.4.0` synthetic fixture validation.
 - **Real-world EPUB compatibility audit (W3C EPUBCheck `v5.4.0`):** Tested on temporary copies against 303 real-world EPUB files (302 DRM-free EPUB 2/3 files tested: 178 EPUB 2, 124 EPUB 3; 1 structurally invalid file missing `META-INF/container.xml` safely refused):
   - **302/302** passed all checks across **604** metadata editing operations (**604/604** round-trips) and **299/299** cover replacements.
   - **0** newly introduced EPUBCheck errors or warnings (some original files contained pre-existing validation issues; none were introduced by editing).
   - **302/302** preserved unrelated archive-entry contents and `mimetype` rules; **302/302** backups restored byte-for-byte; **303/303** original files verified unchanged via SHA-256.
   - Note: Unmodified archive entries retain their original uncompressed content byte-for-byte while the outer ZIP container is rewritten atomically on save.
-- **Current verification scope:** Full interactive desktop verification has been completed on Windows x64. Linux x64 and macOS `arm64`/`x64` standalone packages have passed automated CI builds and packaged binary smoke tests, with full native interactive desktop verification and CI EPUBCheck integration remaining planned.
+- **Historical verification scope:** Full interactive desktop verification has been completed on Windows x64. Linux x64 and macOS `arm64`/`x64` standalone packages have passed automated CI builds and packaged binary smoke tests, with full native interactive desktop verification and CI EPUBCheck integration remaining planned.
 
 See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix, audit methodology, reproduction instructions, and known limitations, and [ROADMAP.md](ROADMAP.md) for potential future improvements.
 

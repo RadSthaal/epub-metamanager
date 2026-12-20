@@ -22,12 +22,13 @@ GETTING_STARTED = f"""{app_info.APP_NAME} {app_info.APP_VERSION}
 
 Quick Start:
   Windows: Run "{app_info.APP_NAME}.exe"
-  Linux:   Run "./{app_info.APP_NAME}" (or the AppImage if provided)
+  Linux:   Run "./{app_info.APP_NAME}" (or the AppImage if provided).
+           Install the system C++ runtime (libstdc++.so.6) for the AVIF codec.
   macOS:   Move "{app_info.APP_NAME}.app" to Applications (right-click -> Open on first run if unsigned)
 
 Portable Mode:
   Create an empty file named "portable.flag" beside the executable (or beside the .app bundle on macOS),
-  or launch with "--portable". All settings, genres, credentials, and cache will be stored in a local "data/" folder.
+  or launch with "--portable". Settings, genres and any saved credentials use a local "data/" folder. The response cache stays in RAM.
 
 Notes:
   - Supports EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT metadata editing.
