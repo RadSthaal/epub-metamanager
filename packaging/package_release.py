@@ -8,7 +8,7 @@ import app_info
 
 FORBIDDEN_NAMES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',
-    'metadata_cache.db', 'portable.flag', '.env',
+    'metadata_cache.db', 'portable.flag', '.env', '.epub-metamanager.lock',
 }
 _SECRET_PATTERNS = (
     ('JWT token', re.compile(rb'eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}')),

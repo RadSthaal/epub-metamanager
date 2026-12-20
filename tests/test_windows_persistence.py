@@ -259,3 +259,32 @@ def test_cross_process_directory_lock_contention_and_release(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_smoke_test_missing_input_and_packaging_guards(tmp_path, monkeypatch):
+    """Verify --gui-smoke-test fails fast on missing files, release packager rejects lockfiles, and ABI check rejects bundled libstdc++."""
+    import importlib.util
+    import gui
+    from tools import check_linux_abi
+
+    spec = importlib.util.spec_from_file_location('package_release_mod', ROOT / 'packaging' / 'package_release.py')
+    package_release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(package_release)
+
+    with pytest.raises(FileNotFoundError):
+        gui.run_gui_smoke_test([tmp_path / 'does_not_exist.epub'])
+
+    with pytest.raises(ValueError, match='Forbidden file'):
+        package_release.check_release_entry('pkg/.epub-metamanager.lock')
+
+    fake_tree = tmp_path / 'linux_pkg'
+    fake_tree.mkdir()
+    (fake_tree / 'app').write_bytes(b'\x7fELFdummy')
+    (fake_tree / 'libstdc++.so.6').write_bytes(b'\x7fELFdummy')
+
+    class _CP:
+        stdout = 'GLIBC_2.34'
+
+    monkeypatch.setattr(check_linux_abi.subprocess, 'run', lambda *a, **kw: _CP())
+    with pytest.raises(ValueError, match='libstdc\\+\\+\\.so\\.6'):
+        check_linux_abi.check(fake_tree)

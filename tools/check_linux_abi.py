@@ -7,9 +7,12 @@ from pathlib import Path
 
 def check(directory, maximum=(2, 35)):
     inspected = {}
+    bundled_libstdcpp = []
     for path in sorted(directory.rglob('*')):
         if path.is_symlink() or not path.is_file():
             continue
+        if path.name == 'libstdc++.so.6' or path.name.startswith('libstdc++.so.6.'):
+            bundled_libstdcpp.append(str(path.relative_to(directory)))
         with path.open('rb') as binary:
             if binary.read(4) != b'\x7fELF':
                 continue
@@ -23,6 +26,8 @@ def check(directory, maximum=(2, 35)):
     if not inspected or max(inspected.values()) == (0, 0):
         raise ValueError('No versioned Linux ELF files found')
     failures = [f'{p} requires GLIBC_{v[0]}.{v[1]}' for p, v in inspected.items() if v > maximum]
+    if bundled_libstdcpp:
+        failures.extend(f'{p} bundles libstdc++.so.6 (should use system C++ runtime)' for p in bundled_libstdcpp)
     if failures:
         raise ValueError('\n'.join(failures))
     return len(inspected), max(inspected.values())

@@ -94,18 +94,24 @@ jobs:
         run: |
           python -m PyInstaller --noconfirm --clean packaging/epub_metadata_editor.spec
           python packaging/package_release.py --platform ${{ matrix.platform }}
+          if [ "${{ matrix.platform }}" = "Linux-x64" ] && [ -f packaging/sbom.cdx.json ]; then
+            cp packaging/sbom.cdx.json release/sbom.cdx.json
+          fi
+        shell: bash
 
       - name: Smoke-test built Windows binary (version + packaged GUI/cover test)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $app = python -c "import app_info; print(app_info.APP_NAME)"
-          & "dist/$app/$app.exe" --version
+          $exe = Join-Path (Resolve-Path "dist/$app") "$app.exe"
+          $p1 = Start-Process -FilePath $exe -ArgumentList @("--version") -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) { exit $p1.ExitCode }
           python tools/package_fixture.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "dist/$app/$app.exe" --config-dir "smoke_cfg" --gui-smoke-test "smoke_cover.epub"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $p2 = Start-Process -FilePath $exe -ArgumentList @("--config-dir", "smoke_cfg", "--gui-smoke-test", "smoke_cover.epub") -Wait -PassThru -NoNewWindow
           Remove-Item -Force -Recurse "smoke_cover.epub","smoke_cfg" -ErrorAction SilentlyContinue
+          if ($p2.ExitCode -ne 0) { exit $p2.ExitCode }
 
       - name: Smoke-test extracted Linux archive
         if: runner.os == 'Linux'
@@ -120,14 +126,17 @@ jobs:
           exe=(unpacked/*/"$APP/$APP")
           "${exe[0]}" --version
           xvfb-run -a "${exe[0]}" --config-dir smoke_cfg --gui-smoke-test smoke_cover.epub
+          rm -rf unpacked smoke_cfg smoke_cover.epub
 
       - name: Smoke-test built macOS bundle
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           APP="$(python -c 'import app_info; print(app_info.APP_NAME)')"
           "./dist/$APP.app/Contents/MacOS/$APP" --version
           python tools/package_fixture.py
           "./dist/$APP.app/Contents/MacOS/$APP" --config-dir smoke_cfg --gui-smoke-test smoke_cover.epub
+          rm -rf smoke_cfg smoke_cover.epub
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

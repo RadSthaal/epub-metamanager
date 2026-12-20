@@ -5005,7 +5005,12 @@ def run_gui_smoke_test(initial_files=None):
     """
     import traceback
     tk_errors = []
-    app = App()
+    if initial_files:
+        for raw in initial_files:
+            p = Path(raw)
+            if not p.exists():
+                raise FileNotFoundError(f'GUI smoke test input not found: {p}')
+    app = App(skip_wizard=True)
     try:
         def _capture_exc(exc, val, tb):
             tk_errors.append(''.join(traceback.format_exception(exc, val, tb)))
