@@ -1,6 +1,6 @@
 # Single-file transaction contract
 
-The reusable persistence module has no UI, parser, database or network dependency. It separates byte identity, an immutable approval, the format transform and validation callbacks, backup publication, commit and refresh. The implementation status in CHECKPOINT.md identifies the consumers connected at each stage.
+The reusable persistence module has no UI, parser, database or network dependency. It separates byte identity, an immutable approval, the format transform and validation callbacks, backup publication, commit and refresh. All document-writing flows (`epub_metadata.py`, `documents.py`, `content_cleanup.py`, `renamer.py`), genre catalog saves (`genres.py`), and credential writes (`credentials.py`) route through `persistence.py` and `mutations.py`.
 
 1. Capture the canonical path, stat identity and streaming SHA-256. A changed identity or digest invalidates the plan. A plan records one operation and immutable pairs of names and approved values. Lists become tuples. Binary resources use hashes.
 2. Hold one nonblocking directory lock across the transaction. This serializes cooperating writes in that folder, including attempts from another process. A busy folder produces a retryable failure. Directory granularity avoids lock-name races across renames and backup numbering. Kernel locks end on process exit. POSIX uses flock on the directory. Windows uses a byte-range lock in a persistent .epub-metamanager.lock. Do not remove that file.

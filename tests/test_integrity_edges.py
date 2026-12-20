@@ -1,4 +1,4 @@
-"""Follow-up integrity checks. Optional validator paths documented in CHECKPOINT.md."""
+"""Follow-up integrity checks. Optional validator paths documented in QUALITY_ASSURANCE.md."""
 
 import gzip
 import io

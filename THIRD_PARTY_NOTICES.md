@@ -22,6 +22,8 @@ This document lists the direct, transitive, native, and build-time open-source c
 | **PyInstaller** | Standalone executable bundler | GPL-2.0 **with PyInstaller Bootloader Exception** (permits distributing standalone applications under any license without GPL contagion, provided the bootloader itself is not modified) |
 | **pytest** | Automated test suite (dev only) | MIT License |
 | **pip-audit** | Dependency vulnerability scanner & CycloneDX SBOM generator (dev only) | Apache-2.0 |
+| **pikepdf** (`requirements-qa.txt`) | Optional isolated QA PDF syntax/metadata validator (QA only, never bundled) | MPL-2.0 |
+| **reportlab** (`requirements-qa.txt`) | Optional isolated QA synthetic PDF fixture generator (QA only, never bundled) | BSD-3-Clause |
 
 ## Included Assets
 

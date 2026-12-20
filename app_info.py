@@ -9,8 +9,8 @@ from pathlib import Path
 APP_NAME = 'EPUB MetaManager'
 APP_ID = 'epub-metamanager'
 APP_ARTIFACT_NAME = 'EPUB-MetaManager'
-APP_VERSION = '1.0.0-beta.3'
-APP_DESCRIPTION = 'Lightweight, offline-first cross-platform desktop editor for EPUB and PDF metadata.'
+APP_VERSION = '1.0.0-beta.4'
+APP_DESCRIPTION = 'Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, and CBT metadata.'
 CONFIG_DIR_NAME = 'EPUBMetaManager'
 LEGACY_CONFIG_DIR_NAMES = ('EPUBMetadataEditor', 'EPUBMetaManager')
 MACOS_BUNDLE_ID = 'io.github.radsthaal.epubmetamanager'
