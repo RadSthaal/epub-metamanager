@@ -17,15 +17,15 @@
 
 ---
 
-## Current Development Status (`v1.0.0-beta.4` Release Candidate)
+## Current Development Status (`v1.0.0-beta.5` Release Candidate)
 
-This source tree is preparing **`v1.0.0-beta.4` (Integrity & Reliability)** as a local release candidate (not yet published). It introduces a shared single-file transaction architecture ([docs/TRANSACTIONS.md](docs/TRANSACTIONS.md)), stronger external-change and cross-process lock safety, conservative copy-on-write EPUB cover replacement, strict FictionBook 2.0 and ComicInfo v2.0 schema enforcement, PDF XMP multilingual preservation, and Linux packaging ABI improvements (using the system `libstdc++.so.6` runtime for Pillow's AVIF codec).
+This source tree is preparing **`v1.0.0-beta.5` (Native Validation, Metadata Normalization & Reliability)** as a local release candidate (not yet published). It builds on the `beta.4` shared single-file transaction architecture ([docs/TRANSACTIONS.md](docs/TRANSACTIONS.md)) and adds:
 
-- Save or discard pending metadata edits before running **Tools → Content Cleanup** (applying cleanup writes directly to disk via the shared transaction protocol).
-- Keep verified `.bak` backups enabled.
-- Edits that a target format cannot represent safely (such as an empty FictionBook author list, FictionBook genre replacement without a standard genre code, or an out-of-range ComicInfo volume number) are refused rather than written invalidly.
+- **Native Document Audit (`Tools → Validate Documents…`):** Read-only, zero-dependency native validation for EPUB 2/3, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT alongside optional official W3C EPUBCheck (`native.*` vs `epubcheck.*` distinct diagnostic namespaces), bounded concurrency, cancellation, sorting/filtering, and text/JSON export. PDF native validation remains unsupported (explicitly reported as `unsupported`, never as passed). Native checks do not claim complete W3C EPUBCheck or full XSD schema equivalence.
+- **Metadata Normalization (`Tools → Normalize Metadata…`):** Configurable profiles (**Conservative**, **Standard**, **Advanced**, **Custom**), detached read-only `GenreCatalog` alias snapshots, explicit selective approval, stale-proposal and conflict rejection, and strict staged-only application (never writing directly to disk; all persistence flows through **Review Changes…** and **Save / Save All**).
+- **Collection Consistency Analysis (`Tools → Collection Consistency Analysis…`):** Bounded one-pass detection of author, publisher, genre, and series spelling variants, missing supported sort keys, duplicate identifiers, and conflicting titles sharing an identifier (review-only suggestions; never auto-merges).
 
-The latest published prebuilt binaries remain `v1.0.0-beta.2` below until `v1.0.0-beta.4` is reviewed and released.
+Save or discard pending metadata edits before running **Tools → Content Cleanup**. Keep verified `.bak` backups enabled. The latest published prebuilt binaries remain `v1.0.0-beta.2` below until `v1.0.0-beta.5` is reviewed and released.
 
 ## Download (Latest Published Prerelease: `v1.0.0-beta.2`)
 
@@ -70,6 +70,14 @@ Standalone portable archives are available on the [GitHub Release page](https://
 |---|---|
 | ![EPUBCheck Validation](assets/screenshots/epubcheck_dialog.png) | ![Settings Dialog](assets/screenshots/settings_dark.png) |
 
+| Validate Documents (Native & EPUBCheck) | Normalize Metadata (Staged Preview) |
+|---|---|
+| ![Validate Documents](assets/screenshots/validate_documents.png) | ![Normalize Metadata](assets/screenshots/normalize_metadata.png) |
+
+| Collection Consistency Analysis (Review Only) | |
+|---|---|
+| ![Collection Consistency Analysis](assets/screenshots/collection_consistency.png) | |
+
 *(All screenshots above use synthetic placeholder books, neutral paths, and synthetic generated covers.)*
 
 ---
@@ -90,7 +98,8 @@ Standalone portable archives are available on the [GitHub Release page](https://
 - **Cover preview and replacement (EPUB, FB2, FB2.ZIP):** Preview existing covers (with EXIF normalization, CMYK handling, and cross-platform Tk PNG fallback), replace with local JPEG/PNG images (enforcing extension/MIME consistency), or browse covers from configured online providers. CBZ displays page 1 as a read-only cover preview.
 - **Metadata Change Review:** **Review** opens a side-by-side Original vs. Proposed comparison for the current book or all modified books, showing **Added**, **Modified**, **Removed**, or **Unchanged** status (changed-only by default with a *Show unchanged fields* toggle), side-by-side cover thumbnails, and per-field or per-book revert.
 - **Content Cleanup & Visual Preview (EPUB):** **Tools → Content Cleanup** scans EPUB XHTML/XML for unwanted promotional hyperlinks or standalone URLs matching user-specified domains, with saved domain profiles, per-item review checkboxes, a safe offline hover preview (600 ms) and resizable side-by-side **Before / After** visual preview (zero JavaScript, zero network access, exact cleanup engine parity), backups, and atomic saves. Copyright notices, rights statements, internal anchors, footnotes, and navigation are preserved.
-- **Optional Local EPUBCheck Validation:** **Tools → Validate EPUB with EPUBCheck…** runs a user-configured local W3C `epubcheck.jar` + Java runtime read-only against the selected EPUB, displaying structured Fatal/Error/Warning diagnostics with resource locations and local Markdown/JSON export. Java and EPUBCheck are strictly optional and never downloaded automatically.
+- **Native Document Validation & Optional EPUBCheck:** **Tools → Validate Documents…** validates current, selected, or all loaded EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT documents read-only via the integrated zero-dependency Native Document Audit engine (`native.*`), with optional side-by-side W3C EPUBCheck execution for EPUB (`epubcheck.*`), cancellation, filtering, sorting, and text/JSON export. PDF native validation is explicitly reported as unsupported. **Tools → Validate EPUB with EPUBCheck…** remains available for standalone local EPUBCheck validation.
+- **Metadata Normalization & Collection Consistency:** **Tools → Normalize Metadata…** proposes deterministic metadata cleanups under Conservative, Standard, Advanced, or Custom profiles using detached read-only `GenreCatalog` snapshots, selective approval, conflict/staleness guards, and staged-only in-memory updates persisted through the shared transaction protocol. **Tools → Collection Consistency Analysis…** surfaces spelling variants, missing supported sort keys, duplicate identifiers, and conflicting titles as review-only suggestions.
 
 ### File Safety and Integrity
 - **Shared single-file transaction protocol ([docs/TRANSACTIONS.md](docs/TRANSACTIONS.md)):** All document saves, backup restorations, Content Cleanup writes, renames, genre catalog updates, and credential saves route through `persistence.py` and `mutations.py`, combining streaming SHA-256 content snapshots, non-blocking directory locking (`flock` on POSIX, byte-range lock file `.epub-metamanager.lock` on Windows), private candidate validation, verified exclusive backup publication, atomic `os.replace`, and post-commit refresh status reporting.
@@ -120,15 +129,16 @@ Standalone portable archives are available on the [GitHub Release page](https://
 
 ## Testing and Verification
 
-- **Automated test suite (`v1.0.0-beta.4` local RC):** **224 tests across 19 test modules** (`pytest -v tests`) covering the shared transaction protocol (`persistence.py` / `mutations.py`), Windows NTFS stat/fstat and cross-process locking, EPUB 2/3, PDF (including isolated `pikepdf`/`reportlab` syntax & preservation validation), FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT round-trips validated against complete pinned official FictionBook 2.0 (`gribuser/fb2`) and Anansi ComicInfo v2.0 (`anansi-project/comicinfo`) XSD schemas, archive-entry & comment preservation, copy-on-write shared cover protection, Content Cleanup selection/anchor/copyright/tail-text safety, high-DPI (`1024×768 @ 144 DPI`) dialog accessibility, credential encryption, RAM-only RFC 9111 caching, and packaged executable smoke tests.
-- **Cross-platform local verification (`v1.0.0-beta.4` RC):** Verified on native **Windows 11 x64** (`Python 3.13.17`, including built Windows `.exe` `--gui-smoke-test` and `test_28_extracted_package`, official EPUBCheck `v5.4.0`, official XSDs, and isolated `pikepdf`/`reportlab` QA validation) and **Ubuntu 26.04.1 LTS WSL2 / WSLg** (`Python 3.14.4`, Xvfb full suite, High-DPI `144 DPI` audit suite, live WSLg `--gui-smoke-test`, and local Linux PyInstaller build + ELF ABI inspection + packaged `test_28_extracted_package`). Official Ubuntu 22.04 (`GLIBC <= 2.35`) Linux builds and native macOS (`arm64`/`x64`) builds remain to be exercised by GitHub Actions once approved.
-- **Real-world EPUB compatibility audit (W3C EPUBCheck `v5.4.0`):** Re-verified on the `v1.0.0-beta.4` branch (`fbe8151b`) using temporary copies against 303 real-world EPUB files (302 DRM-free EPUB 2/3 files tested: 178 EPUB 2.0, 124 EPUB 3.0; 1 structurally invalid file missing `META-INF/container.xml` safely refused):
-  - **302/302** passed all checks across **604** metadata editing operations (**604/604** round-trips) and **299/299** cover replacements.
-  - **0** newly introduced EPUBCheck errors or warnings (strict per-book `(severity, ID, resource, message)` comparison).
-  - **302/302** preserved unrelated archive-entry contents and `mimetype` rules; **302/302** backups restored byte-for-byte; **303/303** original files verified unchanged via SHA-256.
-  - Note: Unmodified archive entries retain their original uncompressed content byte-for-byte while the outer ZIP container is rewritten atomically on save.
+- **Automated test suite (`v1.0.0-beta.5` local RC):** **401 tests across 32 test modules** (`pytest -q tests`), combining the `beta.4` transaction/format/GUI suite, the integrated Native Document Audit (`0.4.1`) and Metadata Normalizer (`0.2.1`) suites, and full integration/cross-feature tests:
+  - **Windows 11 x64 (`Python 3.13.17`, with `EPUBCHECK_JAR`, pinned official `FB2_SCHEMA` & `COMIC_SCHEMA`, and built `v1.0.0-beta.5` EXE):** **399 passed, 0 failed, 2 skipped** (`12` subtests passed). Independent `pikepdf`/`reportlab` syntax validation also passed in an isolated QA venv (`requirements-qa.txt`).
+  - **Ubuntu 26.04.1 LTS WSL2 / WSLg (`Python 3.14.4`, `Tk 8.6`):** Full Xvfb suite, High-DPI (`1024×768 @ 144 DPI`) five-dialog accessibility audit, live WSLg `--gui-smoke-test`, and local Linux PyInstaller build + ELF ABI inspection (`libstdc++.so.6` excluded, zero `GLIBCXX`/`CXXABI` versioned symbols) + packaged `test_28_extracted_package`.
+- **Real-world multi-format corpus audit (`1,291` documents across 13 format categories):** Audited read-only originals with disposable write copies (`tools/corpus_audit_runner.py`, `1,291/1,291` original SHA-256 unchanged):
+  - **391/391** unsupported future formats (`CBR`, `CB7`, `MOBI`, `AZW3`) safely refused.
+  - **895/895** eligible supported documents (`100` EPUB2, `100` EPUB3, `99` unencrypted PDF, `99` valid FB2 × 4 containers, `100` CBZ, `100` CBT) passed individual + combined edits, resource preservation, post-edit validation (`0` new EPUBCheck regressions), and byte-identical backup restoration (`5` unreadable/encrypted originals safely refused at open: `1` encrypted PDF + `1` malformed FB2 without `<title-info>` and its `3` repackaged derivatives).
+  - **895/895** normalization dry-runs passed idempotence (`0` failures), and **Collection Consistency** scanned all `895` opened documents in `691.8 ms`.
+- **Private real-world EPUB compatibility audit (W3C EPUBCheck `v5.4.0`):** Re-verified across all 303 private EPUB files (`302/302` eligible EPUB 2/3 passed, `604/604` round-trips, `299/299` cover replacements, `0` new EPUBCheck regressions, `303/303` original SHA-256 unchanged).
 
-See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix, audit methodology, reproduction instructions, and known limitations, [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) for the single-file transaction contract, and [ROADMAP.md](ROADMAP.md) for potential future improvements.
+See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix, Native vs. External validator comparisons, and known limitations; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) for system architecture and transaction guarantees; and [ROADMAP.md](ROADMAP.md) for future directions.
 
 ---
 
@@ -223,6 +233,7 @@ pip-audit
 ## Documentation, Privacy & Licenses
 
 - [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) — Detailed feature verification matrix, test suite overview, and known limitations
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Modular monolith architecture and verification boundaries
 - [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) — Shared single-file transaction and persistence contract
 - [ROADMAP.md](ROADMAP.md) — Potential future improvements
 - [LICENSE](LICENSE) — MIT License (`Copyright (c) 2026 RadSthaal`)

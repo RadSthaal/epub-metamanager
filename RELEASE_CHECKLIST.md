@@ -1,36 +1,34 @@
-# Release Checklist (`v1.0.0-beta.4`)
+# Release Checklist (`v1.0.0-beta.5`)
 
-Verification checklist for **EPUB MetaManager** `v1.0.0-beta.4` — Integrity & Reliability (local release candidate pending independent review and owner approval).
+Verification checklist for **EPUB MetaManager** `v1.0.0-beta.5` — Native Validation, Metadata Normalization & Reliability (local release candidate pending independent review and explicit owner approval).
 
-## 1. Version, Identity & Legal
+## 1. Version, Identity & Licensing Compliance
 
-- [x] Product identity centralized in `app_info.py` (`EPUB MetaManager`, `APP_VERSION = '1.0.0-beta.4'`, `MIT License`, `Copyright (c) 2026 RadSthaal`).
-- [x] SemVer comparison verifies `1.0.0-beta.4` > `1.0.0-beta.3` > `1.0.0-beta.2` > `1.0.0-beta.1`.
-- [x] MIT `LICENSE`, `THIRD_PARTY_NOTICES.md` (including BSD-3-Clause FictionBook 2.0 `FictionBookGenres.xsd` notice), `PRIVACY.md`, `SECURITY.md`, and `docs/PROVIDER_TERMS.md` are current (zero new runtime dependencies added).
-- [x] Existing `v1.0.0-beta.1`, `v1.0.0-beta.2`, and unpublished draft `v1.0.0-beta.3` tags/releases remain untouched.
+- [x] Product identity centralized in `app_info.py` (`EPUB MetaManager`, `APP_VERSION = '1.0.0-beta.5'`, `MIT License`, `Copyright (c) 2026 RadSthaal`).
+- [x] SemVer comparison verifies `1.0.0-beta.5` > `1.0.0-beta.4` > `1.0.0-beta.3` > `1.0.0-beta.2` > `1.0.0-beta.1`.
+- [x] Mandatory licensing audit completed: zero GPL/AGPL/LGPL runtime dependencies; FictionBook genre vocabulary accurately documented as `BSD-2-Clause` (`LICENSES/BSD-2-Clause-FictionBook.txt`); Anansi ComicInfo v2.0 documented as `MIT` (`LICENSES/MIT-Anansi-ComicInfo.txt`); `LICENSES/` directory bundled into PyInstaller builds and release archives.
+- [x] Existing `v1.0.0-beta.1`, `v1.0.0-beta.2`, and unpublished draft `v1.0.0-beta.3` tags/releases remain untouched; `integration/beta4-astra` branch (`5ac31c2`) preserved untouched.
 
-## 2. Privacy, Credential Hygiene & Repository Cleanliness
+## 2. Privacy, Hygiene & Reference Safety
 
-- [x] Zero commercial EPUB, PDF, FB2, FBZ, CBZ, or CBT files tracked in Git.
-- [x] Zero credentials, API keys, tokens, `settings.json`, `credentials.enc`, `credentials.json`, `metadata_cache.db`, or `.epub-metamanager.lock` tracked in Git.
-- [x] `.epubcheck_reports/` remains strictly gitignored and excluded from all review and release archives.
-- [x] Screenshots in `assets/screenshots/` use only synthetic books, neutral paths, and synthetic covers.
-- [x] Public documentation contains aggregate statistics only (no private book titles, authors, filenames, ISBNs, individual file hashes, covers, or raw validation logs).
-- [x] Automated release archive verification rejects `.env`, `.epub-metamanager.lock`, `.epub`, `.pdf`, `.fb2`, `.fbz`, `.fb2.gz`, `.cbz`, `.cbt` and scans packed entries for JWT / Google API key patterns.
+- [x] Zero commercial books, corpus files, private reports, or reference archives tracked in Git or included in review/release archives.
+- [x] `.epubcheck_reports/` remains gitignored and excluded; external corpus (`EPUB-MetaManager-RealWorld-Corpus`) kept strictly read-only (`1,291/1,291` SHA-256 unchanged).
+- [x] Zero credentials, API keys, tokens, `settings.json`, `credentials.enc`, `credentials.json`, `metadata_cache.db`, or `.epub-metamanager.lock` tracked in Git or allowed in release archives.
+- [x] All `assets/screenshots/` (including `validate_documents.png`, `normalize_metadata.png`, `collection_consistency.png`) use synthetic placeholder books and synthetic covers only.
 
-## 3. Testing, Integrity & Compatibility
+## 3. Integration, Audits & Cross-Platform Testing
 
-- [x] Shared single-file transaction architecture (`persistence.py`, `mutations.py`) verified across all document write paths, backup restores, Content Cleanup, renames, genre catalog saves, and credential saves.
-- [x] Windows NTFS `lstat`/`fstat` `st_ctime_ns` divergence fixed and verified across all eight supported document formats (`tests/test_windows_persistence.py`), plus Windows read-only candidate temp cleanup and cross-process locking.
-- [x] Complete Windows 11 x64 (`Python 3.13.17`) suite passes with `EPUBCHECK_JAR`, official `FB2_SCHEMA`/`COMIC_SCHEMA`, and built Windows EXE (`METAMANAGER_EXE`), plus independent `pikepdf`/`reportlab` QA PDF validation.
-- [x] Complete Ubuntu 26.04.1 LTS WSL2 (`Python 3.14.4`) verification passes under Xvfb, High-DPI (`1024×768 @ 144 DPI`), live WSLg `--gui-smoke-test`, and local Linux PyInstaller build (`libstdc++.so.6` excluded, zero `GLIBCXX`/`CXXABI` versioned symbols, `test_28_extracted_package` passed).
-- [x] Full 303-book real-world EPUB compatibility audit re-verified with W3C EPUBCheck `v5.4.0` (`302/302` passed, `604/604` round-trips, `299/299` cover replacements, `0` new regressions, `303/303` originals unchanged via SHA-256).
-- [x] `pip-audit` reports `0` known vulnerabilities and `packaging/sbom.cdx.json` is regenerated.
+- [x] Native Document Audit (`0.4.1`) integrated directly via Python API (`native_validation.py`, **Tools → Validate Documents…**) with distinct `native.*` / `epubcheck.*` namespaces, cancellation, stale-callback guards, and explicit `unsupported` PDF handling.
+- [x] Metadata Normalizer (`0.2.1`) and Collection Consistency Analysis integrated (`normalization.py`, **Tools → Normalize Metadata…**, **Tools → Collection Consistency Analysis…**) with detached read-only `GenreCatalog` snapshots, staged-only application, undo/redo, and shared `persistence.py`/`mutations.py` transaction safety.
+- [x] Windows 11 x64 (`Python 3.13.17`) full regression suite passes (`399 passed, 0 failed, 2 skipped` with built `v1.0.0-beta.5` EXE, `EPUBCHECK_JAR`, pinned official `FB2_SCHEMA` & `COMIC_SCHEMA`, plus independent `pikepdf`/`reportlab` QA validation).
+- [x] Ubuntu 26.04.1 LTS WSL2 / WSLg verification completed (Xvfb full suite, High-DPI `1024×768 @ 144 DPI` five-dialog audit, WSLg `--gui-smoke-test`, local Linux PyInstaller build + ELF ABI scan + `LICENSES/` check + `test_28_extracted_package`).
+- [x] Full 1,291-document real-world corpus audit (`T4`/`T3`) completed (`895/895` eligible supported passed, `391/391` unsupported refused, `0` failures, `0` new EPUBCheck regressions, `1,291/1,291` SHA-256 unchanged).
+- [x] Private 303-book EPUBCheck `v5.4.0` compatibility audit (`T5`) re-verified (`302/302` passed, `0` new regressions, `303/303` SHA-256 unchanged).
+- [x] `pip-audit` reports `0` known vulnerabilities; `packaging/sbom.cdx.json` regenerated; CodeQL Alert #1 & #2 remediations intact.
 - [ ] Local branch reviewed, merged/pushed to `origin/main` after explicit owner approval, and all GitHub Actions CI + CodeQL jobs pass on `main`.
 
-## 4. Cross-Platform Packaging & Draft Prerelease
+## 4. Official Cross-Platform Packaging & Release (Deferred Pending Approval)
 
-- [ ] Annotated tag `v1.0.0-beta.4` pushed to trigger `.github/workflows/release.yml` (after explicit owner approval).
-- [ ] All four official portable archives built and smoke-tested (`Windows-x64.zip`, `Linux-x64.tar.gz` on `ubuntu-22.04` enforcing `GLIBC <= 2.35` and no bundled `libstdc++.so.6`, `macOS-arm64.zip`, `macOS-x64.zip`) with verified `SHA256SUMS.txt`, standalone `sbom.cdx.json`, and GitHub Artifact Attestations.
-- [ ] VirusTotal verification completed for official `v1.0.0-beta.4` release artifacts.
-- [ ] Draft prerelease reviewed and manually published on GitHub.
+- [ ] Annotated tag `v1.0.0-beta.5` pushed to trigger `.github/workflows/release.yml` (after explicit owner approval).
+- [ ] All four official portable archives built and smoke-tested (`Windows-x64.zip`, `Linux-x64.tar.gz` on `ubuntu-22.04` enforcing `GLIBC <= 2.35` and no bundled `libstdc++.so.6`, `macOS-arm64.zip`, `macOS-x64.zip`) with `SHA256SUMS.txt`, standalone `sbom.cdx.json`, and GitHub Artifact Attestations.
+- [ ] Native bare-metal Linux and macOS interactive desktop testing and VirusTotal verification completed prior to public release publication.
