@@ -2748,7 +2748,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     note_txt = nv.NATIVE_LIMITATIONS_NOTE
     if not jar_found:
         note_txt += ' Official EPUBCheck is not currently configured (configure in Tools → Validate EPUB with EPUBCheck…).'
-    ttk.Label(d, text=note_txt, wraplength=920, justify='left', foreground='#666666').pack(
+    ttk.Label(d, text=note_txt, wraplength=860, justify='left', foreground='#666666').pack(
         fill='x', padx=10, pady=(0, 4)
     )
 
@@ -2776,18 +2776,18 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     # Reserve action buttons BEFORE expandable panes (high-DPI / 1024x768 accessibility)
     bt = ttk.Frame(d)
     bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
-    run_btn = ttk.Button(bt, text='Validate')
-    run_btn.pack(side='left', padx=(0, 4))
-    cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
-    cancel_btn.pack(side='left', padx=4)
-    copy_btn = ttk.Button(bt, text='Copy Report', state='disabled')
-    copy_btn.pack(side='left', padx=4)
-    exp_txt_btn = ttk.Button(bt, text='Export Text…', state='disabled')
-    exp_txt_btn.pack(side='left', padx=4)
-    exp_json_btn = ttk.Button(bt, text='Export JSON…', state='disabled')
-    exp_json_btn.pack(side='left', padx=4)
     close_btn = ttk.Button(bt, text='Close', command=d.destroy)
-    close_btn.pack(side='right')
+    close_btn.pack(side='right', padx=(4, 0))
+    run_btn = ttk.Button(bt, text='Validate')
+    run_btn.pack(side='left', padx=(0, 3))
+    cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
+    cancel_btn.pack(side='left', padx=3)
+    copy_btn = ttk.Button(bt, text='Copy Report', state='disabled')
+    copy_btn.pack(side='left', padx=3)
+    exp_txt_btn = ttk.Button(bt, text='Export Text…', state='disabled')
+    exp_txt_btn.pack(side='left', padx=3)
+    exp_json_btn = ttk.Button(bt, text='Export JSON…', state='disabled')
+    exp_json_btn.pack(side='left', padx=3)
 
     pw = ttk.PanedWindow(d, orient='vertical')
     pw.pack(fill='both', expand=True, padx=10, pady=2)
@@ -3130,11 +3130,11 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
         text='Approved changes are staged in memory only (never written directly to disk). '
              'Use Review Changes… and Save / Save All to persist via the shared transaction protocol. '
              'Ambiguous and review-required proposals are unchecked by default.',
-        wraplength=960, justify='left', foreground='#666666',
+        wraplength=860, justify='left', foreground='#666666',
     ).pack(fill='x', padx=10, pady=(0, 4))
 
     sel_bar = ttk.Frame(d)
-    sel_bar.pack(fill='x', padx=10, pady=(0, 4))
+    sel_bar.pack(fill='x', padx=10, pady=(0, 2))
     sel_safe_btn = ttk.Button(sel_bar, text='Select Low-Risk Only')
     sel_safe_btn.pack(side='left', padx=(0, 4))
     sel_all_btn = ttk.Button(sel_bar, text='Select All (Non-Conflicting)')
@@ -3142,19 +3142,19 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
     desel_btn = ttk.Button(sel_bar, text='Deselect All')
     desel_btn.pack(side='left', padx=4)
     summary_var = tk.StringVar(value='Click Analyze to scan metadata and generate proposals.')
-    ttk.Label(sel_bar, textvariable=summary_var).pack(side='left', padx=(12, 4))
+    ttk.Label(d, textvariable=summary_var, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
 
     # Reserve action bar BEFORE expandable results pane (high-DPI / 1024x768)
     bt = ttk.Frame(d)
     bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
+    close_btn = ttk.Button(bt, text='Close', command=d.destroy)
+    close_btn.pack(side='right', padx=(4, 0))
     analyze_btn = ttk.Button(bt, text='Analyze')
     analyze_btn.pack(side='left', padx=(0, 4))
     apply_btn = ttk.Button(bt, text='Apply Approved to Staged', state='disabled')
     apply_btn.pack(side='left', padx=4)
     review_btn = ttk.Button(bt, text='Review Changes…', command=lambda: open_review_all_changes(app))
     review_btn.pack(side='left', padx=4)
-    close_btn = ttk.Button(bt, text='Close', command=d.destroy)
-    close_btn.pack(side='right')
 
     pw = ttk.PanedWindow(d, orient='vertical')
     pw.pack(fill='both', expand=True, padx=10, pady=2)
@@ -3456,15 +3456,20 @@ def open_collection_consistency(app):
         text='Identifies spelling/case variants across authors, publishers, genres, and series, missing sort keys '
              '(where supported), duplicate identifiers, and conflicting titles sharing an identifier. '
              'Similarity groupings are review suggestions only — distinct works or people are never merged automatically.',
-        wraplength=880, justify='left', foreground='#666666',
+        wraplength=860, justify='left', foreground='#666666',
     ).pack(fill='x', padx=10, pady=(8, 4))
 
+    hdr_bar = ttk.Frame(d)
+    hdr_bar.pack(fill='x', padx=10, pady=(0, 4))
     summary_var = tk.StringVar(value=f'Ready to analyze {len(app.books)} loaded document(s).')
-    ttk.Label(d, textvariable=summary_var, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
+    ttk.Label(hdr_bar, textvariable=summary_var, anchor='w').pack(side='left', fill='x', expand=True)
+    ttk.Button(hdr_bar, text='Detect Duplicates…', command=lambda: open_duplicates_dialog(app)).pack(side='right', padx=(4, 0))
+    ttk.Button(hdr_bar, text='Metadata Audit…', command=lambda: open_audit_dialog(app)).pack(side='right', padx=4)
 
-    # Reserve action bar BEFORE expandable pane
+    # Reserve action bar BEFORE expandable pane (high-DPI / 1024x768)
     bt = ttk.Frame(d)
     bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
+    ttk.Button(bt, text='Close', command=d.destroy).pack(side='right', padx=(4, 0))
     run_btn = ttk.Button(bt, text='Analyze')
     run_btn.pack(side='left', padx=(0, 4))
     cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
@@ -3473,9 +3478,6 @@ def open_collection_consistency(app):
     copy_btn.pack(side='left', padx=4)
     exp_btn = ttk.Button(bt, text='Export JSON…', state='disabled')
     exp_btn.pack(side='left', padx=4)
-    ttk.Button(bt, text='Metadata Audit…', command=lambda: open_audit_dialog(app)).pack(side='left', padx=4)
-    ttk.Button(bt, text='Detect Duplicates…', command=lambda: open_duplicates_dialog(app)).pack(side='left', padx=4)
-    ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
 
     pw = ttk.PanedWindow(d, orient='vertical')
     pw.pack(fill='both', expand=True, padx=10, pady=2)
