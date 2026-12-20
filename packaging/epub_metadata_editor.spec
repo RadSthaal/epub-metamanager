@@ -22,6 +22,8 @@ if sys.platform == 'win32':
 datas = [
     (str(ROOT / 'assets'), 'assets'),
 ]
+if (ROOT / 'LICENSES').is_dir():
+    datas.append((str(ROOT / 'LICENSES'), 'LICENSES'))
 for doc_name in ('LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md'):
     p = ROOT / doc_name
     if p.is_file():

@@ -81,6 +81,11 @@ def package_release(platform_tag, dist_dir=None, out_dir=None):
         dp = ROOT / doc_name
         if dp.is_file():
             extra_docs.append((doc_name, dp.read_bytes()))
+    lic_dir = ROOT / 'LICENSES'
+    if lic_dir.is_dir():
+        for lp in sorted(lic_dir.iterdir()):
+            if lp.is_file() and not lp.is_symlink():
+                extra_docs.append((f'LICENSES/{lp.name}', lp.read_bytes()))
     sbom = ROOT / 'packaging' / 'sbom.cdx.json'
     if sbom.is_file():
         extra_docs.append(('sbom.cdx.json', sbom.read_bytes()))

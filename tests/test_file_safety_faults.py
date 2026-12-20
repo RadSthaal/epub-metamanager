@@ -606,3 +606,51 @@ def test_provider_opaque_session_cred_scope_and_inflight_isolation():
     assert ram.stats()["meta_entries"] == 0
 
 
+def test_restore_backup_allows_preexisting_duplicate_manifest_id_while_strict_flags_it(tmp_path):
+    """Real-world EPUBs with pre-existing duplicate manifest IDs must restore their own .bak cleanly."""
+    p = tmp_path / "dup_manifest.epub"
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        '</rootfiles></container>'
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:dddddddd-dddd-4ddd-8ddd-dddddddddddd</dc:identifier>'
+        '<dc:title>Dup Manifest</dc:title><dc:language>en</dc:language>'
+        '<meta property="dcterms:modified">2025-01-01T00:00:00Z</meta>'
+        '</metadata>'
+        '<manifest>'
+        '<item id="dup" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="dup" href="ch2.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest>'
+        '<spine><itemref idref="dup"/></spine>'
+        '</package>'
+    )
+    ch = '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>C</title></head><body><p>Hi</p></body></html>'
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr("META-INF/container.xml", container, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/content.opf", opf, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/ch1.xhtml", ch, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("OEBPS/ch2.xhtml", ch, compress_type=zipfile.ZIP_DEFLATED)
+
+    orig = p.read_bytes()
+    strict = em.validate_epub(p, structural_only=False)
+    assert not strict["ok"] and any("Duplicate manifest item id" in e for e in strict["errors"])
+    struct = em.validate_epub(p, structural_only=True)
+    assert struct["ok"] and any("Duplicate manifest item id" in w for w in struct["warnings"])
+
+    b = em.Book(p)
+    b.fields["title"] = "Edited Title"
+    assert b.save(backup=True)
+    baks = em.list_backups(p)
+    assert len(baks) == 1
+    em.restore_backup(p, baks[0]["path"], expected=b.snapshot)
+    assert p.read_bytes() == orig
+
+
+

@@ -879,7 +879,10 @@ def validate_epub(path, structural_only=False):
             for it in man.findall(q(OPF, 'item')):
                 iid, href = it.get('id') or '', it.get('href') or ''
                 if iid in ids:
-                    errors.append(f'Duplicate manifest item id: {iid}')
+                    if structural_only:
+                        warnings.append(f'Duplicate manifest item id: {iid}')
+                    else:
+                        errors.append(f'Duplicate manifest item id: {iid}')
                 ids.add(iid)
                 resolved = opf.resolve(opf_dir, href)
                 if not resolved or resolved not in names:
