@@ -2703,3 +2703,343 @@ def open_check_updates(app):
             app._post(lambda err=str(e): lbl.config(text=f'Update check failed (offline or network error):\n{err}') if d.winfo_exists() else None)
 
     threading.Thread(target=worker, daemon=True).start()
+
+
+def open_validate_documents(app, initial_scope=None, initial_engine=None):
+    """Unified Validate Documents dialog supporting Native Document Audit and Official EPUBCheck."""
+    import native_validation as nv
+
+    if not app.books:
+        messagebox.showinfo('Validate Documents', 'Load one or more documents first.', parent=app)
+        return
+
+    d = _prep_dialog(app, 'Validate Documents', 960, 620)
+    d.minsize(720, 460)
+
+    sel_books = app.selected_books() if hasattr(app, 'selected_books') else []
+    default_scope = initial_scope or ('selected' if len(sel_books) > 1 else ('current' if app.cur else 'all'))
+    scope_var = tk.StringVar(value=default_scope)
+    engine_var = tk.StringVar(value=initial_engine or 'native')
+    sev_filter_var = tk.StringVar(value='all')
+    eng_filter_var = tk.StringVar(value='all')
+    search_var = tk.StringVar(value='')
+
+    state = {
+        'run_id': 0,
+        'cancel_event': None,
+        'running': False,
+        'report': None,
+        'sort_col': 'document',
+        'sort_rev': False,
+        'row_meta': {},
+    }
+
+    ctrl = ttk.Frame(d)
+    ctrl.pack(fill='x', padx=10, pady=(8, 4))
+    ttk.Label(ctrl, text='Scope:').pack(side='left')
+    for val, lbl in (('current', 'Current'), ('selected', 'Selected'), ('all', 'All loaded')):
+        ttk.Radiobutton(ctrl, text=lbl, value=val, variable=scope_var).pack(side='left', padx=(4, 6))
+    ttk.Separator(ctrl, orient='vertical').pack(side='left', fill='y', padx=8)
+    ttk.Label(ctrl, text='Engine:').pack(side='left')
+    for val, lbl in (('native', 'Native'), ('epubcheck', 'EPUBCheck (EPUB)'), ('both', 'Both (EPUB)')):
+        ttk.Radiobutton(ctrl, text=lbl, value=val, variable=engine_var).pack(side='left', padx=(4, 6))
+
+    jar_found = detect_epubcheck_jar(app.settings.get('epubcheck_jar', ''))
+    note_txt = nv.NATIVE_LIMITATIONS_NOTE
+    if not jar_found:
+        note_txt += ' Official EPUBCheck is not currently configured (configure in Tools → Validate EPUB with EPUBCheck…).'
+    ttk.Label(d, text=note_txt, wraplength=920, justify='left', foreground='#666666').pack(
+        fill='x', padx=10, pady=(0, 4)
+    )
+
+    flt = ttk.Frame(d)
+    flt.pack(fill='x', padx=10, pady=(0, 4))
+    ttk.Label(flt, text='Severity:').pack(side='left')
+    sev_cb = ttk.Combobox(
+        flt, textvariable=sev_filter_var, state='readonly', width=12,
+        values=('all', 'errors', 'warnings', 'advisories', 'status'),
+    )
+    sev_cb.pack(side='left', padx=(4, 10))
+    ttk.Label(flt, text='Engine filter:').pack(side='left')
+    eng_cb = ttk.Combobox(
+        flt, textvariable=eng_filter_var, state='readonly', width=12,
+        values=('all', 'native', 'epubcheck'),
+    )
+    eng_cb.pack(side='left', padx=(4, 10))
+    ttk.Label(flt, text='Filter:').pack(side='left')
+    search_ent = ttk.Entry(flt, textvariable=search_var, width=26)
+    search_ent.pack(side='left', padx=(4, 6))
+
+    summary_var = tk.StringVar(value='Ready. Select scope and engine, then click Validate.')
+    ttk.Label(d, textvariable=summary_var, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
+
+    # Reserve action buttons BEFORE expandable panes (high-DPI / 1024x768 accessibility)
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
+    run_btn = ttk.Button(bt, text='Validate')
+    run_btn.pack(side='left', padx=(0, 4))
+    cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
+    cancel_btn.pack(side='left', padx=4)
+    copy_btn = ttk.Button(bt, text='Copy Report', state='disabled')
+    copy_btn.pack(side='left', padx=4)
+    exp_txt_btn = ttk.Button(bt, text='Export Text…', state='disabled')
+    exp_txt_btn.pack(side='left', padx=4)
+    exp_json_btn = ttk.Button(bt, text='Export JSON…', state='disabled')
+    exp_json_btn.pack(side='left', padx=4)
+    close_btn = ttk.Button(bt, text='Close', command=d.destroy)
+    close_btn.pack(side='right')
+
+    pw = ttk.PanedWindow(d, orient='vertical')
+    pw.pack(fill='both', expand=True, padx=10, pady=2)
+
+    top_pane = ttk.Frame(pw)
+    cols = ('document', 'format', 'validator', 'status', 'severity', 'id', 'resource', 'message')
+    tv = ttk.Treeview(top_pane, columns=cols, show='headings', height=12)
+    col_cfg = [
+        ('document', 'Document', 150),
+        ('format', 'Format', 68),
+        ('validator', 'Validator', 120),
+        ('status', 'Status', 110),
+        ('severity', 'Severity', 72),
+        ('id', 'Diagnostic ID', 150),
+        ('resource', 'Resource', 120),
+        ('message', 'Message', 260),
+    ]
+    for cid, label, w in col_cfg:
+        tv.heading(cid, text=label, command=lambda c=cid: _sort_by(c))
+        tv.column(cid, width=w, minwidth=50)
+    vsb = ttk.Scrollbar(top_pane, orient='vertical', command=tv.yview)
+    hsb = ttk.Scrollbar(top_pane, orient='horizontal', command=tv.xview)
+    tv.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+    tv.grid(row=0, column=0, sticky='nsew')
+    vsb.grid(row=0, column=1, sticky='ns')
+    hsb.grid(row=1, column=0, sticky='ew')
+    top_pane.rowconfigure(0, weight=1)
+    top_pane.columnconfigure(0, weight=1)
+    pw.add(top_pane, weight=3)
+
+    det_pane = ttk.LabelFrame(pw, text='Selected Finding / Outcome Details')
+    det_txt = tk.Text(det_pane, height=6, wrap='word', font='TkDefaultFont', padx=6, pady=6)
+    det_vsb = ttk.Scrollbar(det_pane, orient='vertical', command=det_txt.yview)
+    det_txt.configure(yscrollcommand=det_vsb.set, state='disabled')
+    det_txt.pack(side='left', fill='both', expand=True)
+    det_vsb.pack(side='right', fill='y')
+    pw.add(det_pane, weight=1)
+
+    def _set_detail(text):
+        det_txt.config(state='normal')
+        det_txt.delete('1.0', 'end')
+        det_txt.insert('1.0', text)
+        det_txt.config(state='disabled')
+
+    def _targets():
+        sc = scope_var.get()
+        if sc == 'current':
+            return [app.cur] if app.cur is not None else []
+        if sc == 'selected':
+            s = app.selected_books() if hasattr(app, 'selected_books') else []
+            return s or ([app.cur] if app.cur is not None else [])
+        return [app.books[k] for k in app.book_order if k in app.books]
+
+    def _render_rows(*_a):
+        tv.delete(*tv.get_children())
+        state['row_meta'].clear()
+        rep = state['report']
+        if rep is None:
+            return
+        sf = sev_filter_var.get()
+        ef = eng_filter_var.get()
+        q = search_var.get().strip().casefold()
+
+        rows = []
+        for o in rep.outcomes:
+            if ef != 'all' and o.engine != ef:
+                continue
+            val_lbl = f'{o.validator} {o.validator_version}'.strip()
+            if not o.diagnostics or sf == 'status':
+                row_tuple = (
+                    o.document_name, o.format_label, val_lbl, o.status,
+                    '—', '—', '', o.summary,
+                )
+                detail = (
+                    f'Document: {o.document_name} ({o.format_label})\n'
+                    f'Validator: {val_lbl}\n'
+                    f'Status: {o.status} (complete={o.complete}, elapsed={o.elapsed_ms:.1f} ms)\n'
+                    f'Counts: {o.errors} error(s), {o.warnings} warning(s), {o.advisories} advisory(s)\n'
+                    f'Summary: {o.summary}\n'
+                    + ('Limitations: ' + '; '.join(o.limitations) if o.limitations else '')
+                )
+                if sf in ('all', 'status'):
+                    rows.append((row_tuple, detail))
+            if sf != 'status':
+                for diag in o.diagnostics:
+                    if sf == 'errors' and diag.severity not in ('fatal', 'error'):
+                        continue
+                    if sf == 'warnings' and diag.severity != 'warning':
+                        continue
+                    if sf == 'advisories' and diag.kind != 'advisory':
+                        continue
+                    loc = diag.resource + (f':{diag.line}' if diag.line else '')
+                    row_tuple = (
+                        diag.document_name, diag.format_label, val_lbl, o.status,
+                        diag.severity, diag.id, loc, diag.message,
+                    )
+                    detail = (
+                        f'Document: {diag.document_name} ({diag.format_label})\n'
+                        f'Validator: {val_lbl} ({diag.engine})\n'
+                        f'Status: {o.status}\n'
+                        f'Diagnostic ID: {diag.id}  |  Severity: {diag.severity}  |  Kind: {diag.kind}\n'
+                        f'Resource: {loc or "(archive)"}\n'
+                        f'Message: {diag.message}\n'
+                        + (f'Specification: {diag.specification}\n' if diag.specification else '')
+                        + (f'Suggestion: {diag.suggestion}\n' if diag.suggestion else '')
+                    )
+                    rows.append((row_tuple, detail))
+
+        if q:
+            rows = [r for r in rows if any(q in str(cell).casefold() for cell in r[0])]
+
+        col_idx = cols.index(state['sort_col'])
+        rows.sort(key=lambda r: str(r[0][col_idx]).casefold(), reverse=state['sort_rev'])
+
+        for i, (vals, detail) in enumerate(rows):
+            iid = f'v{i}'
+            tv.insert('', 'end', iid=iid, values=vals)
+            state['row_meta'][iid] = detail
+
+    def _sort_by(col):
+        if state['sort_col'] == col:
+            state['sort_rev'] = not state['sort_rev']
+        else:
+            state['sort_col'] = col
+            state['sort_rev'] = False
+        _render_rows()
+
+    def _on_select(_ev=None):
+        sel = tv.selection()
+        if not sel:
+            return
+        _set_detail(state['row_meta'].get(sel[0], ''))
+
+    tv.bind('<<TreeviewSelect>>', _on_select)
+    sev_cb.bind('<<ComboboxSelected>>', _render_rows)
+    eng_cb.bind('<<ComboboxSelected>>', _render_rows)
+    search_var.trace_add('write', _render_rows)
+
+    def _cancel():
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+        summary_var.set('Cancelling validation…')
+
+    def _start_validation():
+        if state['running']:
+            return
+        targets = _targets()
+        if not targets:
+            messagebox.showinfo('Validate Documents', 'No documents match the selected scope.', parent=d)
+            return
+        eng = engine_var.get()
+        jar = str(detect_epubcheck_jar(app.settings.get('epubcheck_jar', '')) or '')
+        java_p = str(detect_java_executable(app.settings.get('java_path', '')) or 'java')
+
+        snap_paths = [Path(b.path) for b in targets]
+        state['run_id'] += 1
+        rid = state['run_id']
+        cev = threading.Event()
+        state['cancel_event'] = cev
+        state['running'] = True
+        state['report'] = None
+        tv.delete(*tv.get_children())
+        _set_detail('')
+        run_btn.config(state='disabled')
+        cancel_btn.config(state='normal')
+        copy_btn.config(state='disabled')
+        exp_txt_btn.config(state='disabled')
+        exp_json_btn.config(state='disabled')
+        summary_var.set(f'Validating 0 of {len(snap_paths)} document(s)…')
+
+        def _prog(done, total, doc_name):
+            def _ui():
+                if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
+                    return
+                summary_var.set(f'Validating {done} of {total}: {doc_name}')
+            app._post(_ui)
+
+        def _worker():
+            rep = nv.validate_documents(
+                snap_paths,
+                engine=eng,
+                epubcheck_jar=jar,
+                java_path=java_p,
+                cancel_event=cev,
+                progress_cb=_prog,
+            )
+
+            def _finish():
+                if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
+                    return
+                state['running'] = False
+                state['report'] = rep
+                run_btn.config(state='normal')
+                cancel_btn.config(state='disabled')
+                copy_btn.config(state='normal')
+                exp_txt_btn.config(state='normal')
+                exp_json_btn.config(state='normal')
+                t = rep.totals()
+                summary_var.set(
+                    f'Done ({rep.elapsed_ms:.0f} ms) — Completed: {t["completed"]}, '
+                    f'With findings: {t["completed_with_findings"]}, Incomplete: {t["incomplete"]}, '
+                    f'Resource limit: {t["resource_limit"]}, Unsupported: {t["unsupported"]}, '
+                    f'Unavailable: {t["unavailable"]} | '
+                    f'Errors: {t["errors"]}, Warnings: {t["warnings"]}, Advisories: {t["advisories"]}'
+                    + (' [CANCELLED]' if rep.cancelled else '')
+                )
+                _render_rows()
+            app._post(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _copy_report():
+        rep = state['report']
+        if rep is None:
+            return
+        d.clipboard_clear()
+        d.clipboard_append(rep.to_text())
+        app.status_var.set('Validation report copied to clipboard.')
+
+    def _export(kind):
+        rep = state['report']
+        if rep is None:
+            return
+        ext = '.json' if kind == 'json' else '.txt'
+        ft = [('JSON files', '*.json')] if kind == 'json' else [('Text files', '*.txt'), ('Markdown files', '*.md')]
+        out = filedialog.asksaveasfilename(
+            parent=d, title='Export Validation Report', defaultextension=ext, filetypes=ft,
+            initialfile=f'validation_report{ext}',
+        )
+        if not out:
+            return
+        try:
+            Path(out).write_text(rep.to_json() if kind == 'json' else rep.to_text(), 'utf-8')
+            app.status_var.set(f'Validation report exported to {Path(out).name}.')
+        except OSError as exc:
+            messagebox.showerror('Export Validation Report', f'Could not save report:\n{exc}', parent=d)
+
+    run_btn.config(command=_start_validation)
+    cancel_btn.config(command=_cancel)
+    copy_btn.config(command=_copy_report)
+    exp_txt_btn.config(command=lambda: _export('text'))
+    exp_json_btn.config(command=lambda: _export('json'))
+
+    def _on_destroy(_ev=None):
+        state['run_id'] += 1
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+
+    d.bind('<Destroy>', lambda e: _on_destroy() if e.widget is d else None)
+    d.bind('<Escape>', lambda e: d.destroy())
+    d._validate_state = state
+    d._start_validation = _start_validation
+    return d

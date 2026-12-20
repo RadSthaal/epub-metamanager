@@ -1368,6 +1368,7 @@ class App(tk.Tk):
         m_tools.add_separator()
         m_tools.add_command(label='Metadata Audit…', command=lambda: dialogs.open_audit_dialog(self))
         m_tools.add_command(label='Detect Duplicate Books…', command=lambda: dialogs.open_duplicates_dialog(self))
+        m_tools.add_command(label='Validate Documents…', command=lambda: dialogs.open_validate_documents(self))
         m_tools.add_command(label='Validate Current Document…', command=lambda: dialogs.open_validate_epub(self))
         m_tools.add_command(label='Validate EPUB with EPUBCheck…', command=lambda: dialogs.open_epubcheck_dialog(self))
         m_tools.add_separator()

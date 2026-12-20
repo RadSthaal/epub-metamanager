@@ -1,0 +1,703 @@
+"""Unified read-only document validation adapter for EPUB MetaManager.
+
+Integrates Native Document Audit (document_audit / epub_audit) directly via Python API
+alongside optional official W3C EPUBCheck CLI execution for EPUB files, while keeping
+diagnostic namespaces strictly distinct (native.* vs epubcheck.*) and never presenting
+incomplete, cancelled, unavailable, or unsupported checks as passed.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import document_audit
+
+SUPPORTED_NATIVE_FORMATS = tuple(document_audit.FORMATS)  # epub, fb2.zip, fb2.gz, fb2, fbz, cbz, cbt
+FUTURE_UNSUPPORTED_EXTENSIONS = (".cbr", ".cb7", ".mobi", ".azw3")
+NATIVE_LIMITATIONS_NOTE = (
+    "Native Document Audit checks EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT read-only. "
+    "PDF native validation is not supported, and CBR/CB7/MOBI/AZW3 are unsupported formats. "
+    "Native validation does not claim complete W3C EPUBCheck or full XSD schema equivalence."
+)
+
+
+def _path_and_label(item) -> tuple[Path, str, str]:
+    """Return (path, display_name, detected_format_label) for a Book/document or Path."""
+    if hasattr(item, "path"):
+        p = Path(item.path)
+        name = p.name
+        fmt_id = getattr(getattr(item, "capabilities", None), "format_id", "") or ""
+        if fmt_id == "epub":
+            ver = str(getattr(item, "version", "") or "")
+            return p, name, "EPUB3" if ver.startswith("3") else "EPUB2"
+        if fmt_id == "pdf":
+            return p, name, "PDF"
+    else:
+        p = Path(item)
+        name = p.name
+    low = name.lower()
+    for compound, label in ((".fb2.zip", "FB2.ZIP"), (".fb2.gz", "FB2.GZ")):
+        if low.endswith(compound):
+            return p, name, label
+    ext = p.suffix.lower()
+    mapping = {
+        ".epub": "EPUB",
+        ".pdf": "PDF",
+        ".fb2": "FB2",
+        ".fbz": "FBZ",
+        ".cbz": "CBZ",
+        ".cbt": "CBT",
+        ".cbr": "CBR",
+        ".cb7": "CB7",
+        ".mobi": "MOBI",
+        ".azw3": "AZW3",
+    }
+    return p, name, mapping.get(ext, ext.lstrip(".").upper() or "UNKNOWN")
+
+
+def native_format_for_path(path: Path) -> str | None:
+    """Return document_audit format token for a supported native format, else None."""
+    low = path.name.lower()
+    for fmt in SUPPORTED_NATIVE_FORMATS:
+        if low.endswith("." + fmt):
+            return fmt
+    return None
+
+
+def available_engines_for_format(fmt_label: str, epubcheck_configured: bool = False) -> tuple[str, ...]:
+    """Return available validation engine IDs for a detected format label."""
+    up = (fmt_label or "").upper()
+    engines = []
+    if up in ("EPUB", "EPUB2", "EPUB3", "FB2", "FB2.ZIP", "FBZ", "FB2.GZ", "CBZ", "CBT"):
+        engines.append("native")
+    if up in ("EPUB", "EPUB2", "EPUB3") and epubcheck_configured:
+        engines.append("epubcheck")
+    return tuple(engines)
+
+
+@dataclass(frozen=True)
+class ValidationDiagnostic:
+    document_name: str
+    document_path: str
+    format_label: str
+    engine: str  # 'native' | 'epubcheck'
+    validator: str
+    validator_version: str
+    id: str
+    severity: str  # 'fatal' | 'error' | 'warning' | 'info'
+    kind: str  # 'violation' | 'advisory' | 'limitation' | 'official'
+    category: str
+    resource: str
+    line: int | None
+    column: int | None
+    message: str
+    specification: str
+    suggestion: str
+
+
+@dataclass(frozen=True)
+class DocumentValidationOutcome:
+    document_name: str
+    document_path: str
+    format_label: str
+    engine: str
+    validator: str
+    validator_version: str
+    status: str  # completed | completed_with_findings | incomplete | resource_limit | cancelled | unsupported | unavailable | validator_error
+    complete: bool
+    cancelled: bool
+    elapsed_ms: float
+    errors: int
+    warnings: int
+    advisories: int
+    limitations: tuple[str, ...]
+    diagnostics: tuple[ValidationDiagnostic, ...]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ValidationBatchReport:
+    engine_mode: str
+    outcomes: tuple[DocumentValidationOutcome, ...]
+    cancelled: bool
+    elapsed_ms: float
+    limitations_note: str = NATIVE_LIMITATIONS_NOTE
+
+    def counts_by_status(self) -> dict[str, int]:
+        counts = {
+            "completed": 0,
+            "completed_with_findings": 0,
+            "incomplete": 0,
+            "resource_limit": 0,
+            "cancelled": 0,
+            "unsupported": 0,
+            "unavailable": 0,
+            "validator_error": 0,
+        }
+        for o in self.outcomes:
+            counts[o.status] = counts.get(o.status, 0) + 1
+        return counts
+
+    def totals(self) -> dict[str, int]:
+        return {
+            "outcomes": len(self.outcomes),
+            "errors": sum(o.errors for o in self.outcomes),
+            "warnings": sum(o.warnings for o in self.outcomes),
+            "advisories": sum(o.advisories for o in self.outcomes),
+            **self.counts_by_status(),
+        }
+
+    def all_diagnostics(self) -> list[ValidationDiagnostic]:
+        out: list[ValidationDiagnostic] = []
+        for o in self.outcomes:
+            out.extend(o.diagnostics)
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "engine_mode": self.engine_mode,
+            "cancelled": self.cancelled,
+            "elapsed_ms": self.elapsed_ms,
+            "limitations_note": self.limitations_note,
+            "totals": self.totals(),
+            "outcomes": [o.to_dict() for o in self.outcomes],
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+
+    def to_text(self) -> str:
+        t = self.totals()
+        lines = [
+            f"EPUB MetaManager Document Validation Report (engine={self.engine_mode})",
+            f"Outcomes: {t['outcomes']} | Completed: {t['completed']} | With findings: {t['completed_with_findings']} | "
+            f"Incomplete: {t['incomplete']} | Resource limit: {t['resource_limit']} | Cancelled: {t['cancelled']} | "
+            f"Unsupported: {t['unsupported']} | Unavailable: {t['unavailable']} | Validator errors: {t['validator_error']}",
+            f"Diagnostics: {t['errors']} error(s), {t['warnings']} warning(s), {t['advisories']} advisory(s) | "
+            f"Elapsed: {self.elapsed_ms:.1f} ms",
+            f"Scope note: {self.limitations_note}",
+            "",
+        ]
+        for o in self.outcomes:
+            lines.append(
+                f"[{o.status.upper()}] {o.document_name} ({o.format_label}) — "
+                f"{o.validator} {o.validator_version} ({o.elapsed_ms:.1f} ms): {o.summary}"
+            )
+            for d in o.diagnostics:
+                loc = d.resource or "(archive)"
+                if d.line:
+                    loc += f":{d.line}:{d.column or 1}"
+                lines.append(f"  {d.severity.upper()} {d.id} [{d.kind}] {loc} — {d.message}")
+                if d.specification:
+                    lines.append(f"    Ref: {d.specification}")
+                if d.suggestion:
+                    lines.append(f"    Suggestion: {d.suggestion}")
+        return "\n".join(lines)
+
+
+def _run_native_one(
+    path: Path,
+    name: str,
+    fmt_label: str,
+    *,
+    limits: document_audit.Limits | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[str, int, int], None] | None = None,
+) -> DocumentValidationOutcome:
+    t0 = time.perf_counter()
+    if cancel_event is not None and cancel_event.is_set():
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="native",
+            validator="native.document_audit",
+            validator_version=document_audit.VERSION,
+            status="cancelled",
+            complete=False,
+            cancelled=True,
+            elapsed_ms=0.0,
+            errors=0,
+            warnings=0,
+            advisories=0,
+            limitations=(),
+            diagnostics=(),
+            summary="Validation cancelled before start.",
+        )
+
+    native_fmt = native_format_for_path(path)
+    if native_fmt is None:
+        reason = (
+            "Native PDF validation is not supported in this version."
+            if fmt_label == "PDF"
+            else f"Unsupported format for native validation ({fmt_label})."
+        )
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="native",
+            validator="native.document_audit",
+            validator_version=document_audit.VERSION,
+            status="unsupported",
+            complete=False,
+            cancelled=False,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+            errors=0,
+            warnings=0,
+            advisories=0,
+            limitations=(reason,),
+            diagnostics=(),
+            summary=reason,
+        )
+
+    try:
+        res = document_audit.validate(
+            path,
+            fmt=native_fmt,
+            limits=limits or document_audit.DEFAULT,
+            progress=progress_cb,
+            cancel=(cancel_event.is_set if cancel_event is not None else None),
+        )
+    except Exception as exc:
+        elapsed = round((time.perf_counter() - t0) * 1000, 3)
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="native",
+            validator="native.document_audit",
+            validator_version=document_audit.VERSION,
+            status="validator_error",
+            complete=False,
+            cancelled=False,
+            elapsed_ms=elapsed,
+            errors=1,
+            warnings=0,
+            advisories=0,
+            limitations=(),
+            diagnostics=(
+                ValidationDiagnostic(
+                    document_name=name,
+                    document_path=str(path),
+                    format_label=fmt_label,
+                    engine="native",
+                    validator="native.document_audit",
+                    validator_version=document_audit.VERSION,
+                    id="native.engine.internal",
+                    severity="error",
+                    kind="limitation",
+                    category="engine",
+                    resource="",
+                    line=None,
+                    column=None,
+                    message=f"Internal native validator error: {exc}",
+                    specification="",
+                    suggestion="",
+                ),
+            ),
+            summary=f"Internal validator error: {exc}",
+        )
+
+    diags = tuple(
+        ValidationDiagnostic(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="native",
+            validator=res.validator,
+            validator_version=document_audit.VERSION,
+            id=d.id,
+            severity=d.severity,
+            kind=d.kind,
+            category=d.category,
+            resource=d.resource or "",
+            line=d.line,
+            column=d.column,
+            message=d.message,
+            specification=d.specification or "",
+            suggestion=d.suggestion or "",
+        )
+        for d in res.diagnostics
+    )
+    n_err = sum(1 for d in diags if d.severity in ("fatal", "error"))
+    n_warn = sum(1 for d in diags if d.severity == "warning")
+    n_adv = sum(1 for d in diags if d.kind == "advisory")
+
+    if res.cancelled:
+        status = "cancelled"
+        summary = "Validation cancelled."
+    elif not res.complete:
+        has_limit = res.report.truncated or any(
+            ".limit." in d.id or d.id.startswith("native.limit.") for d in diags
+        )
+        status = "resource_limit" if has_limit else "incomplete"
+        summary = (
+            f"Stopped at resource limit ({len(diags)} finding(s))."
+            if has_limit
+            else f"Validation incomplete ({len(diags)} finding(s))."
+        )
+    elif diags:
+        status = "completed_with_findings"
+        summary = f"Completed with {n_err} error(s), {n_warn} warning(s), {n_adv} advisory(s)."
+    else:
+        status = "completed"
+        summary = "Completed with no findings."
+
+    return DocumentValidationOutcome(
+        document_name=name,
+        document_path=str(path),
+        format_label=fmt_label,
+        engine="native",
+        validator=res.validator,
+        validator_version=document_audit.VERSION,
+        status=status,
+        complete=bool(res.complete),
+        cancelled=bool(res.cancelled),
+        elapsed_ms=res.elapsed_ms,
+        errors=n_err,
+        warnings=n_warn,
+        advisories=n_adv,
+        limitations=tuple(res.limitations),
+        diagnostics=diags,
+        summary=summary,
+    )
+
+
+def _run_epubcheck_one(
+    path: Path,
+    name: str,
+    fmt_label: str,
+    *,
+    epubcheck_jar: str = "",
+    java_path: str = "java",
+    cancel_event: threading.Event | None = None,
+    epubcheck_runner: Callable[..., dict[str, Any]] | None = None,
+) -> DocumentValidationOutcome:
+    t0 = time.perf_counter()
+    if cancel_event is not None and cancel_event.is_set():
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="epubcheck",
+            validator="official.epubcheck",
+            validator_version="",
+            status="cancelled",
+            complete=False,
+            cancelled=True,
+            elapsed_ms=0.0,
+            errors=0,
+            warnings=0,
+            advisories=0,
+            limitations=(),
+            diagnostics=(),
+            summary="EPUBCheck cancelled before start.",
+        )
+
+    if not path.name.lower().endswith(".epub"):
+        msg = f"Official EPUBCheck supports EPUB files only ({fmt_label} is not supported)."
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="epubcheck",
+            validator="official.epubcheck",
+            validator_version="",
+            status="unsupported",
+            complete=False,
+            cancelled=False,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+            errors=0,
+            warnings=0,
+            advisories=0,
+            limitations=(msg,),
+            diagnostics=(),
+            summary=msg,
+        )
+
+    jar = str(epubcheck_jar or "").strip()
+    if not jar or not Path(jar).is_file():
+        msg = "Official EPUBCheck JAR is not configured or not found."
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="epubcheck",
+            validator="official.epubcheck",
+            validator_version="",
+            status="unavailable",
+            complete=False,
+            cancelled=False,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+            errors=0,
+            warnings=0,
+            advisories=0,
+            limitations=(msg,),
+            diagnostics=(),
+            summary=msg,
+        )
+
+    if epubcheck_runner is None:
+        from dialogs import run_epubcheck_cli as epubcheck_runner
+
+    res = epubcheck_runner(path, jar, java_path=java_path or "java", cancel_event=cancel_event)
+    elapsed = round((time.perf_counter() - t0) * 1000, 3)
+    ver = str(res.get("version") or "external")
+
+    if res.get("cancelled"):
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="epubcheck",
+            validator="official.epubcheck",
+            validator_version=ver,
+            status="cancelled",
+            complete=False,
+            cancelled=True,
+            elapsed_ms=elapsed,
+            errors=0,
+            warnings=0,
+            advisories=0,
+            limitations=(),
+            diagnostics=(),
+            summary="EPUBCheck cancelled.",
+        )
+
+    if not res.get("ok"):
+        err_msg = str(res.get("error") or "EPUBCheck execution failed.")
+        return DocumentValidationOutcome(
+            document_name=name,
+            document_path=str(path),
+            format_label=fmt_label,
+            engine="epubcheck",
+            validator="official.epubcheck",
+            validator_version=ver,
+            status="validator_error",
+            complete=False,
+            cancelled=False,
+            elapsed_ms=elapsed,
+            errors=1,
+            warnings=0,
+            advisories=0,
+            limitations=(),
+            diagnostics=(
+                ValidationDiagnostic(
+                    document_name=name,
+                    document_path=str(path),
+                    format_label=fmt_label,
+                    engine="epubcheck",
+                    validator="official.epubcheck",
+                    validator_version=ver,
+                    id="epubcheck.EXEC_ERROR",
+                    severity="error",
+                    kind="limitation",
+                    category="engine",
+                    resource="",
+                    line=None,
+                    column=None,
+                    message=err_msg,
+                    specification="",
+                    suggestion="",
+                ),
+            ),
+            summary=err_msg,
+        )
+
+    diags = []
+    for item in res.get("items") or ():
+        sev = str(item.get("severity") or "INFO").lower()
+        if sev not in ("fatal", "error", "warning", "info"):
+            sev = "info"
+        raw_id = str(item.get("id") or "UNKNOWN")
+        ec_id = raw_id if raw_id.startswith("epubcheck.") else f"epubcheck.{raw_id}"
+        line_val = item.get("line")
+        try:
+            line_num = int(line_val) if line_val not in (None, "", 0, -1) else None
+        except (TypeError, ValueError):
+            line_num = None
+        diags.append(
+            ValidationDiagnostic(
+                document_name=name,
+                document_path=str(path),
+                format_label=fmt_label,
+                engine="epubcheck",
+                validator="official.epubcheck",
+                validator_version=ver,
+                id=ec_id,
+                severity=sev,
+                kind="official",
+                category="epubcheck",
+                resource=str(item.get("resource") or ""),
+                line=line_num,
+                column=None,
+                message=str(item.get("message") or ""),
+                specification="https://www.w3.org/publishing/epubcheck/",
+                suggestion="",
+            )
+        )
+    diags_t = tuple(diags)
+    counts = res.get("counts") or {}
+    n_err = int(counts.get("FATAL", 0)) + int(counts.get("ERROR", 0))
+    n_warn = int(counts.get("WARNING", 0))
+    n_adv = int(counts.get("INFO", 0)) + int(counts.get("USAGE", 0))
+    if diags_t or n_err or n_warn:
+        status = "completed_with_findings"
+        summary = f"EPUBCheck completed: {n_err} fatal/error(s), {n_warn} warning(s)."
+    else:
+        status = "completed"
+        summary = "EPUBCheck completed with no errors or warnings."
+
+    return DocumentValidationOutcome(
+        document_name=name,
+        document_path=str(path),
+        format_label=fmt_label,
+        engine="epubcheck",
+        validator="official.epubcheck",
+        validator_version=ver,
+        status=status,
+        complete=True,
+        cancelled=False,
+        elapsed_ms=elapsed,
+        errors=n_err,
+        warnings=n_warn,
+        advisories=n_adv,
+        limitations=("Official W3C EPUBCheck external CLI validation.",),
+        diagnostics=diags_t,
+        summary=summary,
+    )
+
+
+def validate_single_document(
+    item,
+    *,
+    engine: str = "native",
+    epubcheck_jar: str = "",
+    java_path: str = "java",
+    limits: document_audit.Limits | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[str, int, int], None] | None = None,
+    epubcheck_runner: Callable[..., dict[str, Any]] | None = None,
+) -> list[DocumentValidationOutcome]:
+    """Validate one document (Book/adapter or Path) read-only using native, epubcheck, or both."""
+    if engine not in ("native", "epubcheck", "both"):
+        raise ValueError(f"Unsupported validation engine mode: {engine!r}")
+    path, name, fmt_label = _path_and_label(item)
+    outcomes: list[DocumentValidationOutcome] = []
+    if engine in ("native", "both"):
+        outcomes.append(
+            _run_native_one(
+                path,
+                name,
+                fmt_label,
+                limits=limits,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+        )
+    if engine in ("epubcheck", "both"):
+        if cancel_event is not None and cancel_event.is_set():
+            outcomes.append(
+                _run_epubcheck_one(
+                    path,
+                    name,
+                    fmt_label,
+                    epubcheck_jar=epubcheck_jar,
+                    java_path=java_path,
+                    cancel_event=cancel_event,
+                    epubcheck_runner=epubcheck_runner,
+                )
+            )
+        else:
+            outcomes.append(
+                _run_epubcheck_one(
+                    path,
+                    name,
+                    fmt_label,
+                    epubcheck_jar=epubcheck_jar,
+                    java_path=java_path,
+                    cancel_event=cancel_event,
+                    epubcheck_runner=epubcheck_runner,
+                )
+            )
+    return outcomes
+
+
+def validate_documents(
+    items,
+    *,
+    engine: str = "native",
+    epubcheck_jar: str = "",
+    java_path: str = "java",
+    limits: document_audit.Limits | None = None,
+    max_workers: int | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    epubcheck_runner: Callable[..., dict[str, Any]] | None = None,
+) -> ValidationBatchReport:
+    """Validate multiple documents read-only with bounded worker concurrency and cancellation."""
+    if engine not in ("native", "epubcheck", "both"):
+        raise ValueError(f"Unsupported validation engine mode: {engine!r}")
+    seq = list(items)
+    t0 = time.perf_counter()
+    total = len(seq)
+    if total == 0:
+        return ValidationBatchReport(engine, (), False, 0.0)
+
+    workers = max_workers if max_workers is not None else min(4, max(1, os.cpu_count() or 2))
+    workers = max(1, min(int(workers), 8, total))
+
+    results: list[list[DocumentValidationOutcome] | None] = [None] * total
+    done_count = 0
+    done_lock = threading.Lock()
+
+    def _run_idx(idx: int, item):
+        nonlocal done_count
+        _, name, _ = _path_and_label(item)
+        out = validate_single_document(
+            item,
+            engine=engine,
+            epubcheck_jar=epubcheck_jar,
+            java_path=java_path,
+            limits=limits,
+            cancel_event=cancel_event,
+            epubcheck_runner=epubcheck_runner,
+        )
+        with done_lock:
+            done_count += 1
+            cur = done_count
+        if progress_cb is not None:
+            progress_cb(cur, total, name)
+        return idx, out
+
+    if workers == 1:
+        for i, item in enumerate(seq):
+            _, out = _run_idx(i, item)
+            results[i] = out
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_idx, i, item) for i, item in enumerate(seq)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, out = fut.result()
+                results[idx] = out
+
+    flat: list[DocumentValidationOutcome] = []
+    for chunk in results:
+        if chunk:
+            flat.extend(chunk)
+    was_cancelled = bool(cancel_event is not None and cancel_event.is_set()) or any(
+        o.cancelled for o in flat
+    )
+    elapsed = round((time.perf_counter() - t0) * 1000, 3)
+    return ValidationBatchReport(engine, tuple(flat), was_cancelled, elapsed)
