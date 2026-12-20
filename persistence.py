@@ -26,6 +26,17 @@ class ExternalChange(IntegrityError):
 
 
 def _identity(st):
+    if os.name == "nt":
+        # On Windows (CPython 3.12+), stat()/lstat() report CreationTime in st_ctime_ns
+        # while os.fstat() reports NTFS ChangeTime in st_ctime_ns. st_birthtime_ns is
+        # consistently CreationTime across stat(), lstat(), and fstat() (None on Py 3.11).
+        return (
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            getattr(st, "st_birthtime_ns", None),
+        )
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
@@ -107,7 +118,11 @@ def directory_lock(directory):
             ) from exc
         yield
     finally:
-        # Closing the descriptor releases the kernel lock on both platforms.
+        # Unlock explicitly on Windows before closing; closing also releases kernel locks on crash.
+        if os.name == "nt":
+            with suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         with suppress(OSError):
             os.close(fd)
 
@@ -120,6 +135,9 @@ def sibling(path, purpose, suffix=".tmp"):
     try:
         yield tmp
     finally:
+        if os.name == "nt":
+            with suppress(OSError):
+                os.chmod(tmp, stat.S_IWRITE | stat.S_IREAD)
         with suppress(OSError):
             tmp.unlink()
 
