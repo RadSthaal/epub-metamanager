@@ -59,7 +59,7 @@ See `docs/PROVIDER_TERMS.md` for provider attribution, caching, and terms-of-ser
 
 ## 6. Software Bill of Materials (SBOM)
 
-A CycloneDX JSON SBOM generated via `pip-audit` is maintained at `packaging/sbom.cdx.json` and distributed in release archives (note that `pip-audit` records Python packages installed in the build environment; bundled native C libraries such as `libxml2`, `libxslt`, OpenSSL, Tcl/Tk, and Pillow codecs are documented in Section 1 above).
+A CycloneDX 1.5 JSON SBOM generated via `packaging/generate_sbom.py` is maintained at `packaging/sbom.cdx.json` and generated per target platform (`Windows-x64`, `Linux-x64`, `macOS-arm64`, `macOS-x64`) during official release builds. Each SBOM records SPDX license identifiers, PURLs, component role separation (application, embedded modules, bundled vocabularies, direct/transitive runtime Python dependencies, runtime interpreter/GUI toolkit, and excluded build/dev tools), and SHA-256 hashes of actual bundled native libraries when built with `--dist-dir`.
 
 ---
 

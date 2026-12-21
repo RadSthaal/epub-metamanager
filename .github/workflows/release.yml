@@ -86,15 +86,20 @@ jobs:
           fi
         shell: bash
 
-      - name: Generate CycloneDX SBOM
-        if: matrix.platform == 'Linux-x64'
-        run: python -m pip_audit --format cyclonedx-json --output packaging/sbom.cdx.json
-
-      - name: Build standalone package
+      - name: Build standalone package and generate platform CycloneDX SBOM
         run: |
+          set -euo pipefail
           python -m PyInstaller --noconfirm --clean packaging/epub_metadata_editor.spec
-          python packaging/package_release.py --platform ${{ matrix.platform }}
-          if [ "${{ matrix.platform }}" = "Linux-x64" ] && [ -f packaging/sbom.cdx.json ]; then
+          APP="$(python -c 'import app_info; print(app_info.APP_NAME)')"
+          if [[ "${{ matrix.platform }}" == macOS* ]]; then
+            DIST_TARGET="dist/${APP}.app"
+          else
+            DIST_TARGET="dist/${APP}"
+          fi
+          python packaging/generate_sbom.py --platform "${{ matrix.platform }}" --dist-dir "$DIST_TARGET" --output packaging/sbom.cdx.json
+          python packaging/package_release.py --platform "${{ matrix.platform }}"
+          cp packaging/sbom.cdx.json "release/sbom-${{ matrix.platform }}.cdx.json"
+          if [ "${{ matrix.platform }}" = "Linux-x64" ]; then
             cp packaging/sbom.cdx.json release/sbom.cdx.json
           fi
         shell: bash

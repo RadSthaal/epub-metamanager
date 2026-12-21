@@ -29,6 +29,14 @@ def check(app, root, which):
         _, p = build_synthetic_fixtures(root)
         app.load_paths([p], async_load=False)
         app.update()
+        # Verify main window Profiles… action is mapped, unclipped, and within screen bounds
+        main_btns = buttons(app)
+        prof_btn = main_btns["Profiles…"]
+        sw, sh = app.winfo_screenwidth(), app.winfo_screenheight()
+        assert prof_btn.winfo_ismapped() and prof_btn.winfo_width() >= prof_btn.winfo_reqwidth() - 4, "Profiles…"
+        assert prof_btn.winfo_rootx() >= 0 and prof_btn.winfo_rootx() + prof_btn.winfo_width() <= sw + 4, "Profiles… x-bounds"
+        assert prof_btn.winfo_rooty() >= 0 and prof_btn.winfo_rooty() + prof_btn.winfo_height() <= sh + 4, "Profiles… y-bounds"
+
         for action, expected in (
             (dialogs.open_content_cleanup, ["Close", "Apply Selected Cleanup…"]),
             (dialogs.open_review_all_changes, ["Close"]),
@@ -45,6 +53,14 @@ def check(app, root, which):
                 assert (
                     w.winfo_ismapped() and w.winfo_width() >= w.winfo_reqwidth() - 4
                 ), name
+                # Verify button fits inside its dialog window bounds and accepts focus
+                dx = w.winfo_rootx() - dlg.winfo_rootx()
+                dy = w.winfo_rooty() - dlg.winfo_rooty()
+                assert dx >= -2 and dx + w.winfo_width() <= dlg.winfo_width() + 4, f"{name} x-clip"
+                assert dy >= -2 and dy + w.winfo_height() <= dlg.winfo_height() + 4, f"{name} y-clip"
+                if not w.instate(["disabled"]):
+                    w.focus_set()
+                    app.update()
             dlg.destroy()
         return
     p = root / "case.pdf"

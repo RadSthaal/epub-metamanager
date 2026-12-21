@@ -16,6 +16,19 @@ _SECRET_PATTERNS = (
 )
 FORBIDDEN_SUFFIXES = {'.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt', '.bak', '.tmp', '.log'}
 FORBIDDEN_DIRS = {'.venv', '.dev_tmp', '.dev_cache', '.test_config', '.test_data', 'tests', '__pycache__', '.git'}
+REQUIRED_ROOT_DOCS = ('LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md')
+REQUIRED_LICENSE_NOTICES = (
+    'MIT-EPUB-MetaManager.txt',
+    'BSD-2-Clause-FictionBook.txt',
+    'MIT-Anansi-ComicInfo.txt',
+)
+_NOTICE_CONTENT_MARKERS = {
+    'LICENSE': (b'MIT License', b'Permission is hereby granted'),
+    'THIRD_PARTY_NOTICES.md': (b'FictionBook', b'ComicInfo'),
+    'LICENSES/MIT-EPUB-MetaManager.txt': (b'MIT License',),
+    'LICENSES/BSD-2-Clause-FictionBook.txt': (b'Redistribution and use', b'Dmitry Gribov'),
+    'LICENSES/MIT-Anansi-ComicInfo.txt': (b'MIT License', b'Anansi'),
+}
 
 GETTING_STARTED = f"""{app_info.APP_NAME} {app_info.APP_VERSION}
 {'=' * (len(app_info.APP_NAME) + len(app_info.APP_VERSION) + 1)}
@@ -77,15 +90,27 @@ def package_release(platform_tag, dist_dir=None, out_dir=None):
         ('GETTING_STARTED.txt', GETTING_STARTED.encode('utf-8')),
         ('VERSION.txt', (app_info.APP_VERSION + '\n').encode('utf-8')),
     ]
-    for doc_name in ('LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md'):
+    for doc_name in REQUIRED_ROOT_DOCS:
         dp = ROOT / doc_name
-        if dp.is_file():
-            extra_docs.append((doc_name, dp.read_bytes()))
+        if not dp.is_file() or dp.is_symlink():
+            raise FileNotFoundError(f'Required release notice missing: {doc_name}')
+        data = dp.read_bytes()
+        if not data.strip():
+            raise ValueError(f'Required release notice is empty: {doc_name}')
+        extra_docs.append((doc_name, data))
     lic_dir = ROOT / 'LICENSES'
-    if lic_dir.is_dir():
-        for lp in sorted(lic_dir.iterdir()):
-            if lp.is_file() and not lp.is_symlink():
-                extra_docs.append((f'LICENSES/{lp.name}', lp.read_bytes()))
+    if not lic_dir.is_dir():
+        raise FileNotFoundError(f'Required LICENSES directory missing: {lic_dir}')
+    for lic_name in REQUIRED_LICENSE_NOTICES:
+        lp = lic_dir / lic_name
+        if not lp.is_file() or lp.is_symlink():
+            raise FileNotFoundError(f'Required license notice missing: LICENSES/{lic_name}')
+        data = lp.read_bytes()
+        if not data.strip():
+            raise ValueError(f'Required license notice is empty: LICENSES/{lic_name}')
+    for lp in sorted(lic_dir.iterdir()):
+        if lp.is_file() and not lp.is_symlink():
+            extra_docs.append((f'LICENSES/{lp.name}', lp.read_bytes()))
     sbom = ROOT / 'packaging' / 'sbom.cdx.json'
     if sbom.is_file():
         extra_docs.append(('sbom.cdx.json', sbom.read_bytes()))
@@ -143,8 +168,31 @@ def _scan_bytes_for_secrets(entry_name, data):
             raise ValueError(f'Potential secret ({label}) detected in release archive entry: {entry_name}')
 
 
+def _verify_mandatory_notices(entry_bytes_map):
+    """Fail closed if any mandatory root doc or LICENSES notice is missing, empty, or truncated."""
+    by_suffix = {}
+    for name, data in entry_bytes_map.items():
+        norm = name.replace('\\', '/')
+        # Strip top-level archive folder prefix (e.g. EPUB-MetaManager-1.0.0-beta.5-Linux-x64/...)
+        rel = norm.split('/', 1)[1] if '/' in norm else norm
+        by_suffix[rel] = data
+
+    required_rels = list(REQUIRED_ROOT_DOCS) + [f'LICENSES/{n}' for n in REQUIRED_LICENSE_NOTICES]
+    missing = [r for r in required_rels if r not in by_suffix]
+    if missing:
+        raise ValueError(f'Release archive missing mandatory license/notice file(s): {missing}')
+    for rel in required_rels:
+        data = by_suffix[rel]
+        if not data or not data.strip():
+            raise ValueError(f'Release archive mandatory notice is empty: {rel}')
+        for marker in _NOTICE_CONTENT_MARKERS.get(rel, ()):
+            if marker.lower() not in data.lower():
+                raise ValueError(f'Release archive notice {rel} failed content verification (missing {marker!r})')
+
+
 def verify_archive(arch_path):
     p = Path(arch_path)
+    entry_bytes = {}
     if p.suffix == '.zip':
         with zipfile.ZipFile(p) as zf:
             names = zf.namelist()
@@ -153,7 +201,9 @@ def verify_archive(arch_path):
             for n in names:
                 check_release_entry(n)
                 if not n.endswith('/'):
-                    _scan_bytes_for_secrets(n, zf.read(n))
+                    data = zf.read(n)
+                    _scan_bytes_for_secrets(n, data)
+                    entry_bytes[n] = data
     else:
         with tarfile.open(p, 'r:gz') as tf:
             members = tf.getmembers()
@@ -165,7 +215,10 @@ def verify_archive(arch_path):
                 if m.isfile():
                     f = tf.extractfile(m)
                     if f is not None:
-                        _scan_bytes_for_secrets(m.name, f.read())
+                        data = f.read()
+                        _scan_bytes_for_secrets(m.name, data)
+                        entry_bytes[m.name] = data
+    _verify_mandatory_notices(entry_bytes)
     return names
 
 

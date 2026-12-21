@@ -22,12 +22,24 @@ if sys.platform == 'win32':
 datas = [
     (str(ROOT / 'assets'), 'assets'),
 ]
-if (ROOT / 'LICENSES').is_dir():
-    datas.append((str(ROOT / 'LICENSES'), 'LICENSES'))
+_REQUIRED_LICENSES = (
+    'MIT-EPUB-MetaManager.txt',
+    'BSD-2-Clause-FictionBook.txt',
+    'MIT-Anansi-ComicInfo.txt',
+)
+_lic_dir = ROOT / 'LICENSES'
+if not _lic_dir.is_dir():
+    raise FileNotFoundError(f'Required LICENSES directory missing: {_lic_dir}')
+for _lic_name in _REQUIRED_LICENSES:
+    _lp = _lic_dir / _lic_name
+    if not _lp.is_file() or not _lp.read_bytes().strip():
+        raise FileNotFoundError(f'Required license notice missing or empty: {_lp}')
+datas.append((str(_lic_dir), 'LICENSES'))
 for doc_name in ('LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md'):
     p = ROOT / doc_name
-    if p.is_file():
-        datas.append((str(p), '.'))
+    if not p.is_file() or not p.read_bytes().strip():
+        raise FileNotFoundError(f'Required root notice missing or empty: {p}')
+    datas.append((str(p), '.'))
 
 hiddenimports = [
     'app_info',

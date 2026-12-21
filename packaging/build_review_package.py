@@ -9,8 +9,18 @@ import app_info
 EXCLUDED_DIRS = {
     '.venv', '.dev_tmp', '.dev_cache', '.test_config', '.test_data',
     '.pytest_cache', '__pycache__', 'build', 'dist', 'release', '.git',
-    '.vscode', '.idea', 'data', '.tools', '.ruff_cache',
+    '.vscode', '.idea', 'data', '.tools', '.ruff_cache', '.epubcheck_reports',
+    '.vt_reports',
 }
+REQUIRED_PACKAGES = ('document_audit', 'epub_audit', 'metadata_normalizer')
+REQUIRED_NOTICES = (
+    'LICENSE',
+    'PRIVACY.md',
+    'THIRD_PARTY_NOTICES.md',
+    'LICENSES/MIT-EPUB-MetaManager.txt',
+    'LICENSES/BSD-2-Clause-FictionBook.txt',
+    'LICENSES/MIT-Anansi-ComicInfo.txt',
+)
 EXCLUDED_FILES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',
     'metadata_cache.db', 'portable.flag', 'real.epub',
@@ -27,9 +37,19 @@ def allowed_review_path(rel):
         return (rel.name in ('LICENSE', '.gitignore','icon.png') or
                 rel.name.startswith('requirements') and rel.suffix == '.txt' or
                 rel.suffix in ('.md','.py','.sh','.bat','.command'))
-    allowed = {'tests': {'.py'}, 'tools': {'.py'}, '.github': {'.yml','.yaml','.md'},
-               'docs': {'.md','.jpg','.png','.jpeg'}, 'assets': {'.ico','.png','.icns','.svg'},
-               'packaging': {'.py','.sh','.spec','.ps1'}, 'review_bundle': {'.md'}}
+    allowed = {
+        'document_audit': {'.py'},
+        'epub_audit': {'.py'},
+        'metadata_normalizer': {'.py'},
+        'LICENSES': {'.txt'},
+        'tests': {'.py'},
+        'tools': {'.py'},
+        '.github': {'.yml', '.yaml', '.md'},
+        'docs': {'.md', '.jpg', '.png', '.jpeg'},
+        'assets': {'.ico', '.png', '.icns', '.svg'},
+        'packaging': {'.py', '.sh', '.spec', '.ps1'},
+        'review_bundle': {'.md'},
+    }
     return rel.suffix.lower() in allowed.get(rel.parts[0], set()) or rel.as_posix() == 'packaging/sbom.cdx.json'
 
 
@@ -70,15 +90,27 @@ def build_review_package(extra_files=None):
             zf.writestr(arc, content_bytes)
             added.append(arc)
 
-    # Post-verification pass
+    # Post-verification pass (hygiene + completeness)
     with zipfile.ZipFile(zip_path, 'r') as zf:
         names = zf.namelist()
+        rel_set = {n.split('/', 1)[1] if '/' in n else n for n in names}
         for n in names:
             low = n.lower()
-            if any(low.endswith(s) for s in ('.epub', '.pdf', '.bak', 'credentials.enc', 'credentials.json', 'settings.json')):
+            if any(low.endswith(s) for s in ('.epub', '.pdf', '.fb2', '.cbz', '.cbt', '.bak', 'credentials.enc', 'credentials.json', 'settings.json')):
                 raise ValueError(f'Forbidden file found in review ZIP: {n}')
-            if '/.venv/' in low or '/build/' in low or '/dist/' in low or '/.dev_tmp/' in low:
+            if '/.venv/' in low or '/build/' in low or '/dist/' in low or '/.dev_tmp/' in low or '/.epubcheck_reports/' in low:
                 raise ValueError(f'Forbidden directory found in review ZIP: {n}')
+        missing_notices = [r for r in REQUIRED_NOTICES if r not in rel_set]
+        if missing_notices:
+            raise ValueError(f'Review ZIP missing required notice(s): {missing_notices}')
+        for pkg in REQUIRED_PACKAGES:
+            pkg_dir = ROOT / pkg
+            if not pkg_dir.is_dir():
+                raise ValueError(f'Required source package directory missing: {pkg}')
+            expected_py = {p.relative_to(ROOT).as_posix() for p in pkg_dir.rglob('*.py') if '__pycache__' not in p.parts}
+            missing_py = sorted(expected_py - rel_set)
+            if missing_py:
+                raise ValueError(f'Review ZIP missing source files from {pkg}: {missing_py}')
 
     sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
     (zip_path.with_name(zip_path.name + '.sha256')).write_text(f'{sha}  {zip_path.name}\n', 'utf-8')

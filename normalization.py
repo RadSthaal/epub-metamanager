@@ -160,21 +160,34 @@ def catalog_snapshot(catalog) -> tuple[str, tuple[str, ...], dict[str, str], dic
     return digest, tuple(genres_clean), safe_aliases, safe_hier
 
 
-def _collect_articles(settings: dict[str, Any] | None) -> list[str]:
-    if not isinstance(settings, dict):
-        return ["The", "A", "An"]
-    raw = settings.get("title_sort_articles")
+def _collect_articles(settings: dict[str, Any] | None, language: str = "") -> list[str]:
+    """Return language-appropriate title-sort articles aligned with batch.generate_title_sort()."""
+    import batch as _batch
+
+    raw = settings.get("title_sort_articles") if isinstance(settings, dict) else None
+    if not isinstance(raw, dict) or not raw:
+        raw = {"en": ["The", "A", "An"]}
+
+    lang_norm = _batch.normalize_language(language or "") if language else ""
+    primary = lang_norm.split("-")[0].lower() if lang_norm else ""
+    if primary:
+        lang_list = raw.get(primary)
+        if not isinstance(lang_list, list):
+            # Known language with no configured leading articles (e.g. ja, zh, pl) -> empty list
+            return []
+        chosen = lang_list
+    else:
+        # Unknown/blank language -> fall back to English articles only (never pool all languages)
+        chosen = raw.get("en") if isinstance(raw.get("en"), list) else ["The", "A", "An"]
+
     out: list[str] = []
     seen: set[str] = set()
-    if isinstance(raw, dict):
-        for lang_list in raw.values():
-            if isinstance(lang_list, list):
-                for a in lang_list:
-                    if isinstance(a, str) and a.strip() == a and 0 < len(a) <= 40 and a.isprintable():
-                        if a not in seen:
-                            seen.add(a)
-                            out.append(a)
-    return out or ["The", "A", "An"]
+    for a in chosen:
+        if isinstance(a, str) and a.strip() == a and 0 < len(a) <= 40 and a.isprintable():
+            if a not in seen:
+                seen.add(a)
+                out.append(a)
+    return out
 
 
 def build_profile(
@@ -185,6 +198,7 @@ def build_profile(
     custom_rules: list[str] | tuple[str, ...] | None = None,
     use_genre_aliases: bool | None = None,
     author_order: str | None = None,
+    language: str = "",
 ) -> tuple[Profile, str]:
     """Construct a validated metadata_normalizer.Profile from existing application settings."""
     s = settings if isinstance(settings, dict) else {}
@@ -204,7 +218,7 @@ def build_profile(
     cat_digest, cat_genres, cat_aliases, cat_hier = catalog_snapshot(catalog)
 
     opts: dict[str, Any] = {
-        "articles": _collect_articles(s),
+        "articles": _collect_articles(s, language=language),
         "order": order,
     }
     if name == "custom":
@@ -267,9 +281,14 @@ def analyze_book(
     custom_rules: list[str] | tuple[str, ...] | None = None,
 ) -> NormalizationProposalPlan:
     """Capture detached revision + metadata snapshot and compute read-only normalization proposals."""
+    book_lang = str((getattr(book, "fields", None) or {}).get("language") or "")
     if profile is None:
         profile, catalog_digest = build_profile(
-            settings, catalog, profile_name=profile_name, custom_rules=custom_rules
+            settings,
+            catalog,
+            profile_name=profile_name,
+            custom_rules=custom_rules,
+            language=book_lang,
         )
     book_key = str(getattr(book, "path", ""))
     doc_name = Path(book_key).name if book_key else "<book>"
@@ -319,17 +338,25 @@ def analyze_books(
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> list[NormalizationProposalPlan]:
-    """Analyze multiple books read-only with one consistent detached catalog snapshot."""
-    prof, cat_digest = build_profile(
-        settings, catalog, profile_name=profile_name, custom_rules=custom_rules
+    """Analyze multiple books read-only with one consistent detached catalog snapshot and per-book language articles."""
+    prof_cache: dict[str, Profile] = {}
+    base_prof, cat_digest = build_profile(
+        settings, catalog, profile_name=profile_name, custom_rules=custom_rules, language=""
     )
+    prof_cache[""] = base_prof
     seq = list(books)
     total = len(seq)
     plans: list[NormalizationProposalPlan] = []
     for i, b in enumerate(seq, 1):
         if cancel_event is not None and cancel_event.is_set():
             break
-        plans.append(analyze_book(b, settings, catalog, profile=prof, catalog_digest=cat_digest))
+        lang = str((getattr(b, "fields", None) or {}).get("language") or "").strip().lower()
+        if lang not in prof_cache:
+            p_lang, _ = build_profile(
+                settings, catalog, profile_name=profile_name, custom_rules=custom_rules, language=lang
+            )
+            prof_cache[lang] = p_lang
+        plans.append(analyze_book(b, settings, catalog, profile=prof_cache[lang], catalog_digest=cat_digest))
         if progress_cb is not None:
             progress_cb(i, total, Path(getattr(b, "path", "")).name)
     return plans
