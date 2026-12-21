@@ -142,20 +142,29 @@ def effective_source_tree_digest(repo_root: Path = REPO_ROOT) -> str:
 
 
 def verify_synthetic_cover_bytes(cov_bytes: bytes | None) -> tuple[bool, str]:
-    """Verify replaced cover bytes decode to the intended synthetic blue 240x360 cover."""
+    """Verify replaced cover bytes decode to the intended synthetic cover (PNG or white-composited JPEG)."""
     if not cov_bytes:
         return False, "Cover bytes empty"
     try:
+        ref_rgba = Image.open(io.BytesIO(synthetic_cover_png())).convert("RGBA")
+        exp_size = ref_rgba.size
+        cx, cy = exp_size[0] // 2, exp_size[1] // 2
+        ref_direct = ref_rgba.convert("RGB").getpixel((cx, cy))
+        bg = Image.new("RGB", exp_size, (255, 255, 255))
+        bg.paste(ref_rgba, mask=ref_rgba.split()[-1])
+        ref_comp = bg.getpixel((cx, cy))
+
         im = Image.open(io.BytesIO(cov_bytes))
+        fmt = im.format or ""
         rgb = im.convert("RGB")
-        w, h = rgb.size
-        if (w, h) != (240, 360):
-            return False, f"Unexpected cover dimensions {w}x{h} (expected 240x360)"
-        px = rgb.getpixel((w // 2, h // 2))
-        # Synthetic cover is RGB(30, 90, 180); allow small JPEG quantization drift
-        if any(abs(a - b) > 18 for a, b in zip(px, (30, 90, 180))):
-            return False, f"Unexpected cover center pixel {px} (expected near (30, 90, 180))"
-        return True, im.format or ""
+        if rgb.size != exp_size:
+            return False, f"Unexpected cover dimensions {rgb.size[0]}x{rgb.size[1]} (expected {exp_size[0]}x{exp_size[1]})"
+        px = rgb.getpixel((cx, cy))
+        ok_direct = all(abs(a - b) <= 18 for a, b in zip(px, ref_direct))
+        ok_comp = all(abs(a - b) <= 18 for a, b in zip(px, ref_comp))
+        if not (ok_direct or ok_comp):
+            return False, f"Unexpected cover center pixel {px} (expected near {ref_direct} or {ref_comp})"
+        return True, fmt
     except Exception as exc:
         return False, f"Invalid cover image: {exc}"
 

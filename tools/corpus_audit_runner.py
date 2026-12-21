@@ -292,12 +292,19 @@ def _fb2_body_and_resources_snapshot(path: Path, fmt: str) -> dict[str, Any]:
     return {"bodies": bodies, "binaries": binaries, "extra_zip": extra_zip}
 
 
-def _pdf_text_snapshot(path: Path) -> tuple[int, list[str]]:
+def _pdf_text_snapshot(path: Path) -> tuple[int, list[tuple[float, float]], list[tuple[int, str]]]:
     from pypdf import PdfReader
     rdr = PdfReader(str(path))
-    pages = len(rdr.pages)
-    texts = [p.extract_text() or "" for p in rdr.pages]
-    return pages, texts
+    n = len(rdr.pages)
+    boxes = [(round(float(p.mediabox.width), 1), round(float(p.mediabox.height), 1)) for p in rdr.pages]
+    # Sample up to 16 evenly spaced pages (always including first and last) for fast bounded text checks
+    if n <= 16:
+        sample_idxs = list(range(n))
+    else:
+        step = (n - 1) / 15.0
+        sample_idxs = sorted({round(i * step) for i in range(16)})
+    texts = [(idx, rdr.pages[idx].extract_text() or "") for idx in sample_idxs]
+    return n, boxes, texts
 
 
 def _is_expected_open_policy_refusal(exc: BaseException) -> bool:
@@ -687,7 +694,7 @@ def audit_one_document(
                     elif fmt == "PDF" and before_pdf_snap is not None:
                         after_pdf_snap = _pdf_text_snapshot(work)
                         compat["resources_preserved"] = (before_pdf_snap == after_pdf_snap)
-                        compat["pdf_preservation_scope"] = "page_count_and_pypdf_text"
+                        compat["pdf_preservation_scope"] = "page_count_mediabox_and_sampled_pypdf_text"
                     elif fmt in ("FB2", "FB2.ZIP", "FBZ", "FB2.GZ") and before_fb2_snap is not None:
                         after_fb2_snap = _fb2_body_and_resources_snapshot(work, fmt)
                         bodies_ok = (before_fb2_snap["bodies"] == after_fb2_snap["bodies"])

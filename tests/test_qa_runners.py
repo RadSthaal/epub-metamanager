@@ -168,3 +168,20 @@ def test_s10_load_catalog_rows_supports_audit_manifest_json(tmp_path):
     assert rows[0]["doc_id"] == "EPUB3-0001"
     assert rows[0]["actual_format"] == "EPUB3"
     assert rows[0]["local_relative_path"] == p.name
+
+
+def test_s09_cover_pixel_verifier_checks_intended_png_and_jpeg_cover():
+    png_bytes = ec.synthetic_cover_png()
+    ok_png, fmt_png = ec.verify_synthetic_cover_bytes(png_bytes)
+    assert ok_png and fmt_png == "PNG"
+    jpg_bytes, jpg_fmt = em.Book._prepare_cover_bytes(png_bytes, target_fmt="JPEG")
+    assert jpg_fmt == "JPEG"
+    ok_jpg, fmt_jpg = ec.verify_synthetic_cover_bytes(jpg_bytes)
+    assert ok_jpg and fmt_jpg == "JPEG"
+    # Wrong color/dimensions must fail
+    from PIL import Image
+    import io
+    bad = io.BytesIO()
+    Image.new("RGB", (180, 270), (220, 20, 20)).save(bad, format="PNG")
+    ok_bad, _ = ec.verify_synthetic_cover_bytes(bad.getvalue())
+    assert ok_bad is False
