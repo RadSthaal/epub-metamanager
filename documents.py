@@ -5,7 +5,7 @@
 - FB2, FB2.ZIP, FBZ & FB2.GZ via secure lxml XML + stdlib zipfile/gzip containers
 - CBZ & CBT via ComicInfo.xml + stdlib zipfile/tarfile containers (preserving all comic pages byte-for-byte)
 """
-import base64, copy, datetime, gzip, importlib.util, io, os, re, shutil, tarfile, tempfile, zipfile
+import base64, copy, datetime, gzip, importlib.util, io, os, re, shutil, tarfile, tempfile, unicodedata, zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -923,6 +923,194 @@ def _fb2_make_person(parent, tag_name, full_name):
     return el
 
 
+_FB2_PERSON_ORDER = (
+    'first-name', 'middle-name', 'last-name', 'nickname', 'home-page', 'email', 'id',
+)
+_FB2_PERSON_NAME_TAGS = frozenset({'first-name', 'middle-name', 'last-name', 'nickname'})
+
+
+def _fb2_norm_key(val):
+    return ' '.join(unicodedata.normalize('NFKC', str(val or '')).casefold().split())
+
+
+def _fb2_person_has_rich_meta(el):
+    if el.attrib:
+        return True
+    for c in el:
+        ln = _xml_ln(c)
+        if ln and ln not in _FB2_PERSON_NAME_TAGS:
+            return True
+    return False
+
+
+def _fb2_update_person_element(el, full_name):
+    """Update only name components on an existing FB2 person node, preserving id/email/home-page/unknown."""
+    s = str(full_name or '').strip()
+    if not s:
+        raise EpubError('FictionBook names cannot be empty.')
+    old_name = _fb2_person_name(el)
+    # Fast path: whitespace-only cleanup preserves existing first/middle/last/nickname segmentation
+    if ' '.join(old_name.split()) == ' '.join(s.split()):
+        for tag in ('first-name', 'middle-name', 'last-name', 'nickname'):
+            c = _child(el, tag)
+            if c is not None and c.text:
+                c.text = ' '.join(c.text.split())
+        if _fb2_person_name(el) == s:
+            return el
+
+    # General path: replace only name-part children, preserving all non-name children & attributes
+    preserved_extra = [c for c in list(el) if _xml_ln(c) not in _FB2_PERSON_NAME_TAGS]
+    for c in list(el):
+        if _xml_ln(c) in _FB2_PERSON_NAME_TAGS:
+            el.remove(c)
+
+    tmp_p = etree.Element(_tag_in_ns(el, 'tmp'))
+    built = _fb2_make_person(tmp_p, _xml_ln(el) or 'author', s)
+    new_name_nodes = list(built)
+
+    # Rebuild child order strictly matching FictionBook <authorType> schema order
+    for c in list(el):
+        el.remove(c)
+    ordered_children = new_name_nodes + preserved_extra
+    rank = {name: i for i, name in enumerate(_FB2_PERSON_ORDER)}
+    ordered_children.sort(key=lambda c: rank.get(_xml_ln(c), len(_FB2_PERSON_ORDER)))
+    for c in ordered_children:
+        el.append(c)
+    return el
+
+
+def _fb2_sync_persons(ti, tag_name, new_names):
+    """Sync FB2 <author> or <translator> nodes preserving person identities, IDs, emails, and home-pages."""
+    old_els = _children(ti, tag_name)
+    old_names = [_fb2_person_name(e) for e in old_els]
+    mapped = [None] * len(new_names)
+    claimed_old = set()
+
+    # Pass 1: exact display-name match
+    for ni, name in enumerate(new_names):
+        for oi, onm in enumerate(old_names):
+            if oi not in claimed_old and onm == name:
+                mapped[ni] = old_els[oi]
+                claimed_old.add(oi)
+                break
+
+    unmatched_new = [(ni, name) for ni, name in enumerate(new_names) if mapped[ni] is None]
+    unclaimed_old = [(oi, old_els[oi], old_names[oi]) for oi in range(len(old_els)) if oi not in claimed_old]
+
+    # Pass 2a: unique normalized-name match (whitespace/case/NFKC cleanup)
+    if unmatched_new and unclaimed_old:
+        new_by_norm = {}
+        for ni, name in unmatched_new:
+            new_by_norm.setdefault(_fb2_norm_key(name), []).append((ni, name))
+        old_by_norm = {}
+        for oi, el, onm in unclaimed_old:
+            old_by_norm.setdefault(_fb2_norm_key(onm), []).append((oi, el, onm))
+        for nk, nlist in new_by_norm.items():
+            olist = old_by_norm.get(nk, [])
+            if nk and len(nlist) == 1 and len(olist) == 1:
+                ni, name = nlist[0]
+                oi, el, _ = olist[0]
+                _fb2_update_person_element(el, name)
+                mapped[ni] = el
+                claimed_old.add(oi)
+        unmatched_new = [(ni, name) for ni, name in enumerate(new_names) if mapped[ni] is None]
+        unclaimed_old = [(oi, el, onm) for oi, el, onm in unclaimed_old if oi not in claimed_old]
+
+    # Pass 2b: unambiguous single 1-to-1 positional edit
+    if (
+        len(unmatched_new) == 1
+        and len(unclaimed_old) == 1
+        and len(new_names) == len(old_els)
+        and unmatched_new[0][0] == unclaimed_old[0][0]
+    ):
+        ni, name = unmatched_new[0]
+        oi, el, _ = unclaimed_old[0]
+        _fb2_update_person_element(el, name)
+        mapped[ni] = el
+        claimed_old.add(oi)
+        unmatched_new = []
+        unclaimed_old = []
+
+    # Pass 2c: refuse ambiguous person edits that would discard rich person metadata
+    if unmatched_new and unclaimed_old:
+        rich_lost = [onm for _, el, onm in unclaimed_old if _fb2_person_has_rich_meta(el)]
+        if rich_lost:
+            raise EpubError(
+                f'Ambiguous FictionBook {tag_name} edit would discard existing person metadata '
+                f'(id/email/home-page) for {rich_lost[0]!r}; edit one person at a time or remove separately.'
+            )
+
+    for old in old_els:
+        ti.remove(old)
+
+    for ni, name in enumerate(new_names):
+        el = mapped[ni]
+        if el is None:
+            el = etree.Element(_tag_in_ns(ti, tag_name))
+            tmp_p = etree.Element(_tag_in_ns(ti, 'tmp'))
+            built = _fb2_make_person(tmp_p, tag_name, name)
+            for sub in list(built):
+                el.append(sub)
+        _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
+
+
+def _split_fb2_tags_with_provenance(tags, orig_genres=(), orig_keywords=()):
+    """Split FB2 tags into (<genre> codes, <keywords> items) while preserving source category provenance.
+
+    Existing keywords that happen to match a standard FB2 genre code (e.g. 'marketing', 'adventure')
+    remain in <keywords> instead of silently migrating into <genre> when another keyword is edited.
+    """
+    orig_g_exact = {str(g).strip().casefold() for g in orig_genres if str(g).strip()}
+    orig_g_norm = {_fb2_norm_key(g) for g in orig_genres if str(g).strip()}
+    orig_k_exact = {str(k).strip().casefold() for k in orig_keywords if str(k).strip()}
+    orig_k_norm = {_fb2_norm_key(k) for k in orig_keywords if str(k).strip()}
+
+    codes, custom, seen_g, seen_k = [], [], set(), set()
+    for raw in tags:
+        s = str(raw or '').strip()
+        if not s:
+            continue
+        cf = s.casefold()
+        nk = _fb2_norm_key(s)
+        in_orig_g = (cf in orig_g_exact) or (nk in orig_g_norm)
+        in_orig_k = (cf in orig_k_exact) or (nk in orig_k_norm)
+
+        if in_orig_g and not in_orig_k:
+            if s in _FB2_VALID_GENRES or cf in _FB2_VALID_GENRES:
+                code = s if s in _FB2_VALID_GENRES else cf
+                if code not in seen_g:
+                    seen_g.add(code)
+                    codes.append(code)
+            else:
+                if ',' in s:
+                    raise EpubError('FictionBook <keywords> items cannot contain commas.')
+                if cf not in seen_k:
+                    seen_k.add(cf)
+                    custom.append(s)
+        elif in_orig_k and not in_orig_g:
+            if ',' in s:
+                raise EpubError('FictionBook <keywords> items cannot contain commas.')
+            if cf not in seen_k:
+                seen_k.add(cf)
+                custom.append(s)
+        else:
+            mapped_code = cf if cf in _FB2_VALID_GENRES else _FB2_LABEL_TO_CODE.get(cf)
+            if mapped_code and mapped_code in _FB2_VALID_GENRES:
+                if mapped_code not in seen_g:
+                    seen_g.add(mapped_code)
+                    codes.append(mapped_code)
+            else:
+                if ',' in s:
+                    raise EpubError('FictionBook <keywords> items cannot contain commas.')
+                if cf not in seen_k:
+                    seen_k.add(cf)
+                    custom.append(s)
+
+    if not codes:
+        raise EpubError('FictionBook requires at least one standard <genre> code.')
+    return codes, custom
+
+
 def _fb2_cover_href(title_info):
     cp = _child(title_info, 'coverpage')
     if cp is None:
@@ -1271,6 +1459,8 @@ class Fb2Book:
         genre_tags = [(g.text or '').strip() for g in _children(ti, 'genre') if (g.text or '').strip()]
         kw_el = _child(ti, 'keywords')
         kw_tags = [x.strip() for x in (kw_el.text or '').split(',') if x.strip()] if kw_el is not None else []
+        self._orig_genres = list(genre_tags)
+        self._orig_keywords = list(kw_tags)
         seen_t = set()
         merged_tags = []
         for t in genre_tags + kw_tags:
@@ -1368,8 +1558,17 @@ class Fb2Book:
             expected = self.fields[key]
             if expected != self.orig[key]:
                 if key == 'tags':
-                    codes, keywords = _map_fb2_genres_and_keywords(expected)
-                    expected = codes + keywords
+                    codes, keywords = _split_fb2_tags_with_provenance(
+                        expected, self._orig_genres, self._orig_keywords
+                    )
+                    if reopened._orig_genres != codes or reopened._orig_keywords != keywords:
+                        raise EpubError('FictionBook round trip would alter genre/keyword categories. No file written.')
+                    expected = []
+                    seen_cf = set()
+                    for item in codes + keywords:
+                        if item.casefold() not in seen_cf:
+                            seen_cf.add(item.casefold())
+                            expected.append(item)
                 elif key in ('authors', 'translators'):
                     expected = [' '.join(reversed([p.strip() for p in v.split(',')]))
                                 if v.count(',') == 1 else v.strip() for v in expected]
@@ -1415,42 +1614,13 @@ class Fb2Book:
         if 'title' in ch:
             _ensure_child_ordered(ti, 'book-title', _FB2_TITLE_INFO_ORDER).text = self.fields['title'].strip()
         if 'authors' in ch:
-            existing_by_name = {}
-            for old in _children(ti, 'author'):
-                nm = _fb2_person_name(old)
-                if nm and nm not in existing_by_name:
-                    existing_by_name[nm] = old
-                ti.remove(old)
-            for name in self.fields['authors']:
-                if name in existing_by_name:
-                    _insert_in_schema_order(ti, existing_by_name[name], _FB2_TITLE_INFO_ORDER)
-                else:
-                    el = etree.Element(_tag_in_ns(ti, 'author'))
-                    _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
-                    # Populate person sub-elements directly
-                    tmp_p = etree.Element(_tag_in_ns(ti, 'tmp'))
-                    built = _fb2_make_person(tmp_p, 'author', name)
-                    for sub in list(built):
-                        el.append(sub)
+            _fb2_sync_persons(ti, 'author', self.fields['authors'])
         if 'translators' in ch:
-            existing_tr = {}
-            for old in _children(ti, 'translator'):
-                nm = _fb2_person_name(old)
-                if nm and nm not in existing_tr:
-                    existing_tr[nm] = old
-                ti.remove(old)
-            for name in self.fields['translators']:
-                if name in existing_tr:
-                    _insert_in_schema_order(ti, existing_tr[name], _FB2_TITLE_INFO_ORDER)
-                else:
-                    el = etree.Element(_tag_in_ns(ti, 'translator'))
-                    _insert_in_schema_order(ti, el, _FB2_TITLE_INFO_ORDER)
-                    tmp_p = etree.Element(_tag_in_ns(ti, 'tmp'))
-                    built = _fb2_make_person(tmp_p, 'translator', name)
-                    for sub in list(built):
-                        el.append(sub)
+            _fb2_sync_persons(ti, 'translator', self.fields['translators'])
         if 'tags' in ch:
-            codes, custom_kw = _map_fb2_genres_and_keywords(self.fields['tags'])
+            codes, custom_kw = _split_fb2_tags_with_provenance(
+                self.fields['tags'], self._orig_genres, self._orig_keywords
+            )
             existing = {(g.text or '').strip(): g for g in _children(ti, 'genre')}
             for old in _children(ti, 'genre'):
                 ti.remove(old)

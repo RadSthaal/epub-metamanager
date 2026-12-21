@@ -1,5 +1,5 @@
 """EPUB metadata reading/writing core (no GUI). Edits only the OPF (and cover image); all other entries are copied untouched."""
-import copy, datetime, html, io, json, logging, os, posixpath, re, shutil, subprocess, sys, tempfile, zipfile
+import copy, datetime, html, io, json, logging, os, posixpath, re, shutil, subprocess, sys, tempfile, unicodedata, zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -230,29 +230,137 @@ class Opf:
                 f['series_index'] = self.txt(r['group-position'])
         return f, info
 
+    @staticmethod
+    def _norm_key(val):
+        return ' '.join(unicodedata.normalize('NFKC', str(val or '')).casefold().split())
+
+    def _has_rich_meta(self, e, k, *, allow_sort_replace=False):
+        refs = self.refine(e)
+        if allow_sort_replace and k == 'authors':
+            extra_refs = {p for p in refs if p not in ('file-as', 'role')}
+            if extra_refs:
+                return True
+            allowed = {'id', q(OPF, 'role'), 'role', q(OPF, 'file-as'), 'file-as'}
+            return any(ak not in allowed for ak in e.attrib)
+        if e.get('id') or refs:
+            return True
+        default_attrs = set()
+        if k in ('authors', 'translators'):
+            default_attrs = {q(OPF, 'role'), 'role'}
+        for ak, av in e.attrib.items():
+            if ak in default_attrs and (av or '').strip() in ('aut', 'trl', ''):
+                continue
+            return True
+        return False
+
     # ---- write
-    def sync(self, k, vals, make):
-        pool = [(e, self.T.get(e)) for e in self.E[k]]
-        keep, fresh = [], set()
-        for v in dict.fromkeys(vals):
-            hit = next((p for p in pool if p[1] == v), None)
-            if hit:
-                pool.remove(hit); keep.append(hit[0])
-            else:
-                el = make(v); self.T[el] = v; keep.append(el); fresh.add(el)
-        for e, _ in pool:
-            self.drop(e)
-        for i, el in enumerate(keep):  # make document order match the requested order
-            if i and el.getprevious() is not keep[i - 1]:
-                tail = keep[i - 1].tail
-                keep[i - 1].addnext(el)
-                el.tail = tail
-            elif not i and el in fresh:
-                nxt = next((x for x in keep if x not in fresh), None)
-                if nxt is not None:
-                    tail = nxt.tail
-                    nxt.addprevious(el)
+    def sync(self, k, vals, make, *, allow_sort_replace=False):
+        old_els = list(self.E[k])
+        old_texts = [self.T.get(e) for e in old_els]
+        deduped = list(dict.fromkeys(vals))
+        mapped = [None] * len(deduped)
+        claimed_old = set()
+
+        # Pass 1: exact display-text match (preserves identity across reorders/additions/removals)
+        for ni, v in enumerate(deduped):
+            for oi, ot in enumerate(old_texts):
+                if oi not in claimed_old and ot == v:
+                    mapped[ni] = old_els[oi]
+                    claimed_old.add(oi)
+                    break
+
+        claimed_exact_texts = {old_texts[oi] for oi in claimed_old}
+        unmatched_new = [(ni, v) for ni, v in enumerate(deduped) if mapped[ni] is None]
+        # Exclude redundant duplicate copies of values already kept in Pass 1
+        unclaimed_old = [
+            (oi, old_els[oi], old_texts[oi])
+            for oi in range(len(old_els))
+            if oi not in claimed_old and old_texts[oi] not in claimed_exact_texts
+        ]
+
+        def _update_in_place(el, new_text):
+            for child in list(el):
+                el.remove(child)
+            el.text = new_text
+            self.T[el] = new_text
+
+        # Pass 2a: unique normalized-text match (whitespace/case/NFKC cleanup)
+        if unmatched_new and unclaimed_old:
+            new_by_norm = {}
+            for ni, v in unmatched_new:
+                new_by_norm.setdefault(self._norm_key(v), []).append((ni, v))
+            old_by_norm = {}
+            for oi, el, ot in unclaimed_old:
+                old_by_norm.setdefault(self._norm_key(ot), []).append((oi, el, ot))
+            for nk, nlist in new_by_norm.items():
+                olist = old_by_norm.get(nk, [])
+                if nk and len(nlist) == 1 and len(olist) == 1:
+                    ni, v = nlist[0]
+                    oi, el, _ = olist[0]
+                    _update_in_place(el, v)
+                    mapped[ni] = el
+                    claimed_old.add(oi)
+            unmatched_new = [(ni, v) for ni, v in enumerate(deduped) if mapped[ni] is None]
+            unclaimed_old = [(oi, el, ot) for oi, el, ot in unclaimed_old if oi not in claimed_old]
+
+        # Pass 2b: unambiguous single 1-to-1 positional person edit (preserves ID/file-as/role/refinements)
+        if (
+            k in ('authors', 'contributors', 'translators')
+            and len(unmatched_new) == 1
+            and len(unclaimed_old) == 1
+            and len(deduped) == len(old_els)
+            and unmatched_new[0][0] == unclaimed_old[0][0]
+        ):
+            ni, v = unmatched_new[0]
+            oi, el, _ = unclaimed_old[0]
+            _update_in_place(el, v)
+            mapped[ni] = el
+            claimed_old.add(oi)
+            unmatched_new = []
+            unclaimed_old = []
+
+        # Pass 2c: refuse ambiguous edits that would silently discard rich attributes or refinements
+        if unmatched_new and unclaimed_old:
+            rich_lost = [
+                ot for _, el, ot in unclaimed_old
+                if self._has_rich_meta(el, k, allow_sort_replace=allow_sort_replace)
+            ]
+            if rich_lost:
+                raise EpubError(
+                    f'Ambiguous {k} edit would discard existing XML attributes or refinements '
+                    f'for {rich_lost[0]!r}; edit one entry in place or remove it separately.'
+                )
+
+        # Pass 3: create fresh elements for remaining new entries and drop removed/duplicate old elements
+        fresh = set()
+        keep = []
+        for ni, v in enumerate(deduped):
+            el = mapped[ni]
+            if el is None:
+                el = make(v)
+                self.T[el] = v
+                fresh.add(el)
+            keep.append(el)
+
+        for oi, el in enumerate(old_els):
+            if oi not in claimed_old:
+                self.drop(el)
+
+        # Only reorder document nodes when requested order differs from existing document order
+        keep_set = set(keep)
+        actual_order = [e for e in self.els() if e in keep_set]
+        if actual_order != keep:
+            for i, el in enumerate(keep):
+                if i and el.getprevious() is not keep[i - 1]:
+                    tail = keep[i - 1].tail
+                    keep[i - 1].addnext(el)
                     el.tail = tail
+                elif not i and el in fresh:
+                    nxt = next((x for x in keep if x not in fresh), None)
+                    if nxt is not None:
+                        tail = nxt.tail
+                        nxt.addprevious(el)
+                        el.tail = tail
         self.E[k] = keep
 
     def set_simple(self, k, v):
@@ -343,14 +451,7 @@ class Opf:
                 if not self.v3:
                     self.set_role(el, 'aut')
                 return el
-            # A single creator correction keeps the existing identity, sort,
-            # role and refinements. Reordering still follows names.
-            if len(new['authors']) == len(self.E['authors']) == 1:
-                creator = self.E['authors'][0]
-                creator.text = new['authors'][0]
-                self.T[creator] = creator.text
-            else:
-                self.sync('authors', new['authors'], make)
+            self.sync('authors', new['authors'], make, allow_sort_replace=('author_sort' in ch))
         if 'author_sort' in ch:
             auth, val = self.E['authors'], new['author_sort']
             if val and not auth:
@@ -717,6 +818,15 @@ class Book:
                     expected = list(dict.fromkeys(self.fields[k])) if k in LISTS else self.fields[k]
                     if back[k] != expected:
                         raise EpubError(f'Verification failed for "{k}"; file not modified')
+                elif k == 'author_sort':
+                    # Untouched author_sort keys must survive unless authors were intentionally removed
+                    if len(list(dict.fromkeys(self.fields['authors']))) >= len(list(dict.fromkeys(self.orig['authors']))):
+                        orig_parts = sorted(p.strip() for p in self.orig['author_sort'].split(' & ') if p.strip())
+                        back_parts = sorted(p.strip() for p in back['author_sort'].split(' & ') if p.strip())
+                        if back_parts != orig_parts:
+                            raise EpubError('Verification failed: untouched author_sort would be lost; file not modified')
+                elif k not in LISTS and back[k] != self.orig[k]:
+                    raise EpubError(f'Verification failed: untouched "{k}" would change; file not modified')
             self._write_zip(z, tmp, new_opf, cover_name, cover_data)
             self._verify(z, tmp, names, cover_name)
             with zipfile.ZipFile(tmp) as output:

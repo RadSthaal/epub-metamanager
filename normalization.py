@@ -65,15 +65,16 @@ def book_to_record(book) -> tuple[str, dict[str, Any], dict[str, Any]]:
             continue
         val = book.fields[key]
         if fmt in FB and key == "tags":
-            valid_codes = _fb2_valid_genres()
-            genres_list = []
-            keywords_list = []
-            for item in val if isinstance(val, list) else []:
-                s = str(item)
-                if s.strip() in valid_codes:
-                    genres_list.append(s)
-                else:
-                    keywords_list.append(s)
+            from documents import _split_fb2_tags_with_provenance
+            orig_g = getattr(book, "_orig_genres", ())
+            orig_k = getattr(book, "_orig_keywords", ())
+            items = [str(x) for x in val] if isinstance(val, list) else []
+            try:
+                genres_list, keywords_list = _split_fb2_tags_with_provenance(items, orig_g, orig_k)
+            except Exception:
+                valid_codes = _fb2_valid_genres()
+                genres_list = [s for s in items if s.strip() in valid_codes]
+                keywords_list = [s for s in items if s.strip() not in valid_codes]
             if genres_list:
                 record["genres"] = genres_list
             if keywords_list:

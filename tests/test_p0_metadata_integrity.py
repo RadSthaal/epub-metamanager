@@ -1,0 +1,263 @@
+"""Gate A P0 regression suite: EPUB & FictionBook metadata identity and provenance (S01, S02, H01)."""
+from __future__ import annotations
+
+import gzip
+import zipfile
+from pathlib import Path
+
+import pytest
+from lxml import etree as E
+
+import batch
+import documents as d
+import epub_metadata as em
+import normalization as n
+from tests.test_integrity_contract import OPF, build_synthetic_fixtures, rewrite
+
+
+# ---------------------------------------------------------------------------
+# S01: EPUB 2 & EPUB 3 creator and subject identity & refinement preservation
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_s01_two_author_whitespace_cleanup_preserves_ids_sorts_and_roles(tmp_path, version):
+    p = build_synthetic_fixtures(tmp_path)[version - 2]
+    two = (
+        b'<dc:creator opf:role="aut" opf:file-as="Two, Writer">Writer Two</dc:creator>'
+        if version == 2
+        else b'<dc:creator id="second">Writer Two</dc:creator>'
+             b'<meta refines="#second" property="file-as">Two, Writer</meta>'
+             b'<meta refines="#second" property="role" scheme="marc:relators">aut</meta>'
+    )
+    rewrite(p, {OPF: lambda s: s.replace(b"Sample Author", b"Sample   Author").replace(b"</metadata>", two + b"</metadata>")})
+
+    orig_bytes = p.read_bytes()
+    b = em.Book(p)
+    before_sort = b.fields["author_sort"]
+    assert before_sort == "Author, Sample & Two, Writer"
+
+    plan = n.analyze_book(b, em.DEFAULTS, profile_name="standard")
+    pr = next(x for x in plan.proposals if x.rule_id == "text.clean" and x.original == "Sample   Author")
+    assert pr.risk == "low" and not pr.review_required
+    n.apply_approved_proposals(b, plan, [pr.id])
+    assert b.path.read_bytes() == orig_bytes
+    assert b.save(backup=True)
+
+    # Independent XML inspection
+    with zipfile.ZipFile(p) as z:
+        opf_root = E.fromstring(z.read(OPF))
+    creators = opf_root.findall(".//{http://purl.org/dc/elements/1.1/}creator")
+    assert [c.text for c in creators] == ["Sample Author", "Writer Two"]
+    if version == 2:
+        assert creators[0].get("{http://www.idpf.org/2007/opf}file-as") == "Author, Sample"
+        assert creators[1].get("{http://www.idpf.org/2007/opf}file-as") == "Two, Writer"
+    else:
+        assert creators[0].get("id") == "creator1"
+        assert creators[1].get("id") == "second"
+        raw = z.read(OPF) if False else zipfile.ZipFile(p).read(OPF)
+        assert b'refines="#creator1"' in raw and b"Author, Sample" in raw
+        assert b'refines="#second"' in raw and b"Two, Writer" in raw
+
+    reopened = em.Book(p)
+    assert reopened.fields["author_sort"] == before_sort
+
+    # Repeated save + byte-identical backup restore
+    reopened.fields["publisher"] = "Second Save Press"
+    assert reopened.save(backup=False)
+    assert em.Book(p).fields["author_sort"] == before_sort
+    baks = em.list_backups(p)
+    em.restore_backup(p, baks[0]["path"])
+    assert p.read_bytes() == orig_bytes
+
+
+def test_s01_epub3_subject_refinements_lang_and_bisac_preserved_manual_and_batch(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[1]
+    rewrite(
+        p,
+        {
+            OPF: lambda s: s.replace(
+                b"<dc:subject>Science Fiction</dc:subject>",
+                b'<dc:subject id="s1" xml:lang="en">Science   Fiction</dc:subject>'
+                b'<meta refines="#s1" property="authority">BISAC</meta>'
+                b'<meta refines="#s1" property="term">FIC028000</meta>'
+                b'<meta refines="#s1" property="custom:note">keep-me</meta>',
+            )
+        },
+    )
+
+    b = em.Book(p)
+    # Normalization path
+    plan = n.analyze_book(b, em.DEFAULTS, profile_name="standard")
+    pr = next(x for x in plan.proposals if x.rule_id == "text.clean" and x.original == "Science   Fiction")
+    n.apply_approved_proposals(b, plan, [pr.id])
+    assert b.save(backup=True)
+
+    with zipfile.ZipFile(p) as z:
+        raw = z.read(OPF)
+    for token in (b'id="s1"', b'xml:lang="en"', b'refines="#s1"', b"BISAC", b"FIC028000", b"keep-me", b">Science Fiction<"):
+        assert token in raw
+
+    # Batch edit adding a new tag must keep existing subject's refinements intact
+    b2 = em.Book(p)
+    batch.apply([b2], [{"field": "tags", "op": "add_tag", "a": "Space Opera"}])
+    assert b2.save(backup=False)
+    with zipfile.ZipFile(p) as z:
+        raw2 = z.read(OPF)
+    for token in (b'id="s1"', b'xml:lang="en"', b"BISAC", b"FIC028000", b"keep-me", b">Space Opera<"):
+        assert token in raw2
+
+
+def test_s01_ambiguous_multi_author_rewrite_refused_without_modifying_file(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[1]
+    two = b'<dc:creator id="second">Writer Two</dc:creator><meta refines="#second" property="file-as">Two, Writer</meta>'
+    rewrite(p, {OPF: lambda s: s.replace(b"</metadata>", two + b"</metadata>")})
+    orig_bytes = p.read_bytes()
+
+    b = em.Book(p)
+    # Simultaneous completely different names for BOTH rich creators is ambiguous
+    b.fields["authors"] = ["Completely New One", "Completely New Two"]
+    with pytest.raises(em.EpubError, match="Ambiguous authors edit"):
+        b.save(backup=True)
+    assert p.read_bytes() == orig_bytes
+    assert b.fields["authors"] == ["Completely New One", "Completely New Two"]
+
+
+def test_s01_reordering_two_authors_preserves_both_identities(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[1]
+    two = b'<dc:creator id="second">Writer Two</dc:creator><meta refines="#second" property="file-as">Two, Writer</meta>'
+    rewrite(p, {OPF: lambda s: s.replace(b"</metadata>", two + b"</metadata>")})
+    b = em.Book(p)
+    b.fields["authors"] = ["Writer Two", "Sample Author"]
+    assert b.save()
+    with zipfile.ZipFile(p) as z:
+        opf_root = E.fromstring(z.read(OPF))
+    creators = opf_root.findall(".//{http://purl.org/dc/elements/1.1/}creator")
+    assert [(c.get("id"), c.text) for c in creators] == [("second", "Writer Two"), ("creator1", "Sample Author")]
+
+
+# ---------------------------------------------------------------------------
+# S02: FictionBook genre vs keyword provenance across all 4 containers
+# ---------------------------------------------------------------------------
+
+def _write_fb2_variant(tmp_path: Path, ext: str, xml_bytes: bytes) -> Path:
+    p = tmp_path / f"book.{ext}"
+    if ext == "fb2":
+        p.write_bytes(xml_bytes)
+    elif ext == "fb2.gz":
+        p.write_bytes(gzip.compress(xml_bytes))
+    else:
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("story.fb2", xml_bytes)
+    return p
+
+
+@pytest.mark.parametrize("ext", ["fb2", "fb2.gz", "fbz", "fb2.zip"])
+@pytest.mark.parametrize("word", ["marketing", "adventure"])
+def test_s02_fb2_keyword_provenance_and_match_attr_preserved(tmp_path, ext, word):
+    raw = (
+        '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        '<description><title-info>'
+        '<genre match="90">sf</genre>'
+        '<author><nickname>Test</nickname></author>'
+        '<book-title>Orbit</book-title>'
+        f'<keywords>{word}, My   Shelf</keywords>'
+        '<lang>sv</lang>'
+        '</title-info><document-info><author><nickname>Maker</nickname></author>'
+        '<date>2024</date><id>doc</id><version>1.0</version></document-info>'
+        '</description><body><section><p>Sample</p></section></body></FictionBook>'
+    ).encode("utf-8")
+    p = _write_fb2_variant(tmp_path, ext, raw)
+    orig_bytes = p.read_bytes()
+
+    # Normalization edit of unrelated keyword
+    b = d.open_document(p)
+    plan = n.analyze_book(b, em.DEFAULTS, profile_name="standard")
+    pr = next(x for x in plan.proposals if x.rule_id == "text.clean" and x.original == "My   Shelf")
+    n.apply_approved_proposals(b, plan, [pr.id])
+    assert b.save(backup=True)
+
+    # Independent XML check
+    reopened = d.open_document(p)
+    ti = E.fromstring(reopened.raw).find(".//{*}title-info")
+    genres = ti.findall("{*}genre")
+    assert [(g.text, g.get("match")) for g in genres] == [("sf", "90")]
+    assert ti.findtext("{*}keywords") == f"{word}, My Shelf"
+
+    # Manual edit adding a custom tag must still keep `word` as a keyword, not a genre
+    reopened.fields["tags"] = list(reopened.fields["tags"]) + ["Custom Tag"]
+    assert reopened.save(backup=False)
+    ti2 = E.fromstring(d.open_document(p).raw).find(".//{*}title-info")
+    assert [g.text for g in ti2.findall("{*}genre")] == ["sf"]
+    assert ti2.findtext("{*}keywords") == f"{word}, My Shelf, Custom Tag"
+
+    # Exact backup restoration
+    baks = em.list_backups(p)
+    em.restore_backup(p, baks[0]["path"])
+    assert p.read_bytes() == orig_bytes
+
+
+# ---------------------------------------------------------------------------
+# H01: FictionBook author identity preservation across all 4 containers
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ext", ["fb2", "fb2.gz", "fbz", "fb2.zip"])
+def test_h01_fb2_author_preserves_id_email_homepage_and_name_parts(tmp_path, ext):
+    raw = (
+        '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        '<description><title-info>'
+        '<genre>sf</genre>'
+        '<author>'
+        '<first-name>Mary   Ann</first-name>'
+        '<last-name>North</last-name>'
+        '<home-page>https://example.org/mary</home-page>'
+        '<email>test@example.org</email>'
+        '<id>person1</id>'
+        '</author>'
+        '<book-title>Orbit</book-title><lang>sv</lang>'
+        '</title-info><document-info><author><nickname>Test</nickname></author>'
+        '<date>2024</date><id>doc</id><version>1.0</version></document-info>'
+        '</description><body><section><p>Sample</p></section></body></FictionBook>'
+    ).encode("utf-8")
+    p = _write_fb2_variant(tmp_path, ext, raw)
+    orig_bytes = p.read_bytes()
+
+    b = d.open_document(p)
+    plan = n.analyze_book(b, em.DEFAULTS, profile_name="standard")
+    pr = next(x for x in plan.proposals if x.rule_id == "text.clean" and x.original == "Mary   Ann North")
+    n.apply_approved_proposals(b, plan, [pr.id])
+    assert b.save(backup=True)
+
+    person = E.fromstring(d.open_document(p).raw).find(".//{*}title-info/{*}author")
+    assert person.findtext("{*}first-name") == "Mary Ann"
+    assert person.findtext("{*}middle-name") is None
+    assert person.findtext("{*}last-name") == "North"
+    assert person.findtext("{*}home-page") == "https://example.org/mary"
+    assert person.findtext("{*}email") == "test@example.org"
+    assert person.findtext("{*}id") == "person1"
+
+    baks = em.list_backups(p)
+    em.restore_backup(p, baks[0]["path"])
+    assert p.read_bytes() == orig_bytes
+
+
+def test_h01_fb2_ambiguous_multi_author_rewrite_refused_safely(tmp_path):
+    raw = (
+        '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        '<description><title-info>'
+        '<genre>sf</genre>'
+        '<author><first-name>Alice</first-name><last-name>One</last-name><email>a@example.org</email><id>p1</id></author>'
+        '<author><first-name>Bob</first-name><last-name>Two</last-name><email>b@example.org</email><id>p2</id></author>'
+        '<book-title>Orbit</book-title><lang>sv</lang>'
+        '</title-info><document-info><author><nickname>Test</nickname></author>'
+        '<date>2024</date><id>doc</id><version>1.0</version></document-info>'
+        '</description><body><section><p>Sample</p></section></body></FictionBook>'
+    ).encode("utf-8")
+    p = _write_fb2_variant(tmp_path, "fb2", raw)
+    orig_bytes = p.read_bytes()
+
+    b = d.open_document(p)
+    b.fields["authors"] = ["Charlie Three", "Dana Four"]
+    with pytest.raises(em.EpubError, match="Ambiguous FictionBook author edit"):
+        b.save(backup=True)
+    assert p.read_bytes() == orig_bytes
+    assert b.fields["authors"] == ["Charlie Three", "Dana Four"]
