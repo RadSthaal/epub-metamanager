@@ -360,14 +360,19 @@ def apply_approved_proposals(
         raise ValueError(f"Cannot apply proposals from failed analysis: {plan.error}")
     if getattr(book, "needs_reload", False):
         raise ValueError("Document requires reload before applying normalization proposals.")
-    if getattr(book, "snapshot", None) != plan.book_snapshot:
+    snap = getattr(book, "snapshot", None)
+    if snap != plan.book_snapshot:
         raise ValueError("Document revision changed on disk since analysis. Re-analyze before applying.")
+    if snap is not None and hasattr(snap, "verify"):
+        snap.verify()
 
     fmt_now, rec_now, _ = book_to_record(book)
     if fmt_now != plan.format_token or rec_now != plan.record_before:
         raise ValueError("Staged metadata changed since analysis. Re-analyze before applying.")
 
-    if current_catalog is not None and plan.catalog_digest:
+    if plan.catalog_digest:
+        if current_catalog is None:
+            raise ValueError("Genre catalog is required to validate catalog-bound normalization proposals. Re-analyze before applying.")
         now_digest, _, _, _ = catalog_snapshot(current_catalog)
         if now_digest != plan.catalog_digest:
             raise ValueError("Genre catalog changed since analysis. Re-analyze before applying.")
@@ -419,6 +424,66 @@ def apply_approved_proposals(
     return applied
 
 
+def _parse_id_entry(raw: str) -> dict[str, str] | None:
+    """Parse an identifier string into a {scheme, value} dict for read-only collection analysis."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith("urn:uuid:"):
+        return {"scheme": "uuid", "value": s}
+    if low.startswith("urn:isbn:"):
+        return {"scheme": "isbn", "value": s[9:].strip()}
+    if low.startswith("urn:doi:") or low.startswith("doi:"):
+        val = s.split(":", 1)[1].strip() if low.startswith("doi:") else s[8:].strip()
+        return {"scheme": "doi", "value": val}
+    if ":" in s:
+        sch, _, val = s.partition(":")
+        sch_c, val_c = sch.strip().lower(), val.strip()
+        if sch_c and val_c and not sch_c.startswith("http"):
+            return {"scheme": sch_c, "value": val_c}
+    import re as _re
+    if _re.fullmatch(r"(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})", s, _re.I):
+        return {"scheme": "uuid", "value": s}
+    if s.startswith("10.") and "/" in s:
+        return {"scheme": "doi", "value": s}
+    return None
+
+
+def extract_collection_identifiers(book) -> list[dict[str, str]]:
+    """Collect supported read-only identifiers (primary, uuid, other_ids) without making them writable."""
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(entry: dict[str, str] | None) -> None:
+        if not entry or not entry.get("value"):
+            return
+        k = (entry["scheme"].lower(), entry["value"].casefold())
+        if k not in seen:
+            seen.add(k)
+            out.append(entry)
+
+    info = getattr(book, "info", None) or {}
+    for ik in ("primary", "uuid"):
+        raw = info.get(ik)
+        if isinstance(raw, str) and raw.strip():
+            parsed = _parse_id_entry(raw)
+            if parsed is not None:
+                _add(parsed)
+            elif ik == "primary":
+                # Keep non-empty primary identifier scheme cleanly (skip synthetic PDF page counts)
+                if format_for_book(book) != "pdf":
+                    _add({"scheme": "primary", "value": raw.strip()})
+
+    fields = getattr(book, "fields", None) or {}
+    for oid in fields.get("other_ids") or ():
+        if isinstance(oid, str) and oid.strip():
+            _add(_parse_id_entry(oid))
+        elif isinstance(oid, dict) and isinstance(oid.get("scheme"), str) and isinstance(oid.get("value"), str):
+            _add({"scheme": oid["scheme"].strip().lower(), "value": oid["value"].strip()})
+    return out
+
+
 @dataclass(frozen=True)
 class CollectionObservation:
     rule_id: str
@@ -427,6 +492,8 @@ class CollectionObservation:
     document_keys: tuple[str, ...]
     examples: tuple[str, ...]
     explanation: str
+    total_count: int = 0
+    omitted_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -462,10 +529,33 @@ class CollectionAnalysisReport:
         for obs in self.observations:
             ex = ", ".join(obs.examples) if obs.examples else "(none)"
             docs = ", ".join(obs.document_names[:6]) + ("…" if len(obs.document_names) > 6 else "")
+            tot = obs.total_count or len(obs.document_names)
+            om_note = f", +{obs.omitted_count} omitted" if obs.omitted_count else ""
             lines.append(f"[{obs.rule_id}] {obs.field}: {obs.explanation}")
             lines.append(f"  Examples: {ex}")
-            lines.append(f"  Documents ({len(obs.document_names)}): {docs}")
+            lines.append(f"  Documents ({tot}{om_note}): {docs}")
         return "\n".join(lines)
+
+
+def prepare_collection_record(book) -> tuple[str, str, set[str], dict[str, Any]]:
+    """Build one detached plain record for collection analysis including read-only identifiers."""
+    key = str(getattr(book, "path", ""))
+    name = Path(key).name if key else "<book>"
+    caps = getattr(book, "capabilities", None)
+    writable = set(getattr(caps, "writable_fields", ()))
+    _fmt, rec, _ = book_to_record(book)
+    # Prevent false "missing sort key" findings on formats that do not support sort keys
+    if "title_sort" not in writable:
+        rec["title_sort"] = "__unsupported__"
+    if "author_sort" not in writable:
+        rec["author_sort"] = "__unsupported__"
+    # Attach structured read-only identifiers (primary/uuid/other_ids) for conflict detection
+    ro_ids = extract_collection_identifiers(book)
+    if ro_ids:
+        rec["identifiers"] = ro_ids
+    # Remove raw string list other_ids so metadata_normalizer only sees structured {scheme, value} dicts
+    rec.pop("other_ids", None)
+    return key, name, writable, rec
 
 
 def analyze_collection_books(
@@ -475,25 +565,55 @@ def analyze_collection_books(
     progress_cb: Callable[[int, int], None] | None = None,
     max_records: int = 50000,
 ) -> CollectionAnalysisReport:
-    """Run bounded one-pass collection consistency analysis across loaded documents."""
+    """Run bounded, cancellable one-pass collection consistency analysis across loaded documents."""
     t0 = time.perf_counter()
-    seq = list(books)
+    if type(max_records) is not int or not 1 <= max_records <= 50000:
+        raise ValueError("Invalid collection budget")
+
+    if cancel_event is not None and cancel_event.is_set():
+        return CollectionAnalysisReport(
+            scanned=0, complete=False, cancelled=True,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+            reason="cancelled", observations=(),
+        )
+
     records: list[dict[str, Any]] = []
     meta_index: list[tuple[str, str, set[str]]] = []
+    prep_incomplete_reasons: list[str] = []
+    total_bytes = 0
 
-    for b in seq:
-        key = str(getattr(b, "path", ""))
-        name = Path(key).name if key else "<book>"
-        caps = getattr(b, "capabilities", None)
-        writable = set(getattr(caps, "writable_fields", ()))
-        fmt, rec, _ = book_to_record(b)
-        # Prevent false "missing sort key" findings on formats that do not support sort keys (PDF, FB2, CBZ, CBT)
-        if "title_sort" not in writable:
-            rec["title_sort"] = "__unsupported__"
-        if "author_sort" not in writable:
-            rec["author_sort"] = "__unsupported__"
+    from metadata_normalizer.core import check_json as _check_json
+
+    for idx, b in enumerate(books):
+        if cancel_event is not None and cancel_event.is_set():
+            return CollectionAnalysisReport(
+                scanned=len(records), complete=False, cancelled=True,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+                reason="cancelled", observations=(),
+            )
+        if idx >= max_records:
+            prep_incomplete_reasons.append("record limit")
+            break
+        try:
+            key, name, writable, rec = prepare_collection_record(b)
+            _check_json(rec)
+            rec_bytes = len(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
+            if total_bytes + rec_bytes > (32 << 20):
+                prep_incomplete_reasons.append("input limit")
+                break
+            total_bytes += rec_bytes
+        except (ValueError, TypeError) as exc:
+            prep_incomplete_reasons.append(f"skipped invalid/oversized record: {exc}")
+            continue
         records.append(rec)
         meta_index.append((key, name, writable))
+
+    if cancel_event is not None and cancel_event.is_set():
+        return CollectionAnalysisReport(
+            scanned=0, complete=False, cancelled=True,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
+            reason="cancelled", observations=(),
+        )
 
     col = mn.analyze_collection(
         records,
@@ -512,6 +632,10 @@ def analyze_collection_books(
                 continue
         doc_keys = tuple(meta_index[idx][0] for idx in indices)
         doc_names = tuple(meta_index[idx][1] for idx in indices)
+        tot_cnt = grp.total_count if grp.total_count else len(doc_names)
+        if grp.rule_id == "collection.sort" and grp.omitted_count == 0:
+            tot_cnt = len(doc_names)
+        om_cnt = grp.omitted_count
         obs.append(
             CollectionObservation(
                 rule_id=grp.rule_id,
@@ -520,15 +644,23 @@ def analyze_collection_books(
                 document_keys=doc_keys,
                 examples=tuple(grp.examples),
                 explanation=grp.explanation,
+                total_count=tot_cnt,
+                omitted_count=om_cnt,
             )
         )
 
+    complete = col.complete and not prep_incomplete_reasons
+    reason_parts = []
+    if col.reason:
+        reason_parts.append(col.reason)
+    if prep_incomplete_reasons:
+        reason_parts.append(prep_incomplete_reasons[0])
     elapsed = round((time.perf_counter() - t0) * 1000, 3)
     return CollectionAnalysisReport(
         scanned=col.scanned,
-        complete=col.complete,
+        complete=complete,
         cancelled=col.cancelled,
         elapsed_ms=elapsed,
-        reason=col.reason,
+        reason="; ".join(reason_parts),
         observations=tuple(obs),
     )

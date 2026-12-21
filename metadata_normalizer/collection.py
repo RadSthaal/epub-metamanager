@@ -8,6 +8,9 @@ from .core import canonical, check_json
 from .values import id_key, identifier, ids
 
 
+MAX_GROUP_MEMBERS = 64
+
+
 @dataclass(frozen=True)
 class Group:
     rule_id: str
@@ -15,6 +18,8 @@ class Group:
     records: tuple[int, ...]
     examples: tuple[str, ...]
     explanation: str
+    total_count: int = 0
+    omitted_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -68,13 +73,17 @@ def analyze_collection(records, *, cancel=None, progress=None, max_records=50000
         if not key:
             return
         entries += 1
-        g = groups.setdefault((field, key), [[], [], set()])
-        if len(g[0]) < 12 and (not g[0] or g[0][-1] != index):
-            g[0].append(index)
+        # [sample_indices, variants, title_witness_map, total_distinct, last_index]
+        g = groups.setdefault((field, key), [[], [], {}, 0, -1])
+        if g[4] != index:
+            g[4] = index
+            g[3] += 1
+            if len(g[0]) < MAX_GROUP_MEMBERS:
+                g[0].append(index)
         if len(g[1]) < 6 and value not in g[1]:
             g[1].append(value)
-        if title and len(g[2]) < 2:
-            g[2].add(title)
+        if title and title not in g[2] and len(g[2]) < 6:
+            g[2][title] = index
 
     if progress:
         progress(0, size)
@@ -121,48 +130,70 @@ def analyze_collection(records, *, cancel=None, progress=None, max_records=50000
             progress(scanned, size)
         if cancel and cancel():
             return stopped("cancelled")
-    for j, ((field, _), (indices, variants, titles)) in enumerate(groups.items()):
+    truncated_any = False
+    for j, ((field, _), (indices, variants, title_witnesses, total_distinct, _)) in enumerate(groups.items()):
         if j % 256 == 0 and cancel and cancel():
             return stopped("cancelled")
+        # Ensure all conflicting title witnesses are present in the reported record sample
+        sample_indices = list(indices)
+        if field == "identifiers" and len(title_witnesses) > 1:
+            for w_idx in title_witnesses.values():
+                if w_idx not in sample_indices:
+                    sample_indices.append(w_idx)
+        omitted = max(0, total_distinct - len(sample_indices))
         if field.endswith("_sort"):
+            if omitted > 0:
+                truncated_any = True
             notes.append(
                 Group(
                     "collection.sort",
                     field,
-                    tuple(indices),
+                    tuple(sample_indices),
                     (),
                     "Missing sort key where supported.",
+                    total_count=total_distinct,
+                    omitted_count=omitted,
                 )
             )
-        elif len(indices) > 1:
+        elif total_distinct > 1:
             if field == "identifiers":
+                if omitted > 0:
+                    truncated_any = True
                 notes.append(
                     Group(
                         "collection.identifier",
                         field,
-                        tuple(indices),
+                        tuple(sample_indices),
                         tuple(sample(v) for v in variants),
                         "Equivalent identifier across records.",
+                        total_count=total_distinct,
+                        omitted_count=omitted,
                     )
                 )
-                if len(titles) > 1:
+                if len(title_witnesses) > 1:
                     notes.append(
                         Group(
                             "collection.conflict",
                             field,
-                            tuple(indices),
-                            tuple(sample(v) for v in sorted(titles)),
+                            tuple(sample_indices),
+                            tuple(sample(v) for v in sorted(title_witnesses.keys())),
                             "Different titles share an identifier.",
+                            total_count=total_distinct,
+                            omitted_count=omitted,
                         )
                     )
             elif len(variants) > 1:
+                if omitted > 0:
+                    truncated_any = True
                 notes.append(
                     Group(
                         "collection.spelling",
                         field,
-                        tuple(indices),
+                        tuple(sample_indices),
                         tuple(sample(v) for v in variants),
                         "Same letters and digits after case, accent and punctuation folding. Review only.",
+                        total_count=total_distinct,
+                        omitted_count=omitted,
                     )
                 )
         if len(notes) > 1000:

@@ -170,6 +170,10 @@ def decrypt_payload(env, secret):
         raise CorruptCredentialsError('Decrypted payload is malformed.') from e
 
 
+class CredentialConflictError(CredentialError):
+    """Raised when concurrent credential updates conflict on the same key or encrypted store."""
+
+
 def _atomic_write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
     from persistence import sibling
@@ -190,8 +194,16 @@ class CredentialStore:
         self._scrypt_n = scrypt_n
         self.mode = mode if mode in MODES else 'session'
         self._creds = {}
+        self._base_creds = {}
+        self._disk_snapshot = None
         self._unlocked = False
         self._sync_from_disk()
+
+    def _read_snapshot(self, path):
+        if not path.exists():
+            return None
+        from persistence import Snapshot
+        return Snapshot.read(path)
 
     def _sync_from_disk(self):
         """Detect active credential files on disk and initialize unlocked state."""
@@ -200,20 +212,27 @@ class CredentialStore:
             if auth_type in ENCRYPTED_MODES:
                 self.mode = auth_type
             self._creds = {}
+            self._base_creds = {}
+            self._disk_snapshot = self._read_snapshot(self.enc_path)
             self._unlocked = False
         elif self.plain_path.exists():
             self.mode = 'plaintext'
             try:
+                self._disk_snapshot = self._read_snapshot(self.plain_path)
                 data = json.loads(self.plain_path.read_text('utf-8'))
                 raw = data.get('credentials', data) if isinstance(data, dict) else {}
                 self._creds = {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v}
             except (OSError, ValueError):
                 self._creds = {}
+                self._disk_snapshot = None
+            self._base_creds = dict(self._creds)
             self._unlocked = True
         else:
             if self.mode not in ('session', 'plaintext'):
                 self.mode = 'session'
             self._creds = {}
+            self._base_creds = {}
+            self._disk_snapshot = None
             self._unlocked = True
 
     def stored_auth_type(self):
@@ -246,28 +265,80 @@ class CredentialStore:
     def all_secrets(self):
         return [v for v in self._creds.values() if v]
 
+    def _merge_disjoint_or_conflict(self, disk_creds, cleaned):
+        """Apply our intended per-key delta onto newer disk_creds, or raise CredentialConflictError on same-key conflict."""
+        base = self._base_creds
+        changed_or_added = {k: v for k, v in cleaned.items() if base.get(k) != v}
+        removed = {k for k in base if k not in cleaned}
+        touched = set(changed_or_added) | removed
+        for k in touched:
+            if disk_creds.get(k) != base.get(k) and disk_creds.get(k) != cleaned.get(k):
+                raise CredentialConflictError(
+                    f'Credential "{k}" was modified concurrently by another instance; reload settings before saving.'
+                )
+        merged = dict(disk_creds)
+        for k in removed:
+            merged.pop(k, None)
+        merged.update(changed_or_added)
+        return merged
+
     def set_credentials(self, creds_dict, secret=None):
-        """Update credentials in current mode (secret required if encrypted mode is being written)."""
+        """Update credentials in current mode with cross-process locking and revision/conflict checks."""
         cleaned = {str(k): str(v).strip() for k, v in creds_dict.items() if str(v or '').strip()}
         if self.mode == 'session':
             self._creds = cleaned
+            self._base_creds = dict(cleaned)
             self._unlocked = True
             return
-        if self.mode == 'plaintext':
-            _atomic_write_json(self.plain_path, {'version': FORMAT_VERSION, 'credentials': cleaned})
-            self._creds = cleaned
-            self._unlocked = True
-            return
-        if self.mode in ENCRYPTED_MODES:
-            if secret is None:
-                raise InvalidSecretError('PIN or password is required to save encrypted credentials.')
-            env = encrypt_payload(cleaned, secret, self.mode, scrypt_n=self._scrypt_n)
-            # Verify round-trip before replacing active file
-            if decrypt_payload(env, secret) != cleaned:
-                raise CredentialError('Verification of encrypted credentials failed.')
-            _atomic_write_json(self.enc_path, env)
-            self._creds = cleaned
-            self._unlocked = True
+        from persistence import directory_lock
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with directory_lock(self.dir):
+            if self.mode == 'plaintext':
+                cur_snap = self._read_snapshot(self.plain_path)
+                to_write = cleaned
+                if cur_snap != self._disk_snapshot:
+                    if cur_snap is not None:
+                        try:
+                            data = json.loads(self.plain_path.read_text('utf-8'))
+                            raw = data.get('credentials', data) if isinstance(data, dict) else {}
+                            disk_creds = {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v}
+                        except (OSError, ValueError) as e:
+                            raise CredentialConflictError(f'Concurrent credential file is unreadable: {e}') from e
+                        to_write = self._merge_disjoint_or_conflict(disk_creds, cleaned)
+                    elif self._disk_snapshot is not None:
+                        raise CredentialConflictError('Credentials file was removed concurrently by another instance.')
+                _atomic_write_json(self.plain_path, {'version': FORMAT_VERSION, 'credentials': to_write})
+                self._disk_snapshot = self._read_snapshot(self.plain_path)
+                self._creds = dict(to_write)
+                self._base_creds = dict(to_write)
+                self._unlocked = True
+                return
+            if self.mode in ENCRYPTED_MODES:
+                if secret is None:
+                    raise InvalidSecretError('PIN or password is required to save encrypted credentials.')
+                cur_snap = self._read_snapshot(self.enc_path)
+                to_write = cleaned
+                if cur_snap != self._disk_snapshot:
+                    if cur_snap is not None:
+                        try:
+                            disk_env = json.loads(self.enc_path.read_text('utf-8'))
+                            disk_creds = decrypt_payload(disk_env, secret)
+                        except Exception as e:
+                            raise CredentialConflictError(
+                                'Encrypted credentials were updated concurrently by another instance; reload before saving.'
+                            ) from e
+                        to_write = self._merge_disjoint_or_conflict(disk_creds, cleaned)
+                    elif self._disk_snapshot is not None:
+                        raise CredentialConflictError('Encrypted credentials file was removed concurrently by another instance.')
+                env = encrypt_payload(to_write, secret, self.mode, scrypt_n=self._scrypt_n)
+                # Verify round-trip before replacing active file
+                if decrypt_payload(env, secret) != to_write:
+                    raise CredentialError('Verification of encrypted credentials failed.')
+                _atomic_write_json(self.enc_path, env)
+                self._disk_snapshot = self._read_snapshot(self.enc_path)
+                self._creds = dict(to_write)
+                self._base_creds = dict(to_write)
+                self._unlocked = True
 
     def unlock(self, secret):
         """Decrypt credentials.enc into memory. Never modifies or deletes file on failure."""
@@ -275,11 +346,14 @@ class CredentialStore:
             self._unlocked = True
             return dict(self._creds)
         try:
+            snap = self._read_snapshot(self.enc_path)
             env = json.loads(self.enc_path.read_text('utf-8'))
         except (OSError, ValueError) as e:
             raise CorruptCredentialsError(f'Cannot read credentials file: {e}') from e
         creds = decrypt_payload(env, secret)
+        self._disk_snapshot = snap
         self._creds = creds
+        self._base_creds = dict(creds)
         self._unlocked = True
         return dict(self._creds)
 
@@ -301,65 +375,84 @@ class CredentialStore:
         """Change PIN or Password while keeping the same encrypted mode."""
         if self.mode not in ENCRYPTED_MODES:
             raise CredentialError('Current mode is not encrypted.')
-        if self.enc_path.exists():
-            self.unlock(current_secret)
-        env = encrypt_payload(self._creds, new_secret, self.mode, scrypt_n=self._scrypt_n)
-        if decrypt_payload(env, new_secret) != self._creds:
-            raise CredentialError('Verification of new encrypted credentials failed.')
-        _atomic_write_json(self.enc_path, env)
-        self._unlocked = True
+        from persistence import directory_lock
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with directory_lock(self.dir):
+            if self.enc_path.exists():
+                self.unlock(current_secret)
+            env = encrypt_payload(self._creds, new_secret, self.mode, scrypt_n=self._scrypt_n)
+            if decrypt_payload(env, new_secret) != self._creds:
+                raise CredentialError('Verification of new encrypted credentials failed.')
+            _atomic_write_json(self.enc_path, env)
+            self._disk_snapshot = self._read_snapshot(self.enc_path)
+            self._base_creds = dict(self._creds)
+            self._unlocked = True
 
     def migrate(self, target_mode, current_secret=None, new_secret=None, creds_override=None):
         """Safely migrate between any of the four modes: session, plaintext, pin, password."""
         if target_mode not in MODES:
             raise ValueError(f'Unknown mode: {target_mode}')
-        # Authenticate if leaving an existing encrypted store
-        if self.enc_path.exists():
-            if not current_secret:
-                raise InvalidSecretError('Current PIN or password is required to change security level.')
-            self.unlock(current_secret)
-        creds = dict(self._creds if creds_override is None else creds_override)
-        creds = {str(k): str(v).strip() for k, v in creds.items() if str(v or '').strip()}
+        from persistence import directory_lock
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with directory_lock(self.dir):
+            # Authenticate if leaving an existing encrypted store
+            if self.enc_path.exists():
+                if not current_secret:
+                    raise InvalidSecretError('Current PIN or password is required to change security level.')
+                self.unlock(current_secret)
+            creds = dict(self._creds if creds_override is None else creds_override)
+            creds = {str(k): str(v).strip() for k, v in creds.items() if str(v or '').strip()}
 
-        if target_mode in ENCRYPTED_MODES:
-            env = encrypt_payload(creds, new_secret, target_mode, scrypt_n=self._scrypt_n)
-            # Verify decryption succeeds before committing and removing old storage
-            if decrypt_payload(env, new_secret) != creds:
-                raise CredentialError('Encrypted migration verification failed.')
-            _atomic_write_json(self.enc_path, env)
-            if self.plain_path.exists():
-                self.plain_path.unlink()
-            self.mode = target_mode
-            self._creds = creds
-            self._unlocked = True
-        elif target_mode == 'plaintext':
-            _atomic_write_json(self.plain_path, {'version': FORMAT_VERSION, 'credentials': creds})
-            if self.enc_path.exists():
-                self.enc_path.unlink()
-            self.mode = 'plaintext'
-            self._creds = creds
-            self._unlocked = True
-        elif target_mode == 'session':
-            if self.enc_path.exists():
-                self.enc_path.unlink()
-            if self.plain_path.exists():
-                self.plain_path.unlink()
-            self.mode = 'session'
-            self._creds = creds
-            self._unlocked = True
+            if target_mode in ENCRYPTED_MODES:
+                env = encrypt_payload(creds, new_secret, target_mode, scrypt_n=self._scrypt_n)
+                # Verify decryption succeeds before committing and removing old storage
+                if decrypt_payload(env, new_secret) != creds:
+                    raise CredentialError('Encrypted migration verification failed.')
+                _atomic_write_json(self.enc_path, env)
+                if self.plain_path.exists():
+                    self.plain_path.unlink()
+                self.mode = target_mode
+                self._disk_snapshot = self._read_snapshot(self.enc_path)
+                self._creds = creds
+                self._base_creds = dict(creds)
+                self._unlocked = True
+            elif target_mode == 'plaintext':
+                _atomic_write_json(self.plain_path, {'version': FORMAT_VERSION, 'credentials': creds})
+                if self.enc_path.exists():
+                    self.enc_path.unlink()
+                self.mode = target_mode
+                self._disk_snapshot = self._read_snapshot(self.plain_path)
+                self._creds = creds
+                self._base_creds = dict(creds)
+                self._unlocked = True
+            elif target_mode == 'session':
+                if self.enc_path.exists():
+                    self.enc_path.unlink()
+                if self.plain_path.exists():
+                    self.plain_path.unlink()
+                self.mode = 'session'
+                self._disk_snapshot = None
+                self._creds = creds
+                self._base_creds = dict(creds)
+                self._unlocked = True
 
     def reset(self):
         """Delete stored credential files and return to Session Only mode. Does not touch other files."""
-        for p in (self.enc_path, self.plain_path):
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
-        self._creds.clear()
-        self._creds = {}
-        self.mode = 'session'
-        self._unlocked = True
+        from persistence import directory_lock
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with directory_lock(self.dir):
+            for p in (self.enc_path, self.plain_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+            self._creds.clear()
+            self._creds = {}
+            self._base_creds = {}
+            self._disk_snapshot = None
+            self.mode = 'session'
+            self._unlocked = True
 
     def migrate_legacy_settings(self, settings):
         """Move any legacy plaintext keys out of settings.json into this store and strip them from settings."""

@@ -453,7 +453,7 @@ def _run_epubcheck_one(
 
     res = epubcheck_runner(path, jar, java_path=java_path or "java", cancel_event=cancel_event)
     elapsed = round((time.perf_counter() - t0) * 1000, 3)
-    ver = str(res.get("version") or "external")
+    ver = str(res.get("tool_version") or res.get("version") or "external")
 
     if res.get("cancelled"):
         return DocumentValidationOutcome(
@@ -515,18 +515,38 @@ def _run_epubcheck_one(
             summary=err_msg,
         )
 
+    def _parse_int(val):
+        try:
+            n = int(val)
+            return n if n > 0 else None
+        except (TypeError, ValueError):
+            return None
+
     diags = []
-    for item in res.get("items") or ():
+    raw_items = res.get("diagnostics") if "diagnostics" in res else (res.get("items") or ())
+    for item in raw_items or ():
+        if not isinstance(item, dict):
+            continue
         sev = str(item.get("severity") or "INFO").lower()
         if sev not in ("fatal", "error", "warning", "info"):
             sev = "info"
-        raw_id = str(item.get("id") or "UNKNOWN")
+        raw_id = str(item.get("code") or item.get("id") or "UNKNOWN")
         ec_id = raw_id if raw_id.startswith("epubcheck.") else f"epubcheck.{raw_id}"
-        line_val = item.get("line")
-        try:
-            line_num = int(line_val) if line_val not in (None, "", 0, -1) else None
-        except (TypeError, ValueError):
-            line_num = None
+        res_raw = str(item.get("path") or item.get("resource") or "")
+        line_num = _parse_int(item.get("line"))
+        col_num = _parse_int(item.get("column"))
+        # Fallback: parse trailing :line or :line:col embedded in resource string when line/column absent
+        if line_num is None and ":" in res_raw and not res_raw.startswith("("):
+            parts = res_raw.rsplit(":", 2)
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                res_raw = parts[0]
+                line_num = int(parts[1])
+                col_num = int(parts[2])
+            else:
+                parts2 = res_raw.rsplit(":", 1)
+                if len(parts2) == 2 and parts2[1].isdigit():
+                    res_raw = parts2[0]
+                    line_num = int(parts2[1])
         diags.append(
             ValidationDiagnostic(
                 document_name=name,
@@ -539,9 +559,9 @@ def _run_epubcheck_one(
                 severity=sev,
                 kind="official",
                 category="epubcheck",
-                resource=str(item.get("resource") or ""),
+                resource=res_raw,
                 line=line_num,
-                column=None,
+                column=col_num,
                 message=str(item.get("message") or ""),
                 specification="https://www.w3.org/publishing/epubcheck/",
                 suggestion="",

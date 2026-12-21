@@ -1442,8 +1442,8 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
             data = json.loads(_read_diagnostic(json_out, 16 * 1024 * 1024))
         except Exception as e:
             return {'ok': False, 'passed': False, 'error': f'Could not parse EPUBCheck JSON output: {e}', 'counts': {}, 'diagnostics': []}
-        if not isinstance(data, dict) or not isinstance(data.get('messages'), list):
-            return {'ok': False, 'passed': False, 'error': 'EPUBCheck JSON report is missing required "messages" list.', 'counts': {}, 'diagnostics': []}
+        if not isinstance(data, dict) or not isinstance(data.get('checker'), dict) or not isinstance(data.get('messages'), list):
+            return {'ok': False, 'passed': False, 'error': 'EPUBCheck JSON report is missing required "checker" or "messages" structure.', 'counts': {}, 'diagnostics': []}
 
     counts = {'FATAL': 0, 'ERROR': 0, 'WARNING': 0, 'INFO': 0, 'USAGE': 0}
     diags = []
@@ -1461,14 +1461,40 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
                 path_s = str(loc.get('path', '') or '')
                 line = loc.get('line', -1)
                 col = loc.get('column', -1)
+                line_i = line if isinstance(line, int) and line > 0 else None
+                col_i = col if isinstance(col, int) and col > 0 else None
                 loc_str = path_s
-                if isinstance(line, int) and line > 0:
-                    loc_str += f':{line}' + (f':{col}' if isinstance(col, int) and col > 0 else '')
-                diags.append({'severity': sev, 'code': mid, 'resource': loc_str, 'message': text})
+                if line_i is not None:
+                    loc_str += f':{line_i}' + (f':{col_i}' if col_i is not None else '')
+                diags.append({
+                    'severity': sev,
+                    'code': mid,
+                    'resource': loc_str,
+                    'path': path_s,
+                    'line': line_i,
+                    'column': col_i,
+                    'message': text,
+                })
             if n_add > 0:
-                diags.append({'severity': sev, 'code': mid, 'resource': f'(+{n_add} additional location(s))', 'message': text})
+                diags.append({
+                    'severity': sev,
+                    'code': mid,
+                    'resource': f'(+{n_add} additional location(s))',
+                    'path': '',
+                    'line': None,
+                    'column': None,
+                    'message': text,
+                })
         else:
-            diags.append({'severity': sev, 'code': mid, 'resource': '', 'message': text})
+            diags.append({
+                'severity': sev,
+                'code': mid,
+                'resource': '',
+                'path': '',
+                'line': None,
+                'column': None,
+                'message': text,
+            })
 
     checker = data.get('checker') or {}
     pub = data.get('publication') or {}
@@ -3116,6 +3142,7 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
             app.settings['normalization_custom_rules'] = list(chosen)
             save_settings(app.settings)
             prof_var.set('custom')
+            _invalidate_plans('Custom rules changed — click Analyze to refresh proposals.')
             cd.destroy()
 
         ttk.Button(bt_c, text='Save Rules', command=_save_rules).pack(side='left', padx=2)
@@ -3295,6 +3322,31 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
             tv.set(iid, 'sel', '✓' if pick else '☐')
         _refresh_counts()
 
+    def _current_context():
+        return (
+            scope_var.get(),
+            prof_var.get(),
+            bool(use_aliases_var.get()),
+            tuple(state['custom_rules']),
+        )
+
+    def _invalidate_plans(reason='Context changed — click Analyze to refresh proposals.'):
+        if not state['plans'] and not state['prop_map']:
+            return
+        state['plans'] = []
+        state['book_map'] = {}
+        state['selected'].clear()
+        state['prop_map'].clear()
+        state['context'] = None
+        tv.delete(*tv.get_children())
+        _set_detail('')
+        summary_var.set(reason)
+        apply_btn.config(state='disabled')
+
+    scope_var.trace_add('write', lambda *_: _invalidate_plans('Scope changed — click Analyze to refresh proposals.'))
+    prof_var.trace_add('write', lambda *_: _invalidate_plans('Profile changed — click Analyze to refresh proposals.'))
+    use_aliases_var.trace_add('write', lambda *_: _invalidate_plans('Genre alias setting changed — click Analyze to refresh proposals.'))
+
     def _analyze():
         targets = _targets()
         if not targets:
@@ -3312,6 +3364,7 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
             custom_rules=state['custom_rules'],
         )
         state['plans'] = plans
+        state['context'] = _current_context()
         state['book_map'] = {str(b.path): b for b in targets}
         state['selected'].clear()
         state['prop_map'].clear()
@@ -3357,6 +3410,15 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
         _refresh_counts()
 
     def _apply():
+        if state.get('context') != _current_context():
+            _invalidate_plans('Normalization settings changed — click Analyze to refresh proposals.')
+            messagebox.showwarning(
+                'Normalize Metadata',
+                'Normalization scope, profile, rules, or alias settings changed since analysis.\n'
+                'Click Analyze to generate fresh proposals before applying.',
+                parent=d,
+            )
+            return
         by_book = {}
         needs_review_count = 0
         for iid, (plan, prop) in state['prop_map'].items():
@@ -3391,7 +3453,7 @@ def open_normalize_metadata(app, initial_scope=None, initial_profile=None):
                 changed = nm.apply_approved_proposals(
                     book, plan, pids,
                     reviewed=True,
-                    current_catalog=app.catalog if use_aliases_var.get() else None,
+                    current_catalog=app.catalog if plan.catalog_digest else None,
                 )
                 if changed:
                     applied_books += 1
@@ -3525,11 +3587,13 @@ def open_collection_consistency(app):
         obs = state['obs_map'].get(sel[0])
         if obs is None:
             return
+        tot = obs.total_count or len(obs.document_names)
+        om_note = f' (showing {len(obs.document_names)}, {obs.omitted_count} omitted)' if obs.omitted_count else ''
         lines = [
             f'Rule: {obs.rule_id}  |  Field: {obs.field}',
             f'Explanation: {obs.explanation}',
             f'Examples: {", ".join(obs.examples) if obs.examples else "(none)"}',
-            f'Affected Documents ({len(obs.document_names)}):',
+            f'Affected Documents ({tot}{om_note}):',
             *[f'  • {name}' for name in obs.document_names],
         ]
         _set_detail('\n'.join(lines))
@@ -3548,17 +3612,25 @@ def open_collection_consistency(app):
         books_snap = [app.books[k] for k in app.book_order if k in app.books]
         if not books_snap:
             return
-        # Extract detached plain snapshots on GUI thread
-        detached = []
+        # Take only lightweight shallow field/info snapshots on GUI thread so heavy preparation runs off-thread
+        raw_snaps = []
         for b in books_snap:
-            fmt, rec, _ = nm.book_to_record(b)
-            caps = getattr(b, 'capabilities', None)
-            writable = set(getattr(caps, 'writable_fields', ()))
-            if 'title_sort' not in writable:
-                rec['title_sort'] = '__unsupported__'
-            if 'author_sort' not in writable:
-                rec['author_sort'] = '__unsupported__'
-            detached.append((str(b.path), Path(b.path).name, writable, rec))
+            raw_snaps.append(
+                type(
+                    '_BookSnap',
+                    (),
+                    {
+                        'path': b.path,
+                        'format_id': getattr(b, 'format_id', 'epub'),
+                        'version': getattr(b, 'version', '3.0'),
+                        'capabilities': getattr(b, 'capabilities', None),
+                        'fields': copy.deepcopy(getattr(b, 'fields', {})),
+                        'info': dict(getattr(b, 'info', {}) or {}),
+                        '_orig_genres': tuple(getattr(b, '_orig_genres', ())),
+                        '_orig_keywords': tuple(getattr(b, '_orig_keywords', ())),
+                    },
+                )()
+            )
 
         state['run_id'] += 1
         rid = state['run_id']
@@ -3573,7 +3645,7 @@ def open_collection_consistency(app):
         cancel_btn.config(state='normal')
         copy_btn.config(state='disabled')
         exp_btn.config(state='disabled')
-        summary_var.set(f'Analyzing 0 of {len(detached)} document(s)…')
+        summary_var.set(f'Analyzing 0 of {len(raw_snaps)} document(s)…')
 
         def _prog(done, total):
             def _ui():
@@ -3583,63 +3655,49 @@ def open_collection_consistency(app):
             app._post(_ui)
 
         def _worker():
-            import time
-            import metadata_normalizer as mn
-            t0 = time.perf_counter()
-            col = mn.analyze_collection(
-                [item[3] for item in detached],
-                cancel=cev.is_set,
-                progress=_prog,
-            )
-            obs_list = []
-            for grp in col.groups:
-                indices = list(grp.records)
-                if grp.rule_id == 'collection.sort':
-                    indices = [idx for idx in indices if grp.field in detached[idx][2]]
-                    if not indices:
-                        continue
-                obs_list.append(
-                    nm.CollectionObservation(
-                        rule_id=grp.rule_id,
-                        field=grp.field,
-                        document_names=tuple(detached[idx][1] for idx in indices),
-                        document_keys=tuple(detached[idx][0] for idx in indices),
-                        examples=tuple(grp.examples),
-                        explanation=grp.explanation,
-                    )
+            rep = None
+            err_msg = None
+            try:
+                rep = nm.analyze_collection_books(
+                    raw_snaps,
+                    cancel_event=cev,
+                    progress_cb=_prog,
                 )
-            rep = nm.CollectionAnalysisReport(
-                scanned=col.scanned,
-                complete=col.complete,
-                cancelled=col.cancelled,
-                elapsed_ms=round((time.perf_counter() - t0) * 1000, 3),
-                reason=col.reason,
-                observations=tuple(obs_list),
-            )
+            except Exception as exc:
+                err_msg = f'{type(exc).__name__}: {exc}'
 
             def _finish():
                 if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
                     return
                 state['running'] = False
-                state['report'] = rep
                 run_btn.config(state='normal')
                 cancel_btn.config(state='disabled')
+                if err_msg is not None or rep is None:
+                    state['report'] = None
+                    copy_btn.config(state='disabled')
+                    exp_btn.config(state='disabled')
+                    summary_var.set(f'Collection analysis failed: {err_msg or "unknown error"}')
+                    _set_detail(f'Error during collection analysis:\n{err_msg or "unknown error"}')
+                    return
+                state['report'] = rep
                 copy_btn.config(state='normal')
                 exp_btn.config(state='normal')
                 summary_var.set(
                     f'Done ({rep.elapsed_ms:.0f} ms) — Scanned {rep.scanned} document(s), '
                     f'{len(rep.observations)} consistency observation(s)'
-                    + (' [CANCELLED]' if rep.cancelled else (f' [{rep.reason}]' if not rep.complete else ''))
+                    + (' [CANCELLED]' if rep.cancelled else (f' [INCOMPLETE: {rep.reason}]' if not rep.complete else ''))
                 )
                 for i, obs in enumerate(rep.observations):
                     iid = f'c{i}'
                     state['obs_map'][iid] = obs
+                    tot = obs.total_count or len(obs.document_names)
+                    cnt_lbl = f'{tot} (+{obs.omitted_count} omitted)' if obs.omitted_count else str(tot)
                     tv.insert(
                         '', 'end', iid=iid,
                         values=(
                             obs.rule_id,
                             obs.field,
-                            str(len(obs.document_names)),
+                            cnt_lbl,
                             ', '.join(obs.examples),
                             obs.explanation,
                         ),
@@ -3647,6 +3705,14 @@ def open_collection_consistency(app):
             app._post(_finish)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_destroy(_ev=None):
+        state['run_id'] += 1
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+
+    d.bind('<Destroy>', _on_destroy, add='+')
 
     def _copy():
         rep = state['report']
