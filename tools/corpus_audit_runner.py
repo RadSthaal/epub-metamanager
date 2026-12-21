@@ -82,8 +82,9 @@ TIER_TARGETS = {
 
 
 def _validate_rel_path(rel: str) -> str:
-    p = Path(rel)
-    if p.is_absolute() or ".." in p.parts:
+    norm = str(rel).replace("\\", "/")
+    p = Path(norm)
+    if p.is_absolute() or ".." in p.parts or (len(norm) >= 2 and norm[1] == ":"):
         raise ValueError(f"Unsafe relative path in corpus catalog/manifest: {rel!r}")
     return p.as_posix()
 
