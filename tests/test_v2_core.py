@@ -373,10 +373,11 @@ def test_release_packager_allowlist_and_archive():
     for bad in ('app/credentials.enc', 'app/settings.json', 'app/book.epub', 'app/book.epub.bak', '.venv/x.py'):
         with pytest.raises(ValueError):
             package_release.check_release_entry(bad)
-    rel = Path(__file__).resolve().parent.parent / 'release' / 'EPUB-Metadata-Editor-2.0.0-Windows-x64.zip'
+    import app_info
+    rel = Path(__file__).resolve().parent.parent / 'release' / f'{app_info.APP_ARTIFACT_NAME}-{app_info.APP_VERSION}-Windows-x64.zip'
     if rel.exists():
         names = package_release.verify_archive(rel)
-        assert any(n.endswith('EPUB Metadata Editor.exe') for n in names)
+        assert any(n.endswith(f'{app_info.APP_NAME}.exe') for n in names)
         assert any(n.endswith('GETTING_STARTED.txt') for n in names)
         assert any(n.endswith('LICENSE') for n in names)
 

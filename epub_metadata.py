@@ -234,7 +234,7 @@ class Opf:
     def _norm_key(val):
         return ' '.join(unicodedata.normalize('NFKC', str(val or '')).casefold().split())
 
-    def _has_rich_meta(self, e, k, *, allow_sort_replace=False):
+    def _has_rich_meta(self, e, k, *, allow_sort_replace=False, multi_ambiguous=False):
         refs = self.refine(e)
         if allow_sort_replace and k == 'authors':
             extra_refs = {p for p in refs if p not in ('file-as', 'role')}
@@ -247,8 +247,10 @@ class Opf:
         default_attrs = set()
         if k in ('authors', 'translators'):
             default_attrs = {q(OPF, 'role'), 'role'}
+            if not multi_ambiguous:
+                default_attrs |= {q(OPF, 'file-as'), 'file-as'}
         for ak, av in e.attrib.items():
-            if ak in default_attrs and (av or '').strip() in ('aut', 'trl', ''):
+            if ak in default_attrs and (ak not in (q(OPF, 'role'), 'role') or (av or '').strip() in ('aut', 'trl', '')):
                 continue
             return True
         return False
@@ -321,15 +323,18 @@ class Opf:
 
         # Pass 2c: refuse ambiguous edits that would silently discard rich attributes or refinements
         if unmatched_new and unclaimed_old:
+            multi_amb = len(unmatched_new) > 1 and len(unclaimed_old) > 1
             rich_lost = [
                 ot for _, el, ot in unclaimed_old
-                if self._has_rich_meta(el, k, allow_sort_replace=allow_sort_replace)
+                if self._has_rich_meta(el, k, allow_sort_replace=allow_sort_replace, multi_ambiguous=multi_amb)
             ]
             if rich_lost:
                 raise EpubError(
                     f'Ambiguous {k} edit would discard existing XML attributes or refinements '
                     f'for {rich_lost[0]!r}; edit one entry in place or remove it separately.'
                 )
+        if k == 'authors':
+            self._authors_dropped = bool(unclaimed_old)
 
         # Pass 3: create fresh elements for remaining new entries and drop removed/duplicate old elements
         fresh = set()
@@ -819,8 +824,8 @@ class Book:
                     if back[k] != expected:
                         raise EpubError(f'Verification failed for "{k}"; file not modified')
                 elif k == 'author_sort':
-                    # Untouched author_sort keys must survive unless authors were intentionally removed
-                    if len(list(dict.fromkeys(self.fields['authors']))) >= len(list(dict.fromkeys(self.orig['authors']))):
+                    # Untouched author_sort keys must survive whenever existing authors were kept/edited in place
+                    if not getattr(opf, '_authors_dropped', False):
                         orig_parts = sorted(p.strip() for p in self.orig['author_sort'].split(' & ') if p.strip())
                         back_parts = sorted(p.strip() for p in back['author_sort'].split(' & ') if p.strip())
                         if back_parts != orig_parts:
