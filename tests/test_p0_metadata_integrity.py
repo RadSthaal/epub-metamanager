@@ -99,7 +99,7 @@ def test_s01_epub3_subject_refinements_lang_and_bisac_preserved_manual_and_batch
 
     # Batch edit adding a new tag must keep existing subject's refinements intact
     b2 = em.Book(p)
-    batch.apply([b2], [{"field": "tags", "op": "add_tag", "a": "Space Opera"}])
+    batch.apply([b2], [{"field": "tags", "op": "add_tags", "a": "Space Opera"}])
     assert b2.save(backup=False)
     with zipfile.ZipFile(p) as z:
         raw2 = z.read(OPF)
