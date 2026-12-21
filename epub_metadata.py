@@ -255,6 +255,16 @@ class Opf:
             return True
         return False
 
+    def _meta_richness(self, e):
+        """Rank duplicate OPF elements so richer XML attributes/refinements are preserved."""
+        refs = self.refine(e)
+        return (
+            1 if e.get('id') else 0,
+            len(refs),
+            1 if (e.get(q(OPF, 'file-as')) or e.get('file-as')) else 0,
+            len(e.attrib),
+        )
+
     # ---- write
     def sync(self, k, vals, make, *, allow_sort_replace=False):
         old_els = list(self.E[k])
@@ -263,13 +273,15 @@ class Opf:
         mapped = [None] * len(deduped)
         claimed_old = set()
 
-        # Pass 1: exact display-text match (preserves identity across reorders/additions/removals)
+        # Pass 1: exact display-text match (when duplicate old elements share exact text,
+        # prefer the candidate with the richest XML attributes/refinements so opf:file-as,
+        # id, xml:lang, or EPUB 3 refines are never discarded in favor of a bare duplicate)
         for ni, v in enumerate(deduped):
-            for oi, ot in enumerate(old_texts):
-                if oi not in claimed_old and ot == v:
-                    mapped[ni] = old_els[oi]
-                    claimed_old.add(oi)
-                    break
+            cands = [oi for oi, ot in enumerate(old_texts) if oi not in claimed_old and ot == v]
+            if cands:
+                best_oi = max(cands, key=lambda oi: (self._meta_richness(old_els[oi]), -oi))
+                mapped[ni] = old_els[best_oi]
+                claimed_old.add(best_oi)
 
         claimed_exact_texts = {old_texts[oi] for oi in claimed_old}
         unmatched_new = [(ni, v) for ni, v in enumerate(deduped) if mapped[ni] is None]

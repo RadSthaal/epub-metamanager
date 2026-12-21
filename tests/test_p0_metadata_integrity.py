@@ -261,3 +261,58 @@ def test_h01_fb2_ambiguous_multi_author_rewrite_refused_safely(tmp_path):
         b.save(backup=True)
     assert p.read_bytes() == orig_bytes
     assert b.fields["authors"] == ["Charlie Three", "Dana Four"]
+
+
+def test_s01_duplicate_bare_and_enriched_creator_preserves_file_as(tmp_path):
+    """Real-world EPUBs can contain duplicate <dc:creator> elements where the first
+    copy is bare and a later copy carries opf:file-as or EPUB 3 refinements; Pass 1
+    deduplication must retain the richer element so untouched author_sort is preserved."""
+    p = build_synthetic_fixtures(tmp_path)[0]
+    rewrite(
+        p,
+        {
+            OPF: lambda s: s.replace(
+                b'<dc:creator opf:role="aut" opf:file-as="Author, Sample">Sample Author</dc:creator>',
+                b'<dc:creator opf:role="aut">Sample Author</dc:creator>'
+                b'<dc:creator opf:role="aut" opf:file-as="Author, Sample">Sample Author</dc:creator>',
+            )
+        },
+    )
+    b = em.Book(p)
+    assert b.fields["author_sort"] == "Author, Sample"
+    b.fields["authors"] = ["Sample Author", "Co Author"]
+    assert b.save(backup=False)
+    reopened = em.Book(p)
+    assert reopened.fields["authors"] == ["Sample Author", "Co Author"]
+    assert reopened.fields["author_sort"] == "Author, Sample"
+    opf = E.fromstring(reopened.raw)
+    creators = opf.findall(".//{http://purl.org/dc/elements/1.1/}creator")
+    assert len(creators) == 2
+    assert creators[0].get("{http://www.idpf.org/2007/opf}file-as") == "Author, Sample"
+
+
+def test_s01_duplicate_bare_and_enriched_subject_preserves_refinements(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[1]
+    rewrite(
+        p,
+        {
+            OPF: lambda s: s.replace(
+                b"</metadata>",
+                b'<dc:subject>Fiction</dc:subject>'
+                b'<dc:subject id="s1" xml:lang="en">Fiction</dc:subject>'
+                b'<meta refines="#s1" property="authority">BISAC</meta>'
+                b'<meta refines="#s1" property="term">FIC000000</meta>'
+                b"</metadata>",
+            )
+        },
+    )
+    b = em.Book(p)
+    b.fields["tags"] = ["Fiction", "Drama"]
+    assert b.save(backup=False)
+    opf = E.fromstring(em.Book(p).raw)
+    sub = [el for el in opf.findall(".//{http://purl.org/dc/elements/1.1/}subject") if (el.text or "").strip() == "Fiction"]
+    assert len(sub) == 1
+    assert sub[0].get("id") == "s1"
+    assert sub[0].get("{http://www.w3.org/XML/1998/namespace}lang") == "en"
+    refs = opf.xpath(".//*[local-name()='meta' and @refines='#s1']")
+    assert {m.get("property"): (m.text or "").strip() for m in refs} == {"authority": "BISAC", "term": "FIC000000"}
