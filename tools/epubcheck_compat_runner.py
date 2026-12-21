@@ -122,6 +122,44 @@ def detect_tool_versions(jar: Path) -> dict[str, str]:
     }
 
 
+def effective_source_tree_digest(repo_root: Path = REPO_ROOT) -> str:
+    """Compute a deterministic SHA-256 digest over all application and QA Python source files."""
+    h = hashlib.sha256()
+    skip_dirs = {".git", ".venv", "__pycache__", "build", "dist", "release", ".dev_tmp", ".epubcheck_reports", ".pytest_cache"}
+    files: list[Path] = []
+    for root, dirs, filenames in os.walk(repo_root):
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
+        for fn in sorted(filenames):
+            if fn.endswith(".py"):
+                files.append(Path(root) / fn)
+    for p in sorted(files):
+        rel = p.relative_to(repo_root).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(p.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def verify_synthetic_cover_bytes(cov_bytes: bytes | None) -> tuple[bool, str]:
+    """Verify replaced cover bytes decode to the intended synthetic blue 240x360 cover."""
+    if not cov_bytes:
+        return False, "Cover bytes empty"
+    try:
+        im = Image.open(io.BytesIO(cov_bytes))
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        if (w, h) != (240, 360):
+            return False, f"Unexpected cover dimensions {w}x{h} (expected 240x360)"
+        px = rgb.getpixel((w // 2, h // 2))
+        # Synthetic cover is RGB(30, 90, 180); allow small JPEG quantization drift
+        if any(abs(a - b) > 18 for a, b in zip(px, (30, 90, 180))):
+            return False, f"Unexpected cover center pixel {px} (expected near (30, 90, 180))"
+        return True, im.format or ""
+    except Exception as exc:
+        return False, f"Invalid cover image: {exc}"
+
+
 def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int) -> dict[str, Any]:
     cmd = ["java", "-jar", str(jar), "--json", str(json_out), str(epub_path)]
     try:
@@ -152,11 +190,34 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
             "messages": [],
             "id_counts": {},
         }
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("checker"), dict)
+        or not isinstance(data.get("messages"), list)
+    ):
+        return {
+            "ok": False,
+            "error": (
+                f"EPUBCheck JSON report missing required checker/messages structure "
+                f"(rc={cp.returncode})"
+            ),
+            "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
+            "messages": [],
+            "id_counts": {},
+        }
     counts = {"FATAL": 0, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0}
     id_counts: dict[str, int] = collections.Counter()
     detail_counts: dict[str, int] = collections.Counter()
     messages = []
     for msg in data.get("messages", []):
+        if not isinstance(msg, dict):
+            return {
+                "ok": False,
+                "error": f"EPUBCheck JSON messages entry is not an object (rc={cp.returncode})",
+                "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
+                "messages": [],
+                "id_counts": {},
+            }
         sev = str(msg.get("severity", "")).upper()
         mid = str(msg.get("ID", "UNKNOWN"))
         text = str(msg.get("message", "") or "")
@@ -182,9 +243,18 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
                 "occurrences": n_occ,
                 "resources": sorted({str(loc.get("path", "") or "") for loc in locs if loc.get("path")}),
             })
+    if cp.returncode not in (0, 1) and (counts["FATAL"] + counts["ERROR"] == 0):
+        return {
+            "ok": False,
+            "error": f"EPUBCheck exited with unexpected code {cp.returncode} and zero errors",
+            "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
+            "messages": [],
+            "id_counts": {},
+        }
     return {
         "ok": True,
         "returncode": cp.returncode,
+        "checker_version": str(data["checker"].get("checkerVersion", "") or ""),
         "epub_version_reported": str((data.get("publication") or {}).get("ePubVersion", "") or ""),
         "counts": counts,
         "id_counts": dict(id_counts),
@@ -445,18 +515,18 @@ def test_single_epub(orig_path: Path, index: int, jar: Path, timeout: int) -> tu
 
                 if cover_replaced:
                     cov_bytes = reopened2.cover_bytes()
-                    if not cov_bytes:
+                    cov_valid, cov_info = verify_synthetic_cover_bytes(cov_bytes)
+                    if not cov_valid:
                         anon["cover_ok"] = False
-                        private_detail["issues"].append("Replaced cover bytes empty after reopen")
+                        private_detail["issues"].append(f"Replaced cover verification failed: {cov_info}")
                     else:
-                        cov_fmt = Image.open(io.BytesIO(cov_bytes)).format
                         ext = Path(reopened2.cover_path or "").suffix.lower()
-                        if ext in (".jpg", ".jpeg") and cov_fmt != "JPEG":
+                        if ext in (".jpg", ".jpeg") and cov_info != "JPEG":
                             anon["cover_ok"] = False
-                            private_detail["issues"].append(f"Cover format mismatch: ext={ext}, bytes={cov_fmt}")
-                        elif ext == ".png" and cov_fmt != "PNG":
+                            private_detail["issues"].append(f"Cover format mismatch: ext={ext}, bytes={cov_info}")
+                        elif ext == ".png" and cov_info != "PNG":
                             anon["cover_ok"] = False
-                            private_detail["issues"].append(f"Cover format mismatch: ext={ext}, bytes={cov_fmt}")
+                            private_detail["issues"].append(f"Cover format mismatch: ext={ext}, bytes={cov_info}")
 
                 before_unrelated = {k: v for k, v in before_non_opf.items() if k not in exclude_after_p2}
                 after2_unrelated, p2_mime_ok = archive_entry_hashes(work_copy, exclude_after_p2)
@@ -809,10 +879,21 @@ def main(argv: list[str] | None = None) -> int:
 
     jar = discover_epubcheck_jar(args.epubcheck_jar)
     env_info = detect_tool_versions(jar)
+    env_info["effective_source_digest"] = effective_source_tree_digest()
+    env_info["epubcheck_jar_sha256"] = sha256_file(jar)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir = args.output_dir or (REPO_ROOT / ".epubcheck_reports" / ts)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "checkpoint.jsonl"
+    ckpt_meta_path = out_dir / "checkpoint_meta.json"
+    ckpt_sig = {
+        "effective_source_digest": env_info["effective_source_digest"],
+        "git_commit": env_info["git_commit"],
+        "git_worktree_clean": env_info["git_worktree_clean"],
+        "epubcheck_version": env_info["epubcheck_version"],
+        "epubcheck_jar_sha256": env_info["epubcheck_jar_sha256"],
+        "python_version": env_info["python_version"],
+    }
 
     tmp_synth_ctx = None
     if args.synthetic:
@@ -829,15 +910,34 @@ def main(argv: list[str] | None = None) -> int:
         elif args.limit > 0:
             epubs = epubs[: args.limit]
 
-    # Load existing checkpoint if --resume
-    completed_by_path: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+    # Load existing checkpoint if --resume (strict signature + per-input SHA-256 verification)
+    completed_by_path: dict[str, tuple[str, dict[str, Any], dict[str, Any] | None]] = {}
     if args.resume and ckpt_path.is_file():
+        if not ckpt_meta_path.is_file():
+            print("ERROR: Incompatible checkpoint (missing checkpoint_meta.json).", file=sys.stderr)
+            return 2
+        saved_sig = json.loads(ckpt_meta_path.read_text(encoding="utf-8"))
+        if saved_sig != ckpt_sig:
+            print(
+                f"ERROR: Incompatible checkpoint metadata; refusing to reuse stale results.\n"
+                f"  saved={saved_sig}\n  current={ckpt_sig}",
+                file=sys.stderr,
+            )
+            return 2
         for line in ckpt_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             rec = json.loads(line)
-            completed_by_path[rec["source_path"]] = (rec["anon"], rec.get("private"))
+            completed_by_path[rec["source_path"]] = (
+                str(rec.get("input_sha256", "")),
+                rec["anon"],
+                rec.get("private"),
+            )
         print(f"Resumed {len(completed_by_path)} previously completed book(s) from {ckpt_path}")
+    else:
+        if ckpt_path.is_file():
+            ckpt_path.unlink()
+        ckpt_meta_path.write_text(json.dumps(ckpt_sig, indent=2), encoding="utf-8")
 
     t_start = time.monotonic()
     lock = threading.Lock()
@@ -848,12 +948,13 @@ def main(argv: list[str] | None = None) -> int:
     for idx, p in enumerate(epubs, 1):
         key = str(p)
         if key in completed_by_path:
-            a, pr = completed_by_path[key]
-            anon_results.append(a)
-            if pr is not None:
-                private_failures.append(pr)
-        else:
-            todo.append((idx, p))
+            rec_sha, a, pr = completed_by_path[key]
+            if rec_sha and rec_sha == sha256_file(p):
+                anon_results.append(a)
+                if pr is not None:
+                    private_failures.append(pr)
+                continue
+        todo.append((idx, p))
 
     try:
         print(f"EPUBCheck: {env_info['epubcheck_version']} | Java: {env_info['java_version']}")
@@ -878,7 +979,12 @@ def main(argv: list[str] | None = None) -> int:
                     if pr is not None:
                         private_failures.append(pr)
                     with ckpt_path.open("a", encoding="utf-8") as cf:
-                        cf.write(json.dumps({"source_path": src_key, "anon": a, "private": pr}) + "\n")
+                        cf.write(json.dumps({
+                            "source_path": src_key,
+                            "input_sha256": sha256_file(Path(src_key)),
+                            "anon": a,
+                            "private": pr,
+                        }) + "\n")
                     done_count += 1
                     if done_count % 10 == 0 or done_count == len(epubs) or a["status"] != "pass":
                         elapsed = time.monotonic() - t_start

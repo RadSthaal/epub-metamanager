@@ -61,9 +61,11 @@ from tools.epubcheck_compat_runner import (  # noqa: E402
     archive_entry_hashes,
     diff_epubcheck_regressions,
     discover_epubcheck_jar,
+    effective_source_tree_digest,
     run_epubcheck_json,
     sha256_file,
     synthetic_cover_png,
+    verify_synthetic_cover_bytes,
 )
 
 SUPPORTED_FORMATS = ("EPUB2", "EPUB3", "PDF", "FB2", "FB2.ZIP", "FBZ", "FB2.GZ", "CBZ", "CBT")
@@ -79,28 +81,73 @@ TIER_TARGETS = {
 }
 
 
+def _validate_rel_path(rel: str) -> str:
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        raise ValueError(f"Unsafe relative path in corpus catalog/manifest: {rel!r}")
+    return p.as_posix()
+
+
 def load_catalog_rows(corpus_dir: Path) -> list[dict[str, Any]]:
     db = corpus_dir / "catalog.sqlite"
-    if not db.is_file():
-        raise FileNotFoundError(f"Corpus catalog not found: {db}")
-    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT doc_id, work_id, actual_format, format_version, local_relative_path,
-                       file_size, sha256, language, has_cover, has_xmp_metadata, is_scanned_pdf,
-                       original_or_derivative, parent_document_id, copyright_status, license
-                FROM documents
-                ORDER BY actual_format, doc_id
-                """
-            ).fetchall()
-        ]
-    finally:
-        conn.close()
-    return rows
+    if db.is_file():
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT doc_id, work_id, actual_format, format_version, local_relative_path,
+                           file_size, sha256, language, has_cover, has_xmp_metadata, is_scanned_pdf,
+                           original_or_derivative, parent_document_id, copyright_status, license
+                    FROM documents
+                    ORDER BY actual_format, doc_id
+                    """
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        for r in rows:
+            r["local_relative_path"] = _validate_rel_path(str(r["local_relative_path"]))
+        return rows
+
+    for mf_name in ("audit_manifest.json", "manifest.json"):
+        mf = corpus_dir / mf_name
+        if mf.is_file():
+            raw = json.loads(mf.read_text(encoding="utf-8"))
+            items = raw.get("documents", raw) if isinstance(raw, dict) else raw
+            rows = []
+            for d in items:
+                rel = d.get("local_relative_path") or d.get("relative_filename")
+                if not rel:
+                    raise ValueError(f"Manifest entry missing relative path in {mf}")
+                doc_id = str(d.get("doc_id") or d.get("corpus_doc_id") or d.get("audit_doc_id") or "")
+                fmt = str(d.get("actual_format") or d.get("format") or "").upper()
+                rows.append({
+                    "doc_id": doc_id,
+                    "work_id": str(d.get("work_id") or d.get("parent_document_id") or doc_id),
+                    "actual_format": fmt,
+                    "format_version": d.get("format_version") or "",
+                    "local_relative_path": _validate_rel_path(str(rel)),
+                    "file_size": int(d.get("file_size") or 0),
+                    "sha256": str(d.get("sha256") or ""),
+                    "language": str(d.get("language") or ""),
+                    "has_cover": d.get("has_cover"),
+                    "has_xmp_metadata": d.get("has_xmp_metadata"),
+                    "is_scanned_pdf": d.get("is_scanned_pdf"),
+                    "original_or_derivative": d.get("original_or_derivative") or "original",
+                    "parent_document_id": d.get("parent_document_id") or "",
+                    "copyright_status": d.get("copyright_status") or "",
+                    "license": d.get("license") or "",
+                })
+            rows.sort(key=lambda r: (r["actual_format"], r["doc_id"]))
+            return rows
+
+    raise FileNotFoundError(
+        f"Corpus catalog or manifest not found in {corpus_dir} "
+        "(expected catalog.sqlite, audit_manifest.json, or manifest.json)"
+    )
 
 
 def assign_holdout(rows: list[dict[str, Any]], holdout_mod: int = 10) -> set[str]:
@@ -225,6 +272,49 @@ def _comic_page_hashes(path: Path, fmt: str) -> list[tuple[str, str]]:
     return out
 
 
+def _fb2_body_and_resources_snapshot(path: Path, fmt: str) -> dict[str, Any]:
+    """Capture canonical FB2 <body> XML, binary hashes, and unrelated ZIP members."""
+    xml_bytes = _extract_fb2_xml(path, fmt)
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+    root = etree.fromstring(xml_bytes, parser=parser)
+    bodies = [etree.tostring(b, method="c14n") for b in root.findall("{*}body")]
+    binaries: dict[str, str] = {}
+    for bn in root.findall("{*}binary"):
+        bid = bn.get("id") or ""
+        binaries[bid] = hashlib.sha256((bn.text or "").strip().encode("utf-8")).hexdigest()
+    extra_zip: dict[str, str] = {}
+    if fmt in ("FB2.ZIP", "FBZ"):
+        with zipfile.ZipFile(path, "r") as z:
+            for n in z.namelist():
+                if not n.lower().endswith(".fb2") and not n.endswith("/"):
+                    extra_zip[n] = hashlib.sha256(z.read(n)).hexdigest()
+    return {"bodies": bodies, "binaries": binaries, "extra_zip": extra_zip}
+
+
+def _pdf_text_snapshot(path: Path) -> tuple[int, list[str]]:
+    from pypdf import PdfReader
+    rdr = PdfReader(str(path))
+    pages = len(rdr.pages)
+    texts = [p.extract_text() or "" for p in rdr.pages]
+    return pages, texts
+
+
+def _is_expected_open_policy_refusal(exc: BaseException) -> bool:
+    """Only explicit expected refusal policies (encrypted/DRM/malformed) qualify as expected refusals."""
+    if not isinstance(exc, (em.EpubError, ValueError)):
+        return False
+    msg = str(exc).lower()
+    expected_markers = (
+        "encrypt", "drm", "password", "signed", "signature",
+        "missing meta-inf/container.xml", "container.xml", "title-info",
+        "not a valid", "corrupt", "invalid zip", "invalid gzip", "invalid tar",
+        "invalid xml", "malformed", "unsupported", "multiple comicinfo",
+        "unsafe", "traversal", "symlink", "too large", "limit",
+        "must contain", "missing <description>",
+    )
+    return any(m in msg for m in expected_markers)
+
+
 class _SchemaBank:
     """Thread-local lxml XMLSchema cache (lxml XMLSchema objects are validated per thread)."""
 
@@ -233,9 +323,9 @@ class _SchemaBank:
         self.comic_xsd = comic_xsd
         self._tls = threading.local()
 
-    def validate_fb2(self, xml_bytes: bytes) -> tuple[bool, list[str]]:
+    def validate_fb2(self, xml_bytes: bytes) -> tuple[bool | None, list[str]]:
         if not self.fb2_xsd:
-            return False, ["FB2 XSD unavailable"]
+            return None, ["FB2 XSD unavailable"]
         sc = getattr(self._tls, "fb2", None)
         if sc is None:
             sc = etree.XMLSchema(etree.parse(str(self.fb2_xsd)))
@@ -243,12 +333,12 @@ class _SchemaBank:
         parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
         doc = etree.fromstring(xml_bytes, parser=parser)
         ok = sc.validate(doc)
-        errs = [f"{e.line}:{e.message}" for e in list(sc.error_log)[:15]] if not ok else []
+        errs = [f"{e.line}:{e.message}" for e in list(sc.error_log)[:50]] if not ok else []
         return ok, errs
 
-    def validate_comic(self, xml_bytes: bytes) -> tuple[bool, list[str]]:
+    def validate_comic(self, xml_bytes: bytes) -> tuple[bool | None, list[str]]:
         if not self.comic_xsd:
-            return False, ["ComicInfo XSD unavailable"]
+            return None, ["ComicInfo XSD unavailable"]
         sc = getattr(self._tls, "comic", None)
         if sc is None:
             sc = etree.XMLSchema(etree.parse(str(self.comic_xsd)))
@@ -256,7 +346,7 @@ class _SchemaBank:
         parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
         doc = etree.fromstring(xml_bytes, parser=parser)
         ok = sc.validate(doc)
-        errs = [f"{e.line}:{e.message}" for e in list(sc.error_log)[:15]] if not ok else []
+        errs = [f"{e.line}:{e.message}" for e in list(sc.error_log)[:50]] if not ok else []
         return ok, errs
 
 
@@ -302,6 +392,12 @@ def audit_one_document(
 
     sha_before = sha256_file(orig_path)
     rec["orig_sha_before_ok"] = (not rec["expected_sha256"]) or (sha_before == rec["expected_sha256"])
+    if not rec["orig_sha_before_ok"]:
+        rec["issues"].append(f"Input SHA-256 mismatch: actual={sha_before} expected={rec['expected_sha256']}")
+        rec["compat"] = {"status": "fail", "reason": "Input SHA-256 mismatch"}
+        rec["orig_sha_after_ok"] = sha256_file(orig_path) == sha_before
+        rec["timings_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 2)
+        return rec
 
     # 1. Unsupported future format safety check (CBR, CB7, MOBI, AZW3)
     if fmt in UNSUPPORTED_FORMATS:
@@ -350,35 +446,44 @@ def audit_one_document(
             else:
                 rec["external"] = {"validator": "epubcheck", "ok": False, "status": "unavailable"}
         elif fmt in ("FB2", "FB2.ZIP", "FBZ", "FB2.GZ"):
-            try:
-                xml_b = _extract_fb2_xml(orig_path, fmt)
-                ok, errs = schemas.validate_fb2(xml_b)
-                rec["external"] = {
-                    "validator": "FictionBook.xsd",
-                    "ok": True,
-                    "valid": ok,
-                    "error_count": len(errs),
-                    "sample_errors": errs[:5],
-                }
-            except Exception as exc:
-                rec["external"] = {"validator": "FictionBook.xsd", "ok": False, "error": str(exc)}
-        elif fmt in ("CBZ", "CBT"):
-            try:
-                ci_b = _extract_comicinfo_xml(orig_path, fmt)
-                if ci_b is None:
-                    rec["external"] = {"validator": "ComicInfo.xsd", "ok": True, "present": False, "valid": True}
-                else:
-                    ok, errs = schemas.validate_comic(ci_b)
+            if schemas.fb2_xsd is None:
+                rec["external"] = {"validator": "FictionBook.xsd", "ok": False, "status": "unavailable", "valid": None}
+            else:
+                try:
+                    xml_b = _extract_fb2_xml(orig_path, fmt)
+                    ok, errs = schemas.validate_fb2(xml_b)
                     rec["external"] = {
-                        "validator": "ComicInfo.xsd",
+                        "validator": "FictionBook.xsd",
                         "ok": True,
-                        "present": True,
+                        "status": "executed",
                         "valid": ok,
                         "error_count": len(errs),
-                        "sample_errors": errs[:5],
+                        "sample_errors": errs[:10],
+                        "error_msgs": [e.split(":", 1)[1] if ":" in e else e for e in errs],
                     }
-            except Exception as exc:
-                rec["external"] = {"validator": "ComicInfo.xsd", "ok": False, "error": str(exc)}
+                except Exception as exc:
+                    rec["external"] = {"validator": "FictionBook.xsd", "ok": False, "status": "error", "valid": None, "error": str(exc)}
+        elif fmt in ("CBZ", "CBT"):
+            if schemas.comic_xsd is None:
+                rec["external"] = {"validator": "ComicInfo.xsd", "ok": False, "status": "unavailable", "valid": None}
+            else:
+                try:
+                    ci_b = _extract_comicinfo_xml(orig_path, fmt)
+                    if ci_b is None:
+                        rec["external"] = {"validator": "ComicInfo.xsd", "ok": True, "status": "not_applicable", "present": False, "valid": None}
+                    else:
+                        ok, errs = schemas.validate_comic(ci_b)
+                        rec["external"] = {
+                            "validator": "ComicInfo.xsd",
+                            "ok": True,
+                            "status": "executed",
+                            "present": True,
+                            "valid": ok,
+                            "error_count": len(errs),
+                            "sample_errors": errs[:10],
+                        }
+                except Exception as exc:
+                    rec["external"] = {"validator": "ComicInfo.xsd", "ok": False, "status": "error", "valid": None, "error": str(exc)}
         elif fmt == "PDF":
             try:
                 from pypdf import PdfReader
@@ -408,9 +513,14 @@ def audit_one_document(
                 rec["timings_ms"]["open"] = round((time.perf_counter() - to0) * 1000, 2)
             except Exception as exc:
                 rec["timings_ms"]["open"] = round((time.perf_counter() - to0) * 1000, 2)
-                msg = str(exc)
-                rec["compat"] = {"status": "safely_refused", "reason": msg[:240]}
-                rec["normalize"] = {"status": "refused_at_open", "reason": msg[:240]}
+                msg = f"{type(exc).__name__}: {exc}"
+                if _is_expected_open_policy_refusal(exc):
+                    ref_status = "expected_policy_refusal"
+                else:
+                    ref_status = "error"
+                    rec["issues"].append(f"Unexpected open exception: {msg[:240]}")
+                rec["compat"] = {"status": ref_status, "reason": msg[:240]}
+                rec["normalize"] = {"status": "refused_at_open" if ref_status == "expected_policy_refusal" else "error", "reason": msg[:240]}
                 rec["orig_sha_after_ok"] = sha256_file(orig_path) == sha_before
                 rec["timings_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 2)
                 return rec
@@ -445,12 +555,16 @@ def audit_one_document(
                         safe_pick.append(pr.id)
                         used_c.add(pr.id)
 
-                idempotent_ok = True
+                idempotent_exercised = False
+                idempotent_ok: bool | None = None
+                applied_proposals_count = 0
                 if safe_pick and not p_std.error:
+                    idempotent_exercised = True
                     b_clone = documents.open_document(work)
                     p_clone = nm.analyze_book(b_clone, em.DEFAULTS, profile_name="standard")
                     try:
                         nm.apply_approved_proposals(b_clone, p_clone, safe_pick, reviewed=False)
+                        applied_proposals_count = len(safe_pick)
                         p_again = nm.analyze_book(b_clone, em.DEFAULTS, profile_name="standard")
                         still_low = [pr for pr in p_again.proposals if pr.risk == "low" and pr.field in {x.field for x in p_clone.proposals if x.id in safe_pick}]
                         idempotent_ok = len(still_low) == 0
@@ -465,10 +579,12 @@ def audit_one_document(
                     "adv_findings": len(p_adv.findings),
                     "adv_conflicts": len(p_adv.conflicts),
                     "low_risk_count": len(safe_pick),
+                    "applied_proposals": applied_proposals_count,
                     "ambiguous_count": sum(1 for pr in p_adv.proposals if pr.risk == "ambiguous"),
                     "review_count": sum(1 for pr in p_adv.proposals if pr.risk == "review"),
                     "unsupported_findings": sum(1 for f in p_adv.findings if f.risk == "unsupported"),
                     "rule_counts": dict(collections.Counter(pr.rule_id for pr in p_adv.proposals)),
+                    "idempotent_exercised": idempotent_exercised,
                     "idempotent_ok": idempotent_ok,
                 }
 
@@ -481,18 +597,19 @@ def audit_one_document(
                     "pass1_ok": False,
                     "pass2_ok": False,
                     "cover_replace_tested": False,
-                    "cover_replace_ok": True,
+                    "cover_replace_ok": None,
                     "resources_preserved": False,
                     "backup_restore_ok": False,
-                    "post_external_ok": True,
+                    "post_external_status": "not_applicable",
+                    "post_external_ok": None,
                     "new_epubcheck_regressions": 0,
                     "reason": "",
                 }
                 orig_work_sha = sha256_file(work)
                 try:
-                    # Guard signed PDFs cleanly (report refusal rather than stripping signatures)
+                    # Guard signed PDFs cleanly (report explicit policy refusal rather than stripping signatures)
                     if fmt == "PDF" and getattr(book, "is_signed", False):
-                        compat["status"] = "safely_refused"
+                        compat["status"] = "expected_policy_refusal"
                         compat["reason"] = "Digitally signed PDF skipped to avoid invalidating signature"
                         rec["compat"] = compat
                         rec["timings_ms"]["compat"] = round((time.perf_counter() - tc0) * 1000, 2)
@@ -500,17 +617,19 @@ def audit_one_document(
                         rec["timings_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 2)
                         return rec
 
-                    # Pre-edit resource snapshots
+                    # Pre-edit independent resource snapshots
                     before_epub_hashes = None
                     before_comic_pages = None
-                    before_pdf_pages = None
+                    before_pdf_snap = None
+                    before_fb2_snap = None
                     if fmt in ("EPUB2", "EPUB3"):
                         before_epub_hashes, _ = archive_entry_hashes(work, {book.opf_name})
                     elif fmt in ("CBZ", "CBT"):
                         before_comic_pages = _comic_page_hashes(work, fmt)
                     elif fmt == "PDF":
-                        from pypdf import PdfReader
-                        before_pdf_pages = len(PdfReader(str(work)).pages)
+                        before_pdf_snap = _pdf_text_snapshot(work)
+                    elif fmt in ("FB2", "FB2.ZIP", "FBZ", "FB2.GZ"):
+                        before_fb2_snap = _fb2_body_and_resources_snapshot(work, fmt)
 
                     # Pass 1: individual title edit with backup=True
                     orig_title = book.fields.get("title", "")
@@ -525,14 +644,17 @@ def audit_one_document(
                     compat["pass1_ok"] = (re1.fields.get("title") == new_title)
 
                     # Pass 2: combined edit on writable fields + cover replacement where supported
-                    if "publisher" in re1.capabilities.writable_fields:
+                    wrote_publisher = "publisher" in re1.capabilities.writable_fields
+                    wrote_description = "description" in re1.capabilities.writable_fields
+                    if wrote_publisher:
                         re1.fields["publisher"] = "Compat Audit Press"
-                    if "description" in re1.capabilities.writable_fields:
+                    if wrote_description:
                         re1.fields["description"] = "Real-world corpus compatibility audit."
                     exclude_epub = {re1.opf_name} if fmt in ("EPUB2", "EPUB3") else set()
                     if fmt in ("EPUB2", "EPUB3") and re1.cover_path:
                         exclude_epub.add(re1.cover_path)
-                    if re1.capabilities.supports_cover_replace and (fmt in ("EPUB2", "EPUB3") and re1.cover_path or fmt.startswith("FB")):
+                    orig_fb2_cover_id = getattr(re1, "cover_id", None) if fmt.startswith("FB") else None
+                    if re1.capabilities.supports_cover_replace and ((fmt in ("EPUB2", "EPUB3") and re1.cover_path) or fmt.startswith("FB")):
                         compat["cover_replace_tested"] = True
                         re1.set_cover(synthetic_cover_png())
                     if not re1.save(backup=False):
@@ -541,14 +663,19 @@ def audit_one_document(
                     if fmt in ("EPUB2", "EPUB3") and re2.cover_path:
                         exclude_epub.add(re2.cover_path)
                     p2_ok = re2.fields.get("title") == new_title
-                    if "publisher" in re2.capabilities.writable_fields:
+                    if wrote_publisher:
                         p2_ok = p2_ok and (re2.fields.get("publisher") == "Compat Audit Press")
+                    if wrote_description:
+                        p2_ok = p2_ok and ("corpus compatibility audit" in (re2.fields.get("description") or "").lower())
                     if compat["cover_replace_tested"]:
-                        compat["cover_replace_ok"] = bool(re2.cover_bytes())
-                        p2_ok = p2_ok and compat["cover_replace_ok"]
+                        cov_valid, cov_info = verify_synthetic_cover_bytes(re2.cover_bytes())
+                        compat["cover_replace_ok"] = cov_valid
+                        if not cov_valid:
+                            rec["issues"].append(f"Cover verification failed: {cov_info}")
+                        p2_ok = p2_ok and cov_valid
                     compat["pass2_ok"] = p2_ok
 
-                    # Resource preservation checks
+                    # Independent resource preservation checks
                     if fmt in ("EPUB2", "EPUB3") and before_epub_hashes is not None:
                         b_unrel = {k: v for k, v in before_epub_hashes.items() if k not in exclude_epub}
                         a_unrel, mime_ok = archive_entry_hashes(work, exclude_epub)
@@ -556,55 +683,113 @@ def audit_one_document(
                     elif fmt in ("CBZ", "CBT") and before_comic_pages is not None:
                         after_comic_pages = _comic_page_hashes(work, fmt)
                         compat["resources_preserved"] = (before_comic_pages == after_comic_pages)
-                    elif fmt == "PDF" and before_pdf_pages is not None:
-                        from pypdf import PdfReader
-                        compat["resources_preserved"] = (len(PdfReader(str(work)).pages) == before_pdf_pages)
-                    else:
-                        compat["resources_preserved"] = True
+                    elif fmt == "PDF" and before_pdf_snap is not None:
+                        after_pdf_snap = _pdf_text_snapshot(work)
+                        compat["resources_preserved"] = (before_pdf_snap == after_pdf_snap)
+                        compat["pdf_preservation_scope"] = "page_count_and_pypdf_text"
+                    elif fmt in ("FB2", "FB2.ZIP", "FBZ", "FB2.GZ") and before_fb2_snap is not None:
+                        after_fb2_snap = _fb2_body_and_resources_snapshot(work, fmt)
+                        bodies_ok = (before_fb2_snap["bodies"] == after_fb2_snap["bodies"])
+                        extra_zip_ok = (before_fb2_snap["extra_zip"] == after_fb2_snap["extra_zip"])
+                        new_cover_id = getattr(re2, "cover_id", None)
+                        cover_ids = {cid for cid in (orig_fb2_cover_id, new_cover_id) if cid}
+                        b_bins = {k: v for k, v in before_fb2_snap["binaries"].items() if k not in cover_ids}
+                        a_bins = {k: v for k, v in after_fb2_snap["binaries"].items() if k not in cover_ids}
+                        bins_ok = (b_bins == a_bins)
+                        compat["resources_preserved"] = bodies_ok and extra_zip_ok and bins_ok
+                        if not bodies_ok:
+                            rec["issues"].append("FB2 canonical <body> XML changed after metadata edit")
+                        if not extra_zip_ok:
+                            rec["issues"].append("FB2 container extra archive entries changed after metadata edit")
+                        if not bins_ok:
+                            rec["issues"].append("FB2 unrelated <binary> resources changed after metadata edit")
 
-                    # Post-edit external check
-                    if fmt in ("EPUB2", "EPUB3") and run_epubcheck_on_edit and epubcheck_jar is not None and pre_ec and pre_ec.get("ok"):
-                        post_ec = run_epubcheck_json(epubcheck_jar, work, Path(td) / "post.json", timeout)
-                        if not post_ec.get("ok"):
-                            compat["post_external_ok"] = False
+                    # Post-edit external validation (never default True when validator is unavailable)
+                    if fmt in ("EPUB2", "EPUB3"):
+                        if not run_epubcheck_on_edit:
+                            compat["post_external_status"] = "skipped"
+                            compat["post_external_ok"] = None
+                        elif epubcheck_jar is None or not (pre_ec and pre_ec.get("ok")):
+                            compat["post_external_status"] = "unavailable"
+                            compat["post_external_ok"] = None
                         else:
-                            regs = diff_epubcheck_regressions(pre_ec, post_ec)
-                            compat["new_epubcheck_regressions"] = len(regs)
-                            if regs:
+                            post_ec = run_epubcheck_json(epubcheck_jar, work, Path(td) / "post.json", timeout)
+                            if not post_ec.get("ok"):
+                                compat["post_external_status"] = "validator_error"
                                 compat["post_external_ok"] = False
-                                rec["issues"].append(f"New EPUBCheck regressions: {regs[:3]}")
+                                rec["issues"].append(f"Post-edit EPUBCheck error: {post_ec.get('error')}")
+                            else:
+                                regs = diff_epubcheck_regressions(pre_ec, post_ec)
+                                compat["new_epubcheck_regressions"] = len(regs)
+                                compat["post_external_status"] = "executed"
+                                compat["post_external_ok"] = (len(regs) == 0)
+                                if regs:
+                                    rec["issues"].append(f"New EPUBCheck regressions: {regs[:3]}")
                     elif fmt in ("CBZ", "CBT"):
-                        ci_after = _extract_comicinfo_xml(work, fmt)
-                        if ci_after is not None and schemas.comic_xsd is not None:
-                            ok_ci, errs_ci = schemas.validate_comic(ci_after)
-                            if not ok_ci and rec["external"].get("valid", True):
-                                compat["post_external_ok"] = False
-                                rec["issues"].append(f"Post-edit ComicInfo XSD errors: {errs_ci[:3]}")
+                        if schemas.comic_xsd is None:
+                            compat["post_external_status"] = "unavailable"
+                            compat["post_external_ok"] = None
+                        else:
+                            ci_after = _extract_comicinfo_xml(work, fmt)
+                            if ci_after is None:
+                                compat["post_external_status"] = "not_applicable"
+                                compat["post_external_ok"] = None
+                            else:
+                                ok_ci, errs_ci = schemas.validate_comic(ci_after)
+                                compat["post_external_status"] = "executed"
+                                if ok_ci or rec["external"].get("valid") is False:
+                                    compat["post_external_ok"] = bool(ok_ci) if rec["external"].get("valid") is not False else True
+                                else:
+                                    compat["post_external_ok"] = False
+                                    rec["issues"].append(f"Post-edit ComicInfo XSD errors: {errs_ci[:3]}")
                     elif fmt in ("FB2", "FB2.ZIP", "FBZ", "FB2.GZ"):
-                        if rec["external"].get("valid") and schemas.fb2_xsd is not None:
+                        if schemas.fb2_xsd is None:
+                            compat["post_external_status"] = "unavailable"
+                            compat["post_external_ok"] = None
+                        else:
                             ok_fb, errs_fb = schemas.validate_fb2(_extract_fb2_xml(work, fmt))
-                            if not ok_fb:
+                            compat["post_external_status"] = "executed"
+                            if ok_fb:
+                                compat["post_external_ok"] = True
+                            elif rec["external"].get("valid") is True:
                                 compat["post_external_ok"] = False
                                 rec["issues"].append(f"Post-edit FB2 XSD errors: {errs_fb[:3]}")
+                            else:
+                                # Pre-existing invalid FB2: check for newly introduced XSD error signatures
+                                pre_msgs = collections.Counter(rec["external"].get("error_msgs") or [])
+                                post_msgs = collections.Counter(e.split(":", 1)[1] if ":" in e else e for e in errs_fb)
+                                new_errs = [m for m, cnt in post_msgs.items() if cnt > pre_msgs.get(m, 0)]
+                                compat["post_external_ok"] = (len(new_errs) == 0)
+                                if new_errs:
+                                    rec["issues"].append(f"New FB2 XSD regressions: {new_errs[:3]}")
 
-                    # Backup restoration byte-for-byte
+                    # Backup restoration byte-for-byte — ANY restore exception is a HARD FAIL, never safely_refused!
                     baks = em.list_backups(work)
-                    if baks:
-                        em.restore_backup(work, baks[0]["path"], expected=re2.snapshot)
-                        compat["backup_restore_ok"] = (sha256_file(work) == orig_work_sha)
+                    if not baks:
+                        compat["backup_restore_ok"] = False
+                        rec["issues"].append("No .bak backup created on Pass 1")
+                    else:
+                        try:
+                            em.restore_backup(work, baks[0]["path"], expected=re2.snapshot)
+                            compat["backup_restore_ok"] = (sha256_file(work) == orig_work_sha)
+                            if not compat["backup_restore_ok"]:
+                                rec["issues"].append("Restored backup SHA-256 did not match pre-edit bytes")
+                        except Exception as rexc:
+                            compat["backup_restore_ok"] = False
+                            compat["reason"] = f"Restore failed: {type(rexc).__name__}: {rexc}"[:240]
+                            rec["issues"].append(compat["reason"])
 
+                    cover_ok_gate = (compat["cover_replace_ok"] is True) if compat["cover_replace_tested"] else True
+                    post_ext_gate = (compat["post_external_ok"] is not False)
                     all_ok = (
                         compat["pass1_ok"]
                         and compat["pass2_ok"]
-                        and compat["cover_replace_ok"]
+                        and cover_ok_gate
                         and compat["resources_preserved"]
                         and compat["backup_restore_ok"]
-                        and compat["post_external_ok"]
+                        and post_ext_gate
                     )
                     compat["status"] = "pass" if all_ok else "fail"
-                except (em.EpubError, ValueError) as exc:
-                    compat["status"] = "safely_refused"
-                    compat["reason"] = str(exc)[:240]
                 except Exception as exc:
                     compat["status"] = "error"
                     compat["reason"] = f"{type(exc).__name__}: {exc}"[:240]
@@ -655,6 +840,10 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
                 "external_valid": 0,
                 "external_invalid": 0,
                 "external_unavailable_or_error": 0,
+                "external_not_applicable": 0,
+                "post_external_executed": 0,
+                "post_external_ok": 0,
+                "post_external_unavailable": 0,
                 "both_flagged": 0,
                 "native_only_flagged": 0,
                 "external_only_flagged": 0,
@@ -669,7 +858,10 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
                 "norm_analyzed": 0,
                 "norm_std_proposals": 0,
                 "norm_adv_proposals": 0,
+                "norm_proposals_applied": 0,
+                "norm_idempotent_exercised": 0,
                 "norm_idempotent_ok": 0,
+                "norm_noop": 0,
             },
         )
         fb["total"] += 1
@@ -710,12 +902,14 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
             elif ext.get("validator") in ("FictionBook.xsd", "ComicInfo.xsd"):
                 if not ext.get("ok"):
                     fb["external_unavailable_or_error"] += 1
+                elif ext.get("valid") is None:
+                    fb["external_not_applicable"] += 1
                 elif ext.get("valid"):
                     fb["external_valid"] += 1
                 else:
                     fb["external_invalid"] += 1
                     ext_flagged = True
-                if ext.get("ok"):
+                if ext.get("ok") and ext.get("valid") is not None:
                     if nat_flagged and ext_flagged:
                         fb["both_flagged"] += 1
                     elif nat_flagged and not ext_flagged:
@@ -736,8 +930,13 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
                 fb["norm_analyzed"] += 1
                 fb["norm_std_proposals"] += int(nm_r.get("std_proposals", 0))
                 fb["norm_adv_proposals"] += int(nm_r.get("adv_proposals", 0))
-                if nm_r.get("idempotent_ok"):
-                    fb["norm_idempotent_ok"] += 1
+                fb["norm_proposals_applied"] += int(nm_r.get("applied_proposals", 0))
+                if nm_r.get("idempotent_exercised"):
+                    fb["norm_idempotent_exercised"] += 1
+                    if nm_r.get("idempotent_ok") is True:
+                        fb["norm_idempotent_ok"] += 1
+                else:
+                    fb["norm_noop"] += 1
                 for rk, rv in (nm_r.get("rule_counts") or {}).items():
                     rule_totals[rk] += rv
 
@@ -752,12 +951,19 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
                 fb["pass2_ok"] += 1
             if cm.get("cover_replace_tested"):
                 fb["cover_replace_tested"] += 1
-                if cm.get("cover_replace_ok"):
+                if cm.get("cover_replace_ok") is True:
                     fb["cover_replace_ok"] += 1
             if cm.get("resources_preserved"):
                 fb["resources_preserved"] += 1
             if cm.get("backup_restore_ok"):
                 fb["backup_restore_ok"] += 1
+            pe_st = cm.get("post_external_status")
+            if pe_st == "executed":
+                fb["post_external_executed"] += 1
+                if cm.get("post_external_ok") is True:
+                    fb["post_external_ok"] += 1
+            elif pe_st == "unavailable":
+                fb["post_external_unavailable"] += 1
             fb["new_epubcheck_regressions"] += int(cm.get("new_epubcheck_regressions", 0))
 
         tm = r.get("timings_ms") or {}
@@ -786,8 +992,38 @@ def summarize(records: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, 
             "max_ms": round(s[-1], 2),
         }
 
+    denominators = {
+        "discovered": len(records),
+        "eligible_supported": sum(f["total"] for k, f in by_fmt.items() if k in SUPPORTED_FORMATS),
+        "unsupported_formats": sum(f["total"] for k, f in by_fmt.items() if k in UNSUPPORTED_FORMATS),
+        "opened": sum(
+            1 for r in records
+            if r["format"] in SUPPORTED_FORMATS
+            and (r.get("compat") or {}).get("status") not in ("expected_policy_refusal", "error", "unknown", "")
+        ),
+        "pass1_ok": sum(f["pass1_ok"] for f in by_fmt.values()),
+        "pass2_ok": sum(f["pass2_ok"] for f in by_fmt.values()),
+        "resources_preserved": sum(f["resources_preserved"] for f in by_fmt.values()),
+        "covers_replaced_tested": sum(f["cover_replace_tested"] for f in by_fmt.values()),
+        "covers_replaced_verified": sum(f["cover_replace_ok"] for f in by_fmt.values()),
+        "backups_restored_ok": sum(f["backup_restore_ok"] for f in by_fmt.values()),
+        "norm_analyzed": sum(f["norm_analyzed"] for f in by_fmt.values()),
+        "norm_proposals_applied": sum(f["norm_proposals_applied"] for f in by_fmt.values()),
+        "norm_idempotent_exercised": sum(f["norm_idempotent_exercised"] for f in by_fmt.values()),
+        "norm_idempotent_ok": sum(f["norm_idempotent_ok"] for f in by_fmt.values()),
+        "norm_noop": sum(f["norm_noop"] for f in by_fmt.values()),
+        "external_baseline_executed": sum(f["external_valid"] + f["external_invalid"] for f in by_fmt.values()),
+        "external_post_executed": sum(f["post_external_executed"] for f in by_fmt.values()),
+        "external_post_ok": sum(f["post_external_ok"] for f in by_fmt.values()),
+        "external_unavailable": sum(f["external_unavailable_or_error"] for f in by_fmt.values()),
+        "expected_policy_refusals": compat_status_totals.get("expected_policy_refusal", 0),
+        "unsupported_refusals": compat_status_totals.get("unsupported_refused", 0),
+        "unexpected_failures": compat_status_totals.get("fail", 0) + compat_status_totals.get("error", 0) + compat_status_totals.get("unexpected_accept", 0),
+    }
+
     return {
         "meta": meta,
+        "denominators": denominators,
         "totals": {
             "documents": len(records),
             "unique_works": len(unique_works),
@@ -841,8 +1077,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
             f"| `{fmt}` | {f['total']} | {f['originals']}/{f['derivatives']} | "
             f"`{f['native_status']}` | {f['external_valid']}/{f['external_invalid']} | "
             f"{f['both_flagged']}/{f['native_only_flagged']}/{f['external_only_flagged']} | "
-            f"{cs.get('pass', 0)}/{cs.get('safely_refused', 0)}/{cs.get('fail', 0) + cs.get('error', 0)} | "
-            f"{f['new_epubcheck_regressions']} | {f['norm_analyzed']} ({f['norm_adv_proposals']}) |"
+            f"{cs.get('pass', 0)}/{cs.get('expected_policy_refusal', 0) + cs.get('unsupported_refused', 0)}/{cs.get('fail', 0) + cs.get('error', 0) + cs.get('unexpected_accept', 0)} | "
+            f"{f['new_epubcheck_regressions']} | {f['norm_analyzed']} ({f['norm_adv_proposals']}; idem {f['norm_idempotent_ok']}/{f['norm_idempotent_exercised']}) |"
         )
     lines.extend(["", "## Timings", "```json", json.dumps(summary["timings"], indent=2), "```"])
     return "\n".join(lines) + "\n"
@@ -866,6 +1102,7 @@ def main():
     out_dir = args.output_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / "private_corpus_results.jsonl"
+    ckpt_meta_path = out_dir / "checkpoint_meta.json"
 
     jar = None
     ec_ver = "unavailable"
@@ -880,19 +1117,68 @@ def main():
     comic_xsd = args.comic_xsd.resolve() if args.comic_xsd and args.comic_xsd.is_file() else None
     schemas = _SchemaBank(fb2_xsd, comic_xsd)
 
+    git_commit = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    git_dirty = bool(
+        subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "status", "--porcelain"], capture_output=True, text=True
+        ).stdout.strip()
+    )
+    src_digest = effective_source_tree_digest(REPO_ROOT)
+
+    import importlib.metadata as _ilm
+    dep_versions = {}
+    for pkg in ("lxml", "Pillow", "pypdf", "cryptography"):
+        try:
+            dep_versions[pkg] = _ilm.version(pkg)
+        except Exception:
+            dep_versions[pkg] = "unknown"
+
+    ckpt_sig = {
+        "effective_source_digest": src_digest,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "tier": args.tier,
+        "mode": args.mode,
+        "format_filter": args.format or "",
+        "run_epubcheck_on_edit": (not args.skip_post_epubcheck),
+        "native_validator_version": document_audit.VERSION,
+        "epubcheck_version": ec_ver,
+        "epubcheck_jar_sha256": sha256_file(jar) if jar is not None and jar.is_file() else "",
+        "fb2_xsd_sha256": sha256_file(fb2_xsd) if fb2_xsd is not None else "",
+        "comic_xsd_sha256": sha256_file(comic_xsd) if comic_xsd is not None else "",
+        "python_version": platform.python_version(),
+        "dependencies": dep_versions,
+    }
+
     all_rows = load_catalog_rows(args.corpus_dir.resolve())
     selected, holdout_works = select_tier_rows(all_rows, args.tier, fmt_filter=args.format)
+    selected_sha_by_id = {str(r["doc_id"]): str(r.get("sha256") or "") for r in selected}
 
     done_map: dict[str, dict[str, Any]] = {}
     if args.resume and jsonl_path.is_file():
+        if not ckpt_meta_path.is_file():
+            print("ERROR: Incompatible checkpoint (missing checkpoint_meta.json).", file=sys.stderr)
+            raise SystemExit(2)
+        saved_sig = json.loads(ckpt_meta_path.read_text("utf-8"))
+        if saved_sig != ckpt_sig:
+            diffs = {k: (saved_sig.get(k), ckpt_sig.get(k)) for k in set(saved_sig) | set(ckpt_sig) if saved_sig.get(k) != ckpt_sig.get(k)}
+            print(f"ERROR: Incompatible checkpoint cannot be resumed safely: {diffs}", file=sys.stderr)
+            raise SystemExit(2)
         for line in jsonl_path.read_text("utf-8", errors="replace").splitlines():
             if not line.strip():
                 continue
             try:
                 obj = json.loads(line)
-                done_map[str(obj["doc_id"])] = obj
+                did = str(obj["doc_id"])
+                if selected_sha_by_id.get(did) and obj.get("expected_sha256") != selected_sha_by_id[did]:
+                    continue
+                done_map[did] = obj
             except Exception:
                 pass
+    else:
+        ckpt_meta_path.write_text(json.dumps(ckpt_sig, indent=2), encoding="utf-8")
 
     pending = [r for r in selected if str(r["doc_id"]) not in done_map]
     print(
@@ -938,19 +1224,10 @@ def main():
                         )
 
     ordered = [done_map[str(r["doc_id"])] for r in selected if str(r["doc_id"]) in done_map]
-    git_commit = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True
-    ).stdout.strip()
     meta = {
-        "tier": args.tier,
-        "mode": args.mode,
-        "format_filter": args.format or "",
+        **ckpt_sig,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "git_commit": git_commit,
-        "python_version": platform.python_version(),
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
-        "native_validator_version": document_audit.VERSION,
-        "epubcheck_version": ec_ver,
         "fb2_xsd": str(fb2_xsd.name) if fb2_xsd else "unavailable",
         "comic_xsd": str(comic_xsd.name) if comic_xsd else "unavailable",
         "workers": args.workers,
@@ -962,6 +1239,18 @@ def main():
     )
     (out_dir / "anonymized_corpus_summary.md").write_text(render_markdown(summary), "utf-8")
     print(f"Audit complete in {meta['elapsed_s']}s. Summary: {out_dir / 'anonymized_corpus_summary.md'}")
+
+    # Fail closed on CLI exit code if any mandatory check failed
+    t = summary["totals"]
+    d = summary["denominators"]
+    failed_mandatory = (
+        d["unexpected_failures"] > 0
+        or t["orig_sha_before_ok"] < t["documents"]
+        or t["orig_sha_after_ok"] < t["documents"]
+        or t["norm_status"].get("error", 0) > 0
+    )
+    if failed_mandatory:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
