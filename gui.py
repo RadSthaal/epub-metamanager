@@ -21,7 +21,8 @@ _LOG = logging.getLogger('epub_editor.gui')
 
 COVER_BOX = (130, 185)
 BOOK_FILTERS = (
-    'All books', 'EPUB only', 'PDF only', 'FB2 only', 'CBZ only', 'CBT only', 'Missing genres', 'Missing ISBN',
+    'All books', 'EPUB only', 'PDF only', 'FB2 only', 'CBZ only', 'CBT only',
+    'CB7 / CBR (read-only)', 'Missing genres', 'Missing ISBN',
     'Missing author sort', 'Missing title sort',
     'Missing description', 'Missing cover', 'Modified books', 'Lookup failed', 'Ambiguous lookup',
     'Possible duplicates',
@@ -1325,7 +1326,7 @@ class App(tk.Tk):
             parent_for_menus = mb
 
         m_file = tk.Menu(parent_for_menus, tearoff=0)
-        m_file.add_command(label='Add Files (EPUB / PDF / FB2 / CBZ / CBT)…', accelerator=f'{acc}+O', command=self.add_files)
+        m_file.add_command(label='Add Files (EPUB / PDF / FB2 / CBZ / CBT / CB7 / CBR)…', accelerator=f'{acc}+O', command=self.add_files)
         m_file.add_command(label='Add Folder…', command=self.add_folder)
         self.recent_menu = tk.Menu(m_file, tearoff=0)
         m_file.add_cascade(label='Recent Folders', menu=self.recent_menu)
@@ -1333,6 +1334,7 @@ class App(tk.Tk):
         m_file.add_separator()
         m_file.add_command(label='Save Current', accelerator=f'{acc}+S', command=self.save_current)
         m_file.add_command(label='Save All', accelerator=f'{acc}+Shift+S', command=self.save_all)
+        m_file.add_command(label='Save As (Convert Copy)…', command=lambda: dialogs.open_convert_archive_dialog(self, [self.cur] if self.cur else None, save_as_mode=True))
         m_file.add_command(label='Review All Staged Changes…', command=lambda: dialogs.open_review_all_changes(self))
         m_file.add_separator()
         m_file.add_command(label='Settings…', command=self.settings_dialog)
@@ -1363,6 +1365,7 @@ class App(tk.Tk):
         m_tools.add_command(label='Batch Edit Rules…', command=self.batch_dialog)
         m_tools.add_command(label='Smart Batch Workflows…', command=lambda: dialogs.open_smart_batch_dialog(self))
         m_tools.add_command(label='Rename Files…', command=self.rename_dialog)
+        m_tools.add_command(label='Convert Archive (CBZ / CBT)…', command=lambda: dialogs.open_convert_archive_dialog(self))
         m_tools.add_separator()
         m_tools.add_command(label='Content Cleanup (EPUB)…', command=lambda: dialogs.open_content_cleanup(self))
         m_tools.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
@@ -2316,6 +2319,9 @@ class App(tk.Tk):
     def on_genres_changed(self, selected, suggested):
         if self.loading or not self.cur:
             return
+        if getattr(getattr(self.cur, 'capabilities', None), 'is_read_only', False):
+            self._refresh_genre_widget(self.cur)
+            return
         before = self.history.snapshot([self.cur])
         self.cur.fields['tags'] = list(selected)
         self.shown['tags'] = list(selected)
@@ -2336,10 +2342,13 @@ class App(tk.Tk):
         s_orig_tags = self._ensure_session_orig(b).get('tags') or []
         extra = list(b.orig.get('tags') or []) + list(s_orig_tags)
         self.genre_sel.set_state(b.fields['tags'], extra, st['suggested'],
-                                 st['unmatched'], st['status'], st['busy'])
+                                 st['unmatched'], st['status'],
+                                 st['busy'] or getattr(getattr(b, 'capabilities', None), 'is_read_only', False))
 
     def changed(self, *_):
         if self.loading or not self.cur:
+            return
+        if getattr(getattr(self.cur, 'capabilities', None), 'is_read_only', False):
             return
         st = self._sugg_state(self.cur)
         before = None
@@ -2361,7 +2370,7 @@ class App(tk.Tk):
 
     def _format_family(self, b):
         fid = getattr(b, 'format_id', 'epub')
-        if fid in ('cbz', 'cbt'):
+        if fid in ('cbz', 'cbt', 'cb7', 'cbr'):
             return 'comic'
         if fid in ('fb2', 'pdf', 'epub'):
             return fid
@@ -2425,7 +2434,7 @@ class App(tk.Tk):
             'series_index': 'Issue Number',
             'format': 'Volume (integer)',
             'description': 'Summary',
-        } if fmt_lbl in ('CBZ', 'CBT') else {}
+        } if fmt_lbl in ('CBZ', 'CBT', 'CB7', 'CBR') else {}
         for k, lbl_w in self.field_lbls.items():
             try:
                 lbl_w.config(text=comic_labels.get(k, self._default_field_labels.get(k, k)))
@@ -2434,10 +2443,12 @@ class App(tk.Tk):
         notes = []
         if fmt_lbl == 'PDF':
             notes.append('PDF mode: edits synchronize Document Info + XMP metadata. Cover editing and EPUB-only fields are disabled.')
-        elif fmt_lbl in ('FB2', 'FB2.ZIP', 'FBZ', 'FB2.GZ'):
+        elif fmt_lbl in ('FB2', 'FB2.ZIP', 'FBZ', 'FB2.GZ', 'FB2.BZ2', 'FB2.XZ'):
             notes.append(f'{fmt_lbl} mode: edits FictionBook title-info, publish-info, and cover image while preserving book body and unrelated XML.')
         elif fmt_lbl in ('CBZ', 'CBT'):
             notes.append(f'{fmt_lbl} mode: edits ComicInfo.xml metadata while preserving all comic pages byte-for-byte. Cover preview is read-only (first page).')
+        elif fmt_lbl in ('CB7', 'CBR'):
+            notes.append(f'{fmt_lbl} mode (Read-only): convert losslessly to CBZ or CBT via Tools -> Convert Archive (or File -> Save As) to edit ComicInfo.xml.')
         if getattr(b, 'is_signed', False):
             notes.append('⚠ Digitally signed PDF: saving metadata changes will invalidate existing digital signatures.')
         if notes:
@@ -2536,6 +2547,14 @@ class App(tk.Tk):
     def fetch_metadata(self, book=None, automatic=False, genres_only=False, custom_query=None, force_refresh=False):
         b = book or self.cur
         if not b or self.closing.is_set():
+            return
+        if getattr(getattr(b, 'capabilities', None), 'is_read_only', False):
+            if not automatic:
+                messagebox.showinfo(
+                    'Read-only format',
+                    f'{getattr(b, "format_label", "This format")} is read-only.\n\n'
+                    'Convert it losslessly to CBZ or CBT (Tools -> Convert Archive) before editing metadata.',
+                )
             return
         if not automatic and self.provider.needs_unlock():
             self.prompt_unlock(reason='Unlock stored credentials to use authenticated providers (Cancel to use Open Library only).')
@@ -2964,6 +2983,8 @@ class App(tk.Tk):
             return getattr(b, 'format_id', 'epub') == 'cbz'
         if f == 'CBT only':
             return getattr(b, 'format_id', 'epub') == 'cbt'
+        if f == 'CB7 / CBR (read-only)':
+            return getattr(b, 'format_id', 'epub') in ('cb7', 'cbr')
         if f == 'Missing genres':
             return not b.fields['tags']
         if f == 'Missing ISBN':
@@ -3085,11 +3106,17 @@ class App(tk.Tk):
         ps = filedialog.askopenfilenames(
             initialdir=self._initial_dir_for('last_file_dir'),
             filetypes=[
-                ('Supported Ebooks (EPUB, PDF, FB2, CBZ, CBT)', '*.epub *.pdf *.fb2 *.fb2.zip *.fbz *.fb2.gz *.cbz *.cbt'),
+                (
+                    'Supported Ebooks (EPUB, PDF, FB2, CBZ, CBT, CB7, CBR)',
+                    '*.epub *.pdf *.fb2 *.fb2.zip *.fbz *.fb2.gz *.fb2.bz2 *.fb2.xz *.cbz *.cbt *.cb7 *.cbr',
+                ),
                 ('EPUB files', '*.epub'),
                 ('PDF files', '*.pdf'),
-                ('FictionBook files (FB2 / FB2.ZIP / FBZ / FB2.GZ)', '*.fb2 *.fb2.zip *.fbz *.fb2.gz'),
-                ('Comic Book archives (CBZ / CBT)', '*.cbz *.cbt'),
+                (
+                    'FictionBook files (FB2 / ZIP / FBZ / GZ / BZ2 / XZ)',
+                    '*.fb2 *.fb2.zip *.fbz *.fb2.gz *.fb2.bz2 *.fb2.xz',
+                ),
+                ('Comic Book archives (CBZ / CBT / CB7 / CBR)', '*.cbz *.cbt *.cb7 *.cbr'),
                 ('All files', '*.*'),
             ],
         )
@@ -3310,6 +3337,16 @@ class App(tk.Tk):
     # ---------- saving
     def save_current(self):
         if self.cur:
+            caps = getattr(self.cur, 'capabilities', None)
+            if getattr(caps, 'is_read_only', False):
+                ans = messagebox.askyesno(
+                    'Read-only archive',
+                    f'{self.cur.format_label} archives are read-only and cannot be saved directly.\n\n'
+                    'Would you like to convert it losslessly to CBZ or CBT now?',
+                )
+                if ans:
+                    dialogs.open_convert_archive_dialog(self, [self.cur], save_as_mode=True)
+                return
             saved = self.save_books([self.cur])
             if saved and self.settings.get('auto_next_after_save'):
                 self.nav(1)
@@ -3472,9 +3509,15 @@ class App(tk.Tk):
                             'Unchecked ISBN, ASIN and other secondary identifiers can be removed. Nothing is written until you save.', prev)
         if sc:
             km = self.keep_map()
+            skipped_ro = []
             for b in self.scope_books(sc):
+                if getattr(getattr(b, 'capabilities', None), 'is_read_only', False):
+                    skipped_ro.append(b.path.name)
+                    continue
                 clear_unchecked(b, km)
             self.refresh_all()
+            if skipped_ro:
+                self.status_var.set(f'Skipped {len(skipped_ro)} read-only document(s).')
 
     def reset_cur(self):
         if self.cur and self.cur.dirty:

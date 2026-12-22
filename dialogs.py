@@ -751,6 +751,9 @@ def open_extended_batch_lookup(app):
                     break
                 revision, original, info, cover, cover_path, epoch = inputs[bk]
                 caps = getattr(bk, 'capabilities', documents.EPUB_CAPS)
+                if getattr(caps, 'is_read_only', False):
+                    counts['skipped'] += 1
+                    continue
                 fields = sel_fields & caps.writable_fields
                 if caps.supports_cover_replace and 'cover' in sel_fields:
                     fields = fields | {'cover'}
@@ -2580,7 +2583,7 @@ def build_diagnostic_report(app):
         f'Session cache (RAM): {cstats.get("meta_entries", 0)} metadata, '
         f'{cstats.get("cover_files", 0)} covers ({cstats.get("cover_bytes", 0) / 1024:.0f} KB)',
         f'Credential mode: {app.cred_store.mode}  |  Locked: {app.cred_store.is_locked}',
-        f'Supported formats: EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, CBT',
+        f'Supported formats: EPUB 2/3, PDF, FB2/ZIP/FBZ/GZ/BZ2/XZ, CBZ, CBT, CB7 (RO), CBR (RO)',
         f'Optional EPUBCheck configured: {"yes" if detect_epubcheck_jar(app.settings.get("epubcheck_jar", "")) else "no"}  |  '
         f'Java available: {"yes" if detect_java_executable(app.settings.get("java_path", "")) else "no"}',
         f'Loaded documents: {len(app.books)}  |  Modified: {sum(1 for b in app.books.values() if b.dirty)}',
@@ -2589,6 +2592,15 @@ def build_diagnostic_report(app):
     ]
     for pid in app.provider.order:
         lines.append(f'  • {PROVIDER_LABELS[pid]}: enabled={app.provider.enabled.get(pid)} status={app.provider.provider_status(pid)}')
+    try:
+        import archive_service
+        ap = archive_service.probe_optional_archive_backend()
+        if ap.get('available') == '1':
+            lines.append(f'Optional archive backend (CB7/CBR): available ({ap.get("backend")} — {ap.get("version")})')
+        else:
+            lines.append(f'Optional archive backend (CB7/CBR): unavailable ({ap.get("note")})')
+    except Exception as exc:
+        lines.append(f'Optional archive backend (CB7/CBR): probe error ({type(exc).__name__})')
     return redact_secrets('\n'.join(lines), app.cred_store.all_secrets())
 
 
@@ -3791,5 +3803,268 @@ def open_collection_consistency(app):
     d.bind('<Destroy>', lambda e: _on_destroy() if e.widget is d else None)
     d.bind('<Escape>', lambda e: d.destroy())
     d._col_state = state
+    d._start = _start
+    return d
+
+
+# ---- Lossless Comic Archive Conversion & Save As Dialog (Milestone 1)
+def open_convert_archive_dialog(app, initial_books=None, save_as_mode=False):
+    """Open the lossless comic archive conversion dialog (CBZ / CBT targets only)."""
+    import archive_service
+
+    title = 'Save As (Convert Comic Archive Copy)' if save_as_mode else 'Convert Comic Archive (CBZ / CBT)'
+    d = _prep_dialog(app, title, 780, 520)
+    d.minsize(640, 420)
+
+    def _convertible_books(scope_val):
+        if initial_books is not None and scope_val == 'initial':
+            raw = list(initial_books)
+        elif scope_val == 'current':
+            raw = [app.cur] if app.cur else []
+        elif scope_val == 'selected':
+            sel_ids = app.tree.selection()
+            raw = [app.books[i] for i in sel_ids if i in app.books]
+        else:
+            raw = list(app.books.values())
+        return [b for b in raw if getattr(b, 'format_id', '') in ('cbz', 'cbt', 'cb7', 'cbr')]
+
+    default_scope = 'current' if save_as_mode else ('selected' if len(app.tree.selection()) > 1 else 'current')
+    scope_var = tk.StringVar(value=default_scope)
+    target_var = tk.StringVar(value='cbz')
+    dest_var = tk.StringVar(value='')
+    overwrite_var = tk.BooleanVar(value=False)
+    backup_var = tk.BooleanVar(value=True)
+    add_loaded_var = tk.BooleanVar(value=True)
+
+    cur_books = _convertible_books(default_scope)
+    if save_as_mode and cur_books:
+        src0 = cur_books[0].path
+        ext0 = '.cbz' if target_var.get() == 'cbz' else '.cbt'
+        cand0 = src0.with_suffix(ext0)
+        if cand0.resolve() == src0.resolve():
+            cand0 = src0.with_name(f'{src0.stem}_converted{ext0}')
+        dest_var.set(str(cand0))
+    elif cur_books:
+        dest_var.set(str(cur_books[0].path.parent))
+
+    # Reserve bottom action bar BEFORE expanding result view (High-DPI safe)
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=(4, 10))
+    run_btn = ttk.Button(bt, text='Convert' if not save_as_mode else 'Save Converted Copy')
+    cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
+    close_btn = ttk.Button(bt, text='Close', command=d.destroy)
+    run_btn.pack(side='left', padx=(0, 6))
+    cancel_btn.pack(side='left', padx=(0, 6))
+    close_btn.pack(side='right')
+
+    # Top controls
+    opts = ttk.LabelFrame(d, text='Conversion Options')
+    opts.pack(fill='x', padx=10, pady=(8, 4))
+
+    r_scope = ttk.Frame(opts)
+    r_scope.pack(fill='x', padx=8, pady=(4, 2))
+    ttk.Label(r_scope, text='Scope:').pack(side='left', padx=(0, 6))
+    for val, lbl in (('current', 'Current comic'), ('selected', 'Selected comics'), ('all', 'All loaded comics')):
+        ttk.Radiobutton(r_scope, text=lbl, value=val, variable=scope_var).pack(side='left', padx=4)
+
+    r_tgt = ttk.Frame(opts)
+    r_tgt.pack(fill='x', padx=8, pady=2)
+    ttk.Label(r_tgt, text='Target format:').pack(side='left', padx=(0, 6))
+    ttk.Radiobutton(r_tgt, text='CBZ (ZIP)', value='cbz', variable=target_var).pack(side='left', padx=4)
+    ttk.Radiobutton(r_tgt, text='CBT (uncompressed TAR)', value='cbt', variable=target_var).pack(side='left', padx=4)
+    ttk.Label(
+        r_tgt, text='(RAR/CBR creation and direct CB7 writing are not supported)',
+        style='Muted.TLabel',
+    ).pack(side='left', padx=8)
+
+    r_dest = ttk.Frame(opts)
+    r_dest.pack(fill='x', padx=8, pady=2)
+    dest_lbl = ttk.Label(r_dest, text='Output file:' if save_as_mode else 'Output folder:')
+    dest_lbl.pack(side='left', padx=(0, 6))
+    ttk.Entry(r_dest, textvariable=dest_var).pack(side='left', fill='x', expand=True, padx=(0, 6))
+
+    def _browse_dest():
+        if save_as_mode:
+            ext = '.' + target_var.get()
+            out = filedialog.asksaveasfilename(
+                parent=d,
+                title='Save Converted Comic Archive',
+                defaultextension=ext,
+                filetypes=[(f'{target_var.get().upper()} archive', f'*{ext}')],
+                initialfile=(Path(dest_var.get()).name if dest_var.get() else f'converted{ext}'),
+            )
+            if out:
+                dest_var.set(out)
+        else:
+            out = filedialog.askdirectory(
+                parent=d,
+                title='Select Output Folder for Converted Archives',
+                initialdir=dest_var.get() or None,
+            )
+            if out:
+                dest_var.set(out)
+
+    ttk.Button(r_dest, text='Browse…', command=_browse_dest).pack(side='left')
+
+    r_flags = ttk.Frame(opts)
+    r_flags.pack(fill='x', padx=8, pady=(2, 6))
+    ttk.Checkbutton(r_flags, text='Allow overwriting existing destination files', variable=overwrite_var).pack(side='left', padx=(0, 10))
+    ttk.Checkbutton(r_flags, text='Back up overwritten destination (.bak)', variable=backup_var).pack(side='left', padx=(0, 10))
+    ttk.Checkbutton(r_flags, text='Add converted files to book list', variable=add_loaded_var).pack(side='left')
+
+    note_lbl = ttk.Label(
+        d,
+        text=archive_service.NON_PRESERVED_CONTAINER_NOTES,
+        style='Muted.TLabel',
+        wraplength=730,
+        justify='left',
+    )
+    note_lbl.pack(fill='x', padx=10, pady=(2, 4))
+
+    pb = ttk.Progressbar(d, mode='determinate')
+    pb.pack(fill='x', padx=10, pady=(2, 2))
+    status_var = tk.StringVar(value='Ready. Original source files are always preserved unchanged.')
+    ttk.Label(d, textvariable=status_var).pack(anchor='w', padx=10, pady=(0, 4))
+
+    tv_wrap = ttk.Frame(d)
+    tv_wrap.pack(fill='both', expand=True, padx=10, pady=(0, 4))
+    tv = ttk.Treeview(tv_wrap, columns=('src', 'status', 'files', 'detail'), show='headings')
+    for col, heading, wd in (
+        ('src', 'Source File', 220),
+        ('status', 'Status', 95),
+        ('files', 'Entries', 65),
+        ('detail', 'Details', 350),
+    ):
+        tv.heading(col, text=heading)
+        tv.column(col, width=wd, anchor='w')
+    vs = ttk.Scrollbar(tv_wrap, orient='vertical', command=tv.yview)
+    tv.configure(yscrollcommand=vs.set)
+    tv.pack(side='left', fill='both', expand=True)
+    vs.pack(side='right', fill='y')
+
+    state = {'run_id': 0, 'busy': False, 'cancel_event': None}
+
+    def _start():
+        if state['busy']:
+            return
+        sc = scope_var.get()
+        books = _convertible_books(sc)
+        if not books:
+            messagebox.showinfo(
+                'Convert Archive',
+                'No comic archives (CBZ, CBT, CB7, CBR) match the selected scope.',
+                parent=d,
+            )
+            return
+        dirty_names = [b.path.name for b in books if getattr(b, 'dirty', False)]
+        if dirty_names:
+            messagebox.showwarning(
+                'Unsaved changes',
+                'Save or discard pending metadata edits before converting:\n'
+                + '\n'.join(dirty_names[:10]),
+                parent=d,
+            )
+            return
+        raw_dest = dest_var.get().strip()
+        if not raw_dest:
+            messagebox.showwarning('Convert Archive', 'Choose a destination path first.', parent=d)
+            return
+        tgt = target_var.get()
+        items = []
+        if save_as_mode and len(books) == 1:
+            dst_p = Path(raw_dest)
+            if dst_p.suffix.lower() != f'.{tgt}':
+                dst_p = dst_p.with_suffix(f'.{tgt}')
+            items.append((books[0].path, dst_p))
+        else:
+            out_dir = Path(raw_dest)
+            for b in books:
+                dst_p = out_dir / f'{b.path.stem}.{tgt}'
+                if dst_p.resolve() == b.path.resolve():
+                    dst_p = out_dir / f'{b.path.stem}_converted.{tgt}'
+                items.append((b.path, dst_p))
+
+        state['run_id'] += 1
+        rid = state['run_id']
+        ev = threading.Event()
+        state['cancel_event'] = ev
+        state['busy'] = True
+        run_btn.config(state='disabled')
+        cancel_btn.config(state='normal')
+        tv.delete(*tv.get_children())
+        pb.configure(maximum=len(items), value=0)
+        status_var.set(f'Converting {len(items)} archive(s) to {tgt.upper()}…')
+        do_overwrite = bool(overwrite_var.get())
+        do_backup = bool(backup_var.get())
+        do_add = bool(add_loaded_var.get())
+
+        def _worker():
+            def _prog(cur, tot, name):
+                def _ui():
+                    if rid == state['run_id'] and d.winfo_exists():
+                        pb.configure(value=cur - 1, maximum=tot)
+                        status_var.set(f'Converting {cur} of {tot}: {name}…')
+                d.after(0, _ui)
+
+            results = archive_service.convert_archive_batch(
+                items,
+                tgt,
+                overwrite=do_overwrite,
+                backup=do_backup,
+                cancel=ev.is_set,
+                progress=_prog,
+            )
+
+            def _done():
+                if rid != state['run_id'] or not d.winfo_exists():
+                    return
+                state['busy'] = False
+                run_btn.config(state='normal')
+                cancel_btn.config(state='disabled')
+                pb.configure(value=len(items))
+                converted_paths = []
+                counts = {'converted': 0, 'refused': 0, 'failed': 0, 'cancelled': 0}
+                for r in results:
+                    counts[r.status] = counts.get(r.status, 0) + 1
+                    tv.insert(
+                        '', 'end',
+                        values=(
+                            r.source.name,
+                            r.status.upper(),
+                            r.entry_count if r.status == 'converted' else '—',
+                            r.message,
+                        ),
+                    )
+                    if r.status == 'converted' and r.destination is not None:
+                        converted_paths.append(str(r.destination))
+                status_var.set(
+                    f'Done: {counts["converted"]} converted, {counts["refused"]} refused, '
+                    f'{counts["failed"]} failed, {counts["cancelled"]} cancelled.'
+                )
+                if do_add and converted_paths:
+                    app.load_paths(converted_paths)
+
+            d.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _cancel():
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+            status_var.set('Cancelling…')
+
+    run_btn.config(command=_start)
+    cancel_btn.config(command=_cancel)
+
+    def _on_destroy(_ev=None):
+        state['run_id'] += 1
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+
+    d.bind('<Destroy>', lambda e: _on_destroy() if e.widget is d else None)
+    d.bind('<Escape>', lambda e: d.destroy())
+    d._conv_state = state
     d._start = _start
     return d
