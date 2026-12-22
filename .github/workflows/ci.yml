@@ -57,7 +57,13 @@ jobs:
 
       - name: Dependency vulnerability scan (pip-audit)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        run: python -m pip_audit
+        # Temporary narrowly scoped exception for unpatched upstream Pillow advisory
+        # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, CWE-190 in PIL.ImageMath divide/modulo).
+        # Verified unreachable: PIL.ImageMath/_imagingmath is unused by EPUB MetaManager
+        # and all transitive runtime packages (pypdf, lxml, cryptography, cffi, pycparser,
+        # other PIL modules). Dependabot alerts remain open; remove this flag as soon as
+        # Pillow publishes an official patched release (> 13.0.0) on PyPI.
+        run: python -m pip_audit --ignore-vuln CVE-2026-137940
 
       - name: EPUBCheck validation of synthetic fixtures
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'

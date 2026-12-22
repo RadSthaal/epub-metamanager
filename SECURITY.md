@@ -19,6 +19,10 @@ Built-in security controls include:
 - **PDF safety:** Refuses encrypted/password-protected PDFs and detects digitally signed PDFs before saving (requiring explicit confirmation).
 - **No arbitrary code execution:** Batch rules and Smart Batch Workflows are strictly declarative (no `eval`, `exec`, or embedded scripting engine).
 
+## Known Upstream Dependency Advisories
+
+- **Pillow `13.0.0` — `CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`, medium):** Upstream CWE-190 integer divide/modulo overflow (`INT32_MIN / -1`, `INT32_MIN % -1`) strictly inside `PIL.ImageMath` (`src/_imagingmath.c`), with no official patched PyPI release yet (`13.0.0` is the latest published version). Static transitive inspection of application code and all runtime dependencies (`pypdf`, `lxml`, `cryptography`, `cffi`, `pycparser`, and non-`ImageMath` `PIL` modules) plus live runtime import verification confirm `PIL.ImageMath` and `PIL._imagingmath` are never imported or invoked during EPUB MetaManager workflows (cover replacement only accepts JPEG/PNG and refuses TIFF inputs). Pillow `13.0.0` itself remains unpatched upstream, Dependabot alerts remain open for tracking, and CI uses a temporary scoped `--ignore-vuln CVE-2026-137940` exception that will be removed immediately once an official patched Pillow release is published.
+
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
