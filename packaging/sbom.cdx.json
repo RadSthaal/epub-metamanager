@@ -1,16 +1,16 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:598a13ef-59b3-57d1-a3a5-17d773e622f7",
+  "serialNumber": "urn:uuid:df78b92a-0fb8-566d-8d9f-171077d17286",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-21T21:27:03Z",
+    "timestamp": "2026-12-22T21:33:04Z",
     "component": {
       "type": "application",
-      "bom-ref": "app:EPUB-MetaManager@1.0.0-beta.5",
+      "bom-ref": "app:EPUB-MetaManager@1.0.0-dev.1",
       "name": "EPUB MetaManager",
-      "version": "1.0.0-beta.5",
-      "description": "Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, and CBT metadata.",
+      "version": "1.0.0-dev.1",
+      "description": "Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, CBT, CB7, and CBR metadata.",
       "licenses": [
         {
           "license": {
@@ -21,7 +21,7 @@
       "properties": [
         {
           "name": "epub-metamanager:target-platform",
-          "value": "Windows-AMD64"
+          "value": "Windows-x64"
         },
         {
           "name": "epub-metamanager:qa-only-requirements",
@@ -31,6 +31,27 @@
     }
   },
   "components": [
+    {
+      "type": "library",
+      "bom-ref": "embedded:archive_service",
+      "name": "archive_service",
+      "version": "1.0.0-dev.1",
+      "description": "Shared bounded archive reading, security policies & lossless comic conversion",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "embedded-module"
+        }
+      ]
+    },
     {
       "type": "library",
       "bom-ref": "embedded:epub_audit",
@@ -377,6 +398,1920 @@
         {
           "name": "epub-metamanager:role",
           "value": "dev-security-tool"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_asyncio.pyd",
+      "name": "_asyncio.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0e53f227048492830bf0328bbc3bebc336268821c88c1da1ba1711855b51cd01"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_asyncio.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_bz2.pyd",
+      "name": "_bz2.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0adf0680f54eec173401230df0aa561aa188c7f4d40e5f2ba790d333c6057d8d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_bz2.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_cffi_backend.cp313-win_amd64.pyd",
+      "name": "_cffi_backend.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "21b7160d4a6da9590794fdb38718982060b5c92d56fb0e441fc8b62ee789be8d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_cffi_backend.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_ctypes.pyd",
+      "name": "_ctypes.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "487d9041455132d74ed26c0eae514675c31010a926db0cd6c6f391fcccc66c42"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_ctypes.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_decimal.pyd",
+      "name": "_decimal.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7e8e5d026e22be2669b2ac6175fece6b7fbe2faf1e456fa4785130832d244955"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_decimal.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_elementtree.pyd",
+      "name": "_elementtree.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5436c3d722e4b7709d20cb9bbb8385253337651417cc6a5d447f7b9e8a9da7a9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_elementtree.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_hashlib.pyd",
+      "name": "_hashlib.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fc9075f3a836fdcbb826b541f4d1e9382d84c73f830f5f51f8ca3b9ccb9d42cb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_hashlib.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_lzma.pyd",
+      "name": "_lzma.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "09596ee41dadfabe006429f1cbb7505a3006daa80206ae2dd2d0d8d5936b6229"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_lzma.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_multiprocessing.pyd",
+      "name": "_multiprocessing.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "56bc0f253e74f965d5565377e40737093ee084a8ca4b4347f2f6bb9c15661c6d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_multiprocessing.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_overlapped.pyd",
+      "name": "_overlapped.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b2dcaefadf6194783f24184fd074b83983091d46c6b50e88dc8a652a8569d614"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_overlapped.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_queue.pyd",
+      "name": "_queue.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "aa1bc394ac6ed619b2525e631665431e9fbd798cd7d8374755efed9c3d325539"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_queue.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_socket.pyd",
+      "name": "_socket.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "03ac131ec3fa4c550d36fa7c5cad3601cbe6c8f18e1a65b9bd8a65ce1131f9e1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_socket.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_sqlite3.pyd",
+      "name": "_sqlite3.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "721707b1a66b51e2c1a3be964f4d5d0c6eb89dc6671b8ea121a10d46f5041338"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_sqlite3.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_ssl.pyd",
+      "name": "_ssl.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "74bfe7a396737cf5910cf4a789d9cf4263ba6ba93c994ce8d5e2f61fa972097d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_ssl.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_tkinter.pyd",
+      "name": "_tkinter.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a76ae10c93d128952d457dc392adab4dfd172106b4b37fe21bbceffe50df563c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_tkinter.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_uuid.pyd",
+      "name": "_uuid.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0d7589ac0965d1ad7b19bcdfddc726eefa5896aafa6702d68dc9ca6cd58820dc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_uuid.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/_wmi.pyd",
+      "name": "_wmi.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "927aab8eef564d2dee1bbcf8e11f488789f664eafb4a0d2aacd99e224be2f10a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/_wmi.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-console-l1-1-0.dll",
+      "name": "api-ms-win-core-console-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "88ace577a9c51061cb7d1a36babbbefa48212fadc838ffde98fdfff60de18386"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-console-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-datetime-l1-1-0.dll",
+      "name": "api-ms-win-core-datetime-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1bd81dfd19204b44662510d9054852fb77c9f25c1088d647881c9b976cc16818"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-datetime-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-debug-l1-1-0.dll",
+      "name": "api-ms-win-core-debug-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "591358eb4d1531e9563ee0813e4301c552ce364c912ce684d16576eabf195dc3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-debug-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-errorhandling-l1-1-0.dll",
+      "name": "api-ms-win-core-errorhandling-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d56ce7b1cd76108ad6c137326ec694a14c99d48c3d7b0ace8c3ff4d9bcee3ce8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-errorhandling-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-fibers-l1-1-0.dll",
+      "name": "api-ms-win-core-fibers-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "91d249d7bc0e38ef6bcb17158b1fdc6dd8888dc086615c9b8b750b87e52a5fb3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-fibers-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-fibers-l1-1-1.dll",
+      "name": "api-ms-win-core-fibers-l1-1-1.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fc9d86cec621383eab636ebc87ddd3f5c19a3cb2a33d97be112c051d0b275429"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-fibers-l1-1-1.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-file-l1-1-0.dll",
+      "name": "api-ms-win-core-file-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1ca895aba4e7435563a6b43e85eba67a0f8c74aa6a6a94d0fc48fa35535e2585"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-file-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-file-l1-2-0.dll",
+      "name": "api-ms-win-core-file-l1-2-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4cadbc0c39da7c6722206fdcebd670abe5b8d261e7b041dd94f9397a89d1990d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-file-l1-2-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-file-l2-1-0.dll",
+      "name": "api-ms-win-core-file-l2-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "93c624b366ba16c643fc8933070a26f03b073ad0cf7f80173266d67536c61989"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-file-l2-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-handle-l1-1-0.dll",
+      "name": "api-ms-win-core-handle-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "39095f59c41d76ec81bb2723d646fde4c148e7cc3402f4980d2ade95cb9c84f9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-handle-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-heap-l1-1-0.dll",
+      "name": "api-ms-win-core-heap-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8f105771b236dbcb859de271f0a6822ce1cb79c36988dd42c9e3f6f55c5f7eb9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-heap-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-interlocked-l1-1-0.dll",
+      "name": "api-ms-win-core-interlocked-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "53b25e753ca785bf8b695d89dde5818a318890211dc992a89146f16658f0b606"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-interlocked-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+      "name": "api-ms-win-core-kernel32-legacy-l1-1-1.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a9b13a1cd1b8c19b0c6b4afcd5bb0dd29c0e2288231ac9e6db8510094ce68ba6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-kernel32-legacy-l1-1-1.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-libraryloader-l1-1-0.dll",
+      "name": "api-ms-win-core-libraryloader-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7f39ba298b41e4963047341288cab36b6a241835ee11ba4ad70f44dacd40906c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-libraryloader-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-localization-l1-2-0.dll",
+      "name": "api-ms-win-core-localization-l1-2-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6ee44dd0d8510dc024c9f7c79b1b9fa88c987b26b6beb6653ddd11751c34e5dc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-localization-l1-2-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-memory-l1-1-0.dll",
+      "name": "api-ms-win-core-memory-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0512a35316ec9180437f86696a84c5c06a7e4e82e050055a656e5bf9fca206f9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-memory-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-namedpipe-l1-1-0.dll",
+      "name": "api-ms-win-core-namedpipe-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c05f1fffe3b5a2738ea54ce9485cca026fb9635f982626fba1e1dcc531897273"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-namedpipe-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-processenvironment-l1-1-0.dll",
+      "name": "api-ms-win-core-processenvironment-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c4eca98c3c67b6395d5b005b00ac1eb0318b86b23aa71035a44c2b1602befba9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-processenvironment-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-processthreads-l1-1-0.dll",
+      "name": "api-ms-win-core-processthreads-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5ccb89e93d67bc3288d4e84649c5346e66e15e3d7cd65d989daf3f4cb584be9a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-processthreads-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-processthreads-l1-1-1.dll",
+      "name": "api-ms-win-core-processthreads-l1-1-1.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4ad565a8ba3ef0ea8ab87221ad11f83ee0bc844ce236607958406663b407333e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-processthreads-l1-1-1.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-profile-l1-1-0.dll",
+      "name": "api-ms-win-core-profile-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7809160932f44e59b021699f5bc68799eb7293ee1fa926d6fcca3c3445302e61"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-profile-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "name": "api-ms-win-core-rtlsupport-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9dc1e91e71c7c054854bd1487cb4e6946d82c9f463430f1c4e8d1471005172b1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-rtlsupport-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-string-l1-1-0.dll",
+      "name": "api-ms-win-core-string-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "60fc31d2a0c634412f529dba76af3b9bf991352877c6dae528186d3935704cfd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-string-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-synch-l1-1-0.dll",
+      "name": "api-ms-win-core-synch-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3a72b4f29f39a265d32ad12f0ce15dbf60129c840e10d84d427829ede45e78ad"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-synch-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-synch-l1-2-0.dll",
+      "name": "api-ms-win-core-synch-l1-2-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "efc1e4460984a73cf47a3def033af1c8f3b1dbc1a56cd27781d3aacf3e3330cb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-synch-l1-2-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-sysinfo-l1-1-0.dll",
+      "name": "api-ms-win-core-sysinfo-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b203d862ddef1dd62bf623fc866c7f7a9c317c1c2ae30d1f52cb41f955b5698e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-sysinfo-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-sysinfo-l1-2-0.dll",
+      "name": "api-ms-win-core-sysinfo-l1-2-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2703635d835396afd0f138d7c73751afe7e33a24f4225d08c1690b0a371932c0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-sysinfo-l1-2-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-timezone-l1-1-0.dll",
+      "name": "api-ms-win-core-timezone-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "33f4fddc181066fce06b2227bded813f95e94ed1f3d785e982c6b6b56c510c57"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-timezone-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-core-util-l1-1-0.dll",
+      "name": "api-ms-win-core-util-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6eda016742a6171205a387a14b3c0b331841567740376f56768f8c151724207d"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-core-util-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-conio-l1-1-0.dll",
+      "name": "api-ms-win-crt-conio-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b762061b688aae679afe788904d2c9970f74a7dac98f3b42463d08f25e483d3f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-conio-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-convert-l1-1-0.dll",
+      "name": "api-ms-win-crt-convert-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "ebb2ae5535a64f65daeab8235585114fc9dd2cf1a49f5852d446250b998b6ae4"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-convert-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-environment-l1-1-0.dll",
+      "name": "api-ms-win-crt-environment-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "17d63275d00bdd8670422b95bd264c532998e0a1b041079e54fce4b6b7a55819"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-environment-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-filesystem-l1-1-0.dll",
+      "name": "api-ms-win-crt-filesystem-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9a9e2a65a281644e368d0f272b95ba5f6b445d1c35910d06056c5ebeb77402db"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-filesystem-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-heap-l1-1-0.dll",
+      "name": "api-ms-win-crt-heap-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bab9ac3ec83e380ae51e4295ef3bf2c738627812d3a49d1e713661abbc8dc57a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-heap-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-locale-l1-1-0.dll",
+      "name": "api-ms-win-crt-locale-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bd14c67ea28e21d6257ad780a37122c9b5773f69e693f5db6bffaee4d839526e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-locale-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-math-l1-1-0.dll",
+      "name": "api-ms-win-crt-math-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "606d66d82db562ea7979179d06486a0f94d079941d26b80a1e2c49d29959df6f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-math-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-process-l1-1-0.dll",
+      "name": "api-ms-win-crt-process-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f6156b1020380ec4f0e48577ebedaaef5fb1ab1f337d8b4e72e6a33a7567a9cc"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-process-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-runtime-l1-1-0.dll",
+      "name": "api-ms-win-crt-runtime-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c5902934d026d7e15fbe9917d474f3322846a41a25e66f4b2b1f758801879f4b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-runtime-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-stdio-l1-1-0.dll",
+      "name": "api-ms-win-crt-stdio-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a9c5a153d8c0286f9b41a2b1c65854ad9e6471b8755b7de87bae4470e60bcab6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-stdio-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-string-l1-1-0.dll",
+      "name": "api-ms-win-crt-string-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "25b8f83a7767211b11132775a0e27a45aa4ec8ab4e6572599f9c172ae3606b40"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-string-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-time-l1-1-0.dll",
+      "name": "api-ms-win-crt-time-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7c7f6393f06de11750adb09cc5698ae55cd9fb27b2e51e207286feb1b5b2b156"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-time-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/api-ms-win-crt-utility-l1-1-0.dll",
+      "name": "api-ms-win-crt-utility-l1-1-0.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d8ba5f17b9ffcbf3aeaf3fa1da226832d2fa90f81acce0cd669464e76ce434ac"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/api-ms-win-crt-utility-l1-1-0.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/cryptography/hazmat/bindings/_rust.pyd",
+      "name": "_rust.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2ae1a27cbab160132751b03aea62b83a397ba1c050e17e786204c1061dc3468b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/cryptography/hazmat/bindings/_rust.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/libcrypto-3.dll",
+      "name": "libcrypto-3.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "75495fe0e079ab00d49be740d3c710a0b94e3f74f9648cb7cc9f768fc7f52319"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/libcrypto-3.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/libffi-8.dll",
+      "name": "libffi-8.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/libffi-8.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/libssl-3.dll",
+      "name": "libssl-3.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8957182a9c385bfd9f3f790921de2ddc614cf91f99edbed4e9e5446a46504e32"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/libssl-3.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/_elementpath.cp313-win_amd64.pyd",
+      "name": "_elementpath.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7f00a7394e090156d7f4fd09532ef60bb2c8648be2647f8debcb5241fb518306"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/_elementpath.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/builder.cp313-win_amd64.pyd",
+      "name": "builder.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5dfdb1000449e9318116008b41559022255b549973374621c67e14ef79cec81a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/builder.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/etree.cp313-win_amd64.pyd",
+      "name": "etree.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "50305cfb7430f51c26fc3e2f8b5f5c2300d82558455499a0645bc5f49bb0c0f0"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/etree.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/html/_difflib.cp313-win_amd64.pyd",
+      "name": "_difflib.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7dcfce6cc309c6826e153a728bf868984afba77da4e7bb2e9cdf657244c192b8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/html/_difflib.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/html/diff.cp313-win_amd64.pyd",
+      "name": "diff.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b8fe5943108266476f609281ac788352fed196ab67e7bd33ad5b962f44c92b8f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/html/diff.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/objectify.cp313-win_amd64.pyd",
+      "name": "objectify.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "882fabe6b5631a59bd13c8663dbf24a1aafa0a5731c3e6dc3c053f7d478b24bd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/objectify.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/lxml/sax.cp313-win_amd64.pyd",
+      "name": "sax.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "12a8e33e28643442bbd7cd908cbbfdccb5aa4cb9f4f38a9247e94ef28bb3ce6e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/lxml/sax.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/PIL/_avif.cp313-win_amd64.pyd",
+      "name": "_avif.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6c6e5d33db5ecd8a28252103c97ac7867d376371875b6baa609947d8e778022a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/PIL/_avif.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/PIL/_imaging.cp313-win_amd64.pyd",
+      "name": "_imaging.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "832167d2ecd950dc2382a9866e346d5886262bc8790bbf24613f56ad19d52f82"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/PIL/_imaging.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/PIL/_imagingcms.cp313-win_amd64.pyd",
+      "name": "_imagingcms.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4ab7b14029ea0a6bdb7f94b069ad3399d53fd192aaeed7460fbabba61d065b76"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/PIL/_imagingcms.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/PIL/_imagingtk.cp313-win_amd64.pyd",
+      "name": "_imagingtk.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a7af2e099caae412470919646d5d1cf36566fbed697c4cd44e926029dd2c4ccf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/PIL/_imagingtk.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/PIL/_webp.cp313-win_amd64.pyd",
+      "name": "_webp.cp313-win_amd64.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "77ec2f34c0a33151c7b020dfc987163678e1e3428508117ca8cbc68dfb2af2b1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/PIL/_webp.cp313-win_amd64.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/pyexpat.pyd",
+      "name": "pyexpat.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4095f444c5d0fe9d24c1a46a8630459f8488c5392dc82be9af67f4045ea9c368"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/pyexpat.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/python3.dll",
+      "name": "python3.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a45d898ba8b796f1883fc2fcd55e4736163dfb7cea825d52e3477f1957dfb45a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/python3.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/python313.dll",
+      "name": "python313.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "26026530507a7389e7892ce130e7c1753b32a2df03ec3721d45ad8c1705d40eb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/python313.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/select.pyd",
+      "name": "select.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f2b8f6008d9e8697700b73fd645a76d83e096e8214a6e31e644de32f56122f6a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/select.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/sqlite3.dll",
+      "name": "sqlite3.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "ef18d4493faf4c0d0674fe472dc8eec246f4dd22043d851997a3e3e5c868e9b5"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/sqlite3.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/tcl86t.dll",
+      "name": "tcl86t.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a308beae8555cff5ac2aff7eaf0aef40b5fe173f047e246dc49da9a4d3ef62f9"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/tcl86t.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/tk86t.dll",
+      "name": "tk86t.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "20f4876506bce7f89e53570e64fd1dce30a64548326b45f372871c7019560df4"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/tk86t.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/ucrtbase.dll",
+      "name": "ucrtbase.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2e5fb14b7bf8540278f3614a12f0226e56a7cc9e64b81cbd976c6fcf2f71cbfb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/ucrtbase.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/unicodedata.pyd",
+      "name": "unicodedata.pyd",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "541f46cf1ab49239b008a563eee6762086c7288f64631cb5cf59451cf22fc70c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/unicodedata.pyd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/VCRUNTIME140.dll",
+      "name": "VCRUNTIME140.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d1f4225df2cd877dbf130d5668a021dce3f94118455ff5ec952061c30afc9ce7"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/VCRUNTIME140.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/VCRUNTIME140_1.dll",
+      "name": "VCRUNTIME140_1.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a7146c08f89fe5b04541ab507cdb59ff7b44534d4ba3c668a426c6450a03434e"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/VCRUNTIME140_1.dll"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "native:_internal/zlib1.dll",
+      "name": "zlib1.dll",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1dd27f0411ebb31bd148a61589cee254410915f1e6c37aa3ffa52fac71a5426c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "bundled-native-binary"
+        },
+        {
+          "name": "epub-metamanager:relative-path",
+          "value": "_internal/zlib1.dll"
         }
       ]
     }
