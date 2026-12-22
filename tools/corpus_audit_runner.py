@@ -383,6 +383,7 @@ def audit_one_document(
         "language": row.get("language") or "",
         "file_size": int(row.get("file_size") or 0),
         "expected_sha256": row.get("sha256") or "",
+        "input_sha256": "",
         "orig_sha_before_ok": False,
         "orig_sha_after_ok": False,
         "native": {},
@@ -399,6 +400,7 @@ def audit_one_document(
         return rec
 
     sha_before = sha256_file(orig_path)
+    rec["input_sha256"] = sha_before
     rec["orig_sha_before_ok"] = (not rec["expected_sha256"]) or (sha_before == rec["expected_sha256"])
     if not rec["orig_sha_before_ok"]:
         rec["issues"].append(f"Input SHA-256 mismatch: actual={sha_before} expected={rec['expected_sha256']}")
@@ -1174,15 +1176,64 @@ def main():
 
     jar = None
     ec_ver = "unavailable"
-    try:
-        jar = discover_epubcheck_jar(args.epubcheck_jar)
-        cp = subprocess.run(["java", "-jar", str(jar), "--version"], capture_output=True, text=True, timeout=20)
-        ec_ver = (cp.stdout or cp.stderr or "").strip().splitlines()[0]
-    except Exception:
-        jar = None
+    if args.epubcheck_jar is not None:
+        # Explicitly requested EPUBCheck JAR must exist and execute cleanly; never silently downgrade
+        req_jar = Path(args.epubcheck_jar)
+        if not req_jar.is_file():
+            print(f"ERROR: Explicitly requested EPUBCheck JAR does not exist: {req_jar}", file=sys.stderr)
+            raise SystemExit(2)
+        jar = req_jar.resolve()
+        try:
+            cp = subprocess.run(["java", "-jar", str(jar), "--version"], capture_output=True, text=True, timeout=20)
+            ver_out = (cp.stdout or cp.stderr or "").strip()
+            if cp.returncode != 0 or not ver_out:
+                print(
+                    f"ERROR: Explicitly requested EPUBCheck JAR is unusable (rc={cp.returncode}): {ver_out[:300]}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            ec_ver = ver_out.splitlines()[0]
+        except SystemExit:
+            raise
+        except Exception as exc:
+            print(f"ERROR: Failed to invoke explicitly requested EPUBCheck JAR ({jar}): {exc}", file=sys.stderr)
+            raise SystemExit(2)
+    else:
+        try:
+            jar = discover_epubcheck_jar(None)
+            cp = subprocess.run(["java", "-jar", str(jar), "--version"], capture_output=True, text=True, timeout=20)
+            ver_out = (cp.stdout or cp.stderr or "").strip()
+            if cp.returncode == 0 and ver_out:
+                ec_ver = ver_out.splitlines()[0]
+            else:
+                jar = None
+        except Exception:
+            jar = None
 
-    fb2_xsd = args.fb2_xsd.resolve() if args.fb2_xsd and args.fb2_xsd.is_file() else None
-    comic_xsd = args.comic_xsd.resolve() if args.comic_xsd and args.comic_xsd.is_file() else None
+    fb2_xsd: Path | None = None
+    if args.fb2_xsd is not None:
+        if not args.fb2_xsd.is_file():
+            print(f"ERROR: Explicitly requested FictionBook XSD does not exist: {args.fb2_xsd}", file=sys.stderr)
+            raise SystemExit(2)
+        fb2_xsd = args.fb2_xsd.resolve()
+        try:
+            etree.XMLSchema(etree.parse(str(fb2_xsd)))
+        except Exception as exc:
+            print(f"ERROR: Explicitly requested FictionBook XSD is unusable ({fb2_xsd}): {exc}", file=sys.stderr)
+            raise SystemExit(2)
+
+    comic_xsd: Path | None = None
+    if args.comic_xsd is not None:
+        if not args.comic_xsd.is_file():
+            print(f"ERROR: Explicitly requested ComicInfo XSD does not exist: {args.comic_xsd}", file=sys.stderr)
+            raise SystemExit(2)
+        comic_xsd = args.comic_xsd.resolve()
+        try:
+            etree.XMLSchema(etree.parse(str(comic_xsd)))
+        except Exception as exc:
+            print(f"ERROR: Explicitly requested ComicInfo XSD is unusable ({comic_xsd}): {exc}", file=sys.stderr)
+            raise SystemExit(2)
+
     schemas = _SchemaBank(fb2_xsd, comic_xsd)
 
     git_commit = subprocess.run(
@@ -1241,25 +1292,46 @@ def main():
             try:
                 obj = json.loads(line)
                 did = str(obj["doc_id"])
-                row = selected_by_id.get(did)
-                if row is None:
-                    continue
-                expected_sha = str(row.get("sha256") or "")
-                recorded_sha = str(obj.get("expected_sha256") or "")
-                actual_path = corpus_root / row["local_relative_path"]
-                if not actual_path.is_file():
-                    continue
-                actual_sha = sha256_file(actual_path)
-                # Never trust an unchanged manifest alone: rehash actual file bytes before reusing row
-                if expected_sha and actual_sha != expected_sha:
-                    continue
-                if recorded_sha and actual_sha != recorded_sha:
-                    continue
-                if not obj.get("orig_sha_before_ok") or not obj.get("orig_sha_after_ok"):
-                    continue
-                done_map[did] = obj
             except Exception:
-                pass
+                continue
+            row = selected_by_id.get(did)
+            if row is None:
+                continue
+            actual_path = corpus_root / row["local_relative_path"]
+            if not actual_path.is_file():
+                print(
+                    f"ERROR: Input file for checkpoint row {did!r} is missing ({actual_path}); cannot resume safely.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            actual_sha = sha256_file(actual_path)
+            expected_sha = str(row.get("sha256") or "").strip().lower()
+            recorded_input_sha = str(obj.get("input_sha256") or "").strip().lower()
+            recorded_expected_sha = str(obj.get("expected_sha256") or "").strip().lower()
+            # Reject or recompute legacy checkpoint rows without a verified 64-hex input SHA-256
+            if len(recorded_input_sha) != 64 or any(c not in "0123456789abcdef" for c in recorded_input_sha):
+                continue
+            # Never trust an unchanged manifest (or a manifest without SHA-256):
+            # if actual file bytes differ from the recorded checkpoint input digest, fail closed.
+            if actual_sha != recorded_input_sha:
+                print(
+                    f"ERROR: Input bytes for {did!r} changed since checkpoint "
+                    f"(recorded={recorded_input_sha}, actual={actual_sha}); cannot resume safely.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            if expected_sha and actual_sha != expected_sha:
+                print(
+                    f"ERROR: Input bytes for {did!r} do not match manifest SHA-256 "
+                    f"(expected={expected_sha}, actual={actual_sha}); cannot resume safely.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            if recorded_expected_sha and expected_sha and recorded_expected_sha != expected_sha:
+                continue
+            if not obj.get("orig_sha_before_ok") or not obj.get("orig_sha_after_ok"):
+                continue
+            done_map[did] = obj
     else:
         ckpt_meta_path.write_text(json.dumps(ckpt_sig, indent=2), encoding="utf-8")
 

@@ -376,3 +376,125 @@ def test_rc3_source_identity_canonical_matches_across_crlf_and_lf_while_raw_diff
     assert id_lf["raw_python_digest"] != id_crlf["raw_python_digest"]
     assert [f["path"] for f in id_lf["files"]] == ["README.md", "app.py", "icon.bin", "sub/mod.py"]
     assert id_lf["file_count"] == 4 and id_lf["python_file_count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Final S08: Explicitly requested missing/unusable validators & no-SHA256 resume
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "flag,filename,content",
+    [
+        ("--epubcheck-jar", "missing.jar", None),
+        ("--epubcheck-jar", "corrupt.jar", b"not-a-jar"),
+        ("--fb2-xsd", "missing_fb2.xsd", None),
+        ("--fb2-xsd", "corrupt_fb2.xsd", b"<not-valid-xsd"),
+        ("--comic-xsd", "missing_comic.xsd", None),
+        ("--comic-xsd", "corrupt_comic.xsd", b"<not-valid-xsd"),
+    ],
+)
+def test_s08_explicitly_requested_missing_or_unusable_validator_fails_closed(tmp_path, flag, filename, content):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    entry = {"doc_id": "V1", "actual_format": "EPUB2", "local_relative_path": p.name, "sha256": cr.sha256_file(p)}
+    (tmp_path / "manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+    target = tmp_path / filename
+    if content is not None:
+        target.write_bytes(content)
+    out_dir = tmp_path / "out"
+    cmd = [
+        sys.executable, cr.__file__,
+        "--corpus-dir", str(tmp_path), "--tier", "T4", "--mode", "all",
+        flag, str(target),
+        "--output-dir", str(out_dir),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode != 0, f"Expected nonzero exit for {flag}={target}, stdout={res.stdout}"
+    assert "ERROR:" in res.stderr
+    assert not (out_dir / "anonymized_corpus_summary.json").exists()
+
+
+def test_s08_optional_unrequested_validators_still_succeed_without_claiming_execution(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    entry = {"doc_id": "OPT1", "actual_format": "EPUB2", "local_relative_path": p.name, "sha256": cr.sha256_file(p)}
+    (tmp_path / "manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    env = os.environ.copy()
+    env.pop("EPUBCHECK_JAR", None)
+    cmd = [
+        sys.executable, cr.__file__,
+        "--corpus-dir", str(tmp_path), "--tier", "T4", "--mode", "all",
+        "--output-dir", str(out_dir),
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    summary = json.loads((out_dir / "anonymized_corpus_summary.json").read_text(encoding="utf-8"))
+    # Optional unrequested validator must not falsely count as executed when absent
+    assert summary["denominators"]["opened"] == 1
+    assert summary["denominators"]["pass1_ok"] == 1
+
+
+def test_s08_resume_without_manifest_sha256_reuses_unchanged_and_rejects_modified_input(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    orig_sha = cr.sha256_file(p)
+    # Manifest intentionally omits sha256
+    entry = {"doc_id": "NOHASH1", "actual_format": "EPUB2", "local_relative_path": p.name}
+    (tmp_path / "manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    cmd = [
+        sys.executable, cr.__file__,
+        "--corpus-dir", str(tmp_path), "--tier", "T4", "--mode", "all",
+        "--output-dir", str(out_dir),
+    ]
+    r1 = subprocess.run(cmd, capture_output=True, text=True)
+    assert r1.returncode == 0, r1.stderr
+
+    # Verify Run 1 recorded actual input_sha256 on the checkpoint row
+    jsonl = out_dir / "private_corpus_results.jsonl"
+    row1 = json.loads(jsonl.read_text(encoding="utf-8").splitlines()[-1])
+    assert row1["input_sha256"] == orig_sha
+
+    # Run 2 (--resume) on unchanged file cleanly reuses checkpoint (Pending=0)
+    r2 = subprocess.run(cmd + ["--resume"], capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stderr
+    assert "Pending=0" in r2.stdout
+
+    # Mutate actual input bytes without changing manifest.json; --resume MUST fail closed
+    p.write_bytes(b"tampered-without-manifest-sha")
+    r3 = subprocess.run(cmd + ["--resume"], capture_output=True, text=True)
+    assert r3.returncode != 0, f"Changed bytes under no-hash manifest must fail resume! stdout={r3.stdout}"
+    assert "changed since checkpoint" in r3.stderr.lower()
+
+
+def test_s08_resume_recomputes_legacy_checkpoint_rows_missing_input_sha256(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    # Manifest intentionally omits sha256
+    entry = {"doc_id": "LEG1", "actual_format": "EPUB2", "local_relative_path": p.name}
+    (tmp_path / "manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    cmd = [
+        sys.executable, cr.__file__,
+        "--corpus-dir", str(tmp_path), "--tier", "T4", "--mode", "all",
+        "--output-dir", str(out_dir),
+    ]
+    assert subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+
+    # Strip input_sha256 to simulate a legacy checkpoint row, then mutate input file
+    jsonl = out_dir / "private_corpus_results.jsonl"
+    legacy_row = json.loads(jsonl.read_text(encoding="utf-8").splitlines()[-1])
+    legacy_row.pop("input_sha256", None)
+    jsonl.write_text(json.dumps(legacy_row) + "\n", encoding="utf-8")
+
+    # 1. On unchanged input, legacy row must NOT be blindly reused (Pending=1) and gets updated with input_sha256
+    r_unchanged = subprocess.run(cmd + ["--resume"], capture_output=True, text=True)
+    assert r_unchanged.returncode == 0, r_unchanged.stderr
+    assert "Pending=1" in r_unchanged.stdout
+    refreshed = json.loads(jsonl.read_text(encoding="utf-8").splitlines()[-1])
+    assert refreshed["input_sha256"] == cr.sha256_file(p)
+
+    # 2. Strip input_sha256 again and corrupt input bytes: must NOT inherit previous "pass" result
+    jsonl.write_text(json.dumps(legacy_row) + "\n", encoding="utf-8")
+    p.write_bytes(b"corrupted-legacy-input")
+    r_corrupt = subprocess.run(cmd + ["--resume"], capture_output=True, text=True)
+    assert "Pending=1" in r_corrupt.stdout
+    summary = json.loads((out_dir / "anonymized_corpus_summary.json").read_text(encoding="utf-8"))
+    assert summary["totals"]["compat_status"].get("pass", 0) == 0
