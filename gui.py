@@ -253,9 +253,10 @@ def make_tk_photo(master, pil_image):
     """Create a Tk PhotoImage from a Pillow Image reliably across Windows, Linux, and macOS.
 
     Normalizes exotic color modes (CMYK, P, LA, 1, etc.) to RGB/RGBA, applies EXIF
-    orientation, and tries ImageTk.PhotoImage first with an automatic fallback to
-    Tk 8.6's native PNG PhotoImage decoder (avoiding _imagingtk / libtk C-ABI issues
-    in frozen Linux builds).
+    orientation, and prefers Tk 8.6's native PNG PhotoImage decoder to avoid
+    PIL._imagingtk / libtk C-ABI crashes on Linux (e.g. Ubuntu 22.04 Tcl/Tk 8.6.12
+    and frozen Linux builds), falling back to ImageTk.PhotoImage only if native
+    PNG decoding is unavailable.
     """
     from PIL import ImageOps
     im = ImageOps.exif_transpose(pil_image)
@@ -263,13 +264,13 @@ def make_tk_photo(master, pil_image):
         has_alpha = 'A' in im.getbands() or (im.mode == 'P' and 'transparency' in im.info)
         im = im.convert('RGBA' if has_alpha else 'RGB')
     try:
-        from PIL import ImageTk
-        return ImageTk.PhotoImage(im, master=master)
-    except Exception as exc:
-        _LOG.debug('ImageTk.PhotoImage unavailable (%s); using native Tk PNG PhotoImage fallback', exc)
         buf = io.BytesIO()
         im.save(buf, format='PNG')
         return tk.PhotoImage(master=master, data=buf.getvalue())
+    except Exception as exc:
+        _LOG.debug('Native Tk PNG PhotoImage unavailable (%s); falling back to ImageTk.PhotoImage', exc)
+        from PIL import ImageTk
+        return ImageTk.PhotoImage(im, master=master)
 
 
 def fit_dialog_geometry(win, desired_w=None, desired_h=None, parent=None):
