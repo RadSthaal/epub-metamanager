@@ -154,8 +154,55 @@ def natural(s):
     )
 
 
+def inspect_path(r, path, fmt):
+    """Read-only native ComicInfo/page validation for CB7/CBR via optional archive_service backend."""
+    import archive_service
+
+    limits = archive_service.ArchiveLimits(
+        max_entries=r.lim.entries,
+        max_entry_bytes=r.lim.member,
+        max_total_uncompressed=r.lim.total,
+        max_xml_bytes=r.lim.xml,
+    )
+    expected = "7z" if fmt == "cb7" else "rar"
+    try:
+        with archive_service.open_archive(
+            path, limits=limits, expected_kind=expected, cancel=r.cancel
+        ) as handle:
+            items = []
+            for e, data in handle.iter_entries_bytes(
+                max_entry_bytes=r.lim.member,
+                max_total_bytes=r.lim.total,
+                cancel=r.cancel,
+            ):
+                r.out.members_read += 1
+                r.out.bytes_read += len(data)
+                if info(e.path) and len(data) > r.lim.xml:
+                    r.stop("limit.xml", "ComicInfo exceeds XML budget.")
+                items.append((e.path, len(data), data if info(e.path) else data[:24]))
+    except archive_service.ArchiveBackendUnavailableError as exc:
+        r.stop("comic.backend_unavailable", str(exc), "limitation")
+    except archive_service.ArchiveCancelledError:
+        r.stop("cancelled", "Cancelled.", "limitation")
+    except archive_service.ArchiveEncryptedError as exc:
+        r.stop("archive.encrypted", str(exc), "limitation")
+    except archive_service.ArchiveLimitError as exc:
+        r.stop("limit.size", str(exc), "limitation")
+    except archive_service.ArchiveUnsupportedError as exc:
+        r.stop("archive.compression", str(exc), "limitation")
+    except archive_service.ArchiveSecurityError as exc:
+        r.stop("archive.path", str(exc), "violation")
+    except archive_service.ArchiveError as exc:
+        r.fail("archive", str(exc))
+    _inspect_members(r, items)
+
+
 def inspect(r, stream, fmt, size):
     members = zip_members(r, stream) if fmt == "cbz" else tar_members(r, stream, size)
+    _inspect_members(r, members)
+
+
+def _inspect_members(r, members):
     names = []
     metadata = None
     for name, length, head in members:

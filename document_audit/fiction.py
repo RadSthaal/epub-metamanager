@@ -2,6 +2,8 @@
 
 import base64
 import binascii
+import bz2
+import lzma
 import re
 import zlib
 from datetime import date
@@ -52,6 +54,65 @@ def gunzip(r, stream, size, cap):
     return bytes(out)
 
 
+def _decompress_single(r, stream, size, cap, kind):
+    if kind == "fb2.gz":
+        decoder = zlib.decompressobj(31)
+        label, err_cls = "gzip", zlib.error
+        is_gzip = True
+    elif kind == "fb2.bz2":
+        decoder = bz2.BZ2Decompressor()
+        label, err_cls = "bzip2", OSError
+        is_gzip = False
+    else:
+        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+        label, err_cls = "xz", lzma.LZMAError
+        is_gzip = False
+    out = bytearray()
+    left = size
+    while left:
+        r.tick()
+        chunk_in = stream.read(min(left, BLOCK))
+        if not chunk_in:
+            r.fail(label, f"Truncated {label} input.")
+        left -= len(chunk_in)
+        try:
+            if is_gzip:
+                pending = chunk_in
+                while pending:
+                    r.tick()
+                    chunk = decoder.decompress(pending, BLOCK)
+                    out.extend(chunk)
+                    if len(out) > cap:
+                        r.stop("limit.xml", "Expanded FB2 exceeds byte budget.")
+                    if len(out) > max(1, size) * r.lim.ratio:
+                        r.stop("limit.ratio", f"{label.capitalize()} expansion exceeds ratio budget.")
+                    if decoder.unused_data:
+                        r.stop("archive.multiple", f"Trailing data or multiple {label} streams.")
+                    pending = decoder.unconsumed_tail
+            else:
+                chunk = decoder.decompress(chunk_in, max_length=BLOCK)
+                out.extend(chunk)
+                if len(out) > cap:
+                    r.stop("limit.xml", "Expanded FB2 exceeds byte budget.")
+                if len(out) > max(1, size) * r.lim.ratio:
+                    r.stop("limit.ratio", f"{label.capitalize()} expansion exceeds ratio budget.")
+                while not decoder.needs_input and not decoder.eof:
+                    r.tick()
+                    extra = decoder.decompress(b"", max_length=BLOCK)
+                    out.extend(extra)
+                    if len(out) > cap:
+                        r.stop("limit.xml", "Expanded FB2 exceeds byte budget.")
+                    if len(out) > max(1, size) * r.lim.ratio:
+                        r.stop("limit.ratio", f"{label.capitalize()} expansion exceeds ratio budget.")
+                if decoder.eof and (decoder.unused_data or left > 0):
+                    r.stop("archive.multiple", f"Trailing data or multiple {label} streams.")
+        except err_cls:
+            r.fail(label, f"Invalid {label} data or checksum.")
+    if not decoder.eof:
+        r.fail(label, f"Incomplete {label} stream.")
+    return bytes(out)
+
+
 def inspect(r, stream, fmt, size):
     cap = min(r.lim.xml, r.lim.member, r.lim.total)
     if fmt in ("fbz", "fb2.zip"):
@@ -74,6 +135,8 @@ def inspect(r, stream, fmt, size):
         r.path = "document.fb2"
         if fmt == "fb2.gz":
             data = gunzip(r, stream, size, cap)
+        elif fmt in ("fb2.bz2", "fb2.xz"):
+            data = _decompress_single(r, stream, size, cap, fmt)
         else:
             data = stream.read(cap + 1)
             if len(data) > cap:

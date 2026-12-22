@@ -35,11 +35,17 @@ def format_for_book(book) -> str:
         return "pdf"
     p = Path(getattr(book, "path", ""))
     low = p.name.lower()
-    for ext in ("fb2.zip", "fb2.gz", "fb2", "fbz", "cbz", "cbt"):
+    for ext in ("fb2.zip", "fb2.gz", "fb2.bz2", "fb2.xz", "fb2", "fbz", "cbz", "cbt", "cb7", "cbr"):
         if low.endswith("." + ext):
+            if ext in ("fb2.bz2", "fb2.xz"):
+                return "fb2.gz"
+            if ext in ("cb7", "cbr"):
+                return "cbz"
             return ext
     if fid in ("fb2", "cbz", "cbt"):
         return fid
+    if fid in ("cb7", "cbr"):
+        return "cbz"
     raise ValueError(f"Unsupported document format for normalization: {p.name}")
 
 
@@ -49,14 +55,19 @@ def _fb2_valid_genres() -> frozenset[str]:
     return _FB2_VALID_GENRES
 
 
-def book_to_record(book) -> tuple[str, dict[str, Any], dict[str, Any]]:
+def book_to_record(book, *, include_read_only: bool = False) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Build a detached plain-JSON metadata record respecting format capabilities.
 
     Returns (fmt, record, aux) where aux preserves FictionBook genre/keyword split info.
     """
     fmt = format_for_book(book)
     caps = getattr(book, "capabilities", None)
-    writable = set(getattr(caps, "writable_fields", CAPS[fmt])) & set(CAPS[fmt])
+    field_set = (
+        getattr(caps, "readable_fields", CAPS[fmt])
+        if include_read_only
+        else getattr(caps, "writable_fields", CAPS[fmt])
+    )
+    writable = set(field_set) & set(CAPS[fmt])
     record: dict[str, Any] = {}
     aux: dict[str, Any] = {}
 
@@ -294,6 +305,23 @@ def analyze_book(
     doc_name = Path(book_key).name if book_key else "<book>"
     caps = getattr(book, "capabilities", None)
     writable = frozenset(getattr(caps, "writable_fields", ()))
+
+    if caps is not None and getattr(caps, "is_read_only", False):
+        fmt_ro = str(getattr(caps, "format_id", "cb7") or "cb7")
+        empty_rep = mn.Report("cbz", "", profile.to_json(), (), (), ())
+        return NormalizationProposalPlan(
+            book_key=book_key,
+            document_name=doc_name,
+            format_token=fmt_ro,
+            book_snapshot=getattr(book, "snapshot", None),
+            record_before={},
+            aux={"read_only": True},
+            catalog_digest=catalog_digest,
+            profile_name=profile.name,
+            writable_fields=frozenset(),
+            report=empty_rep,
+            error="",
+        )
 
     try:
         fmt, rec, aux = book_to_record(book)
@@ -570,7 +598,7 @@ def prepare_collection_record(book) -> tuple[str, str, set[str], dict[str, Any]]
     name = Path(key).name if key else "<book>"
     caps = getattr(book, "capabilities", None)
     writable = set(getattr(caps, "writable_fields", ()))
-    _fmt, rec, _ = book_to_record(book)
+    _fmt, rec, _ = book_to_record(book, include_read_only=True)
     # Prevent false "missing sort key" findings on formats that do not support sort keys
     if "title_sort" not in writable:
         rec["title_sort"] = "__unsupported__"

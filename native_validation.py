@@ -19,11 +19,12 @@ from typing import Any, Callable
 
 import document_audit
 
-SUPPORTED_NATIVE_FORMATS = tuple(document_audit.FORMATS)  # epub, fb2.zip, fb2.gz, fb2, fbz, cbz, cbt
-FUTURE_UNSUPPORTED_EXTENSIONS = (".cbr", ".cb7", ".mobi", ".azw3")
+SUPPORTED_NATIVE_FORMATS = tuple(document_audit.FORMATS)  # epub, fb2.*, fbz, cbz, cbt, cb7, cbr
+FUTURE_UNSUPPORTED_EXTENSIONS = (".mobi", ".azw3")
 NATIVE_LIMITATIONS_NOTE = (
-    "Native Document Audit checks EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT read-only. "
-    "PDF native validation is not supported, and CBR/CB7/MOBI/AZW3 are unsupported formats. "
+    "Native Document Audit checks EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ/FB2.BZ2/FB2.XZ, CBZ, and CBT read-only, "
+    "plus CB7 and CBR when the optional libarchive/bsdtar backend is available. "
+    "PDF native validation is not supported, and MOBI/AZW3 are unsupported formats. "
     "Native validation does not claim complete W3C EPUBCheck or full XSD schema equivalence."
 )
 
@@ -43,7 +44,12 @@ def _path_and_label(item) -> tuple[Path, str, str]:
         p = Path(item)
         name = p.name
     low = name.lower()
-    for compound, label in ((".fb2.zip", "FB2.ZIP"), (".fb2.gz", "FB2.GZ")):
+    for compound, label in (
+        (".fb2.zip", "FB2.ZIP"),
+        (".fb2.gz", "FB2.GZ"),
+        (".fb2.bz2", "FB2.BZ2"),
+        (".fb2.xz", "FB2.XZ"),
+    ):
         if low.endswith(compound):
             return p, name, label
     ext = p.suffix.lower()
@@ -75,7 +81,7 @@ def available_engines_for_format(fmt_label: str, epubcheck_configured: bool = Fa
     """Return available validation engine IDs for a detected format label."""
     up = (fmt_label or "").upper()
     engines = []
-    if up in ("EPUB", "EPUB2", "EPUB3", "FB2", "FB2.ZIP", "FBZ", "FB2.GZ", "CBZ", "CBT"):
+    if up in ("EPUB", "EPUB2", "EPUB3", "FB2", "FB2.ZIP", "FBZ", "FB2.GZ", "FB2.BZ2", "FB2.XZ", "CBZ", "CBT", "CB7", "CBR"):
         engines.append("native")
     if up in ("EPUB", "EPUB2", "EPUB3") and epubcheck_configured:
         engines.append("epubcheck")
@@ -338,15 +344,19 @@ def _run_native_one(
         status = "cancelled"
         summary = "Validation cancelled."
     elif not res.complete:
+        has_unavailable = any(d.id.endswith(".backend_unavailable") for d in diags)
         has_limit = res.report.truncated or any(
             ".limit." in d.id or d.id.startswith("native.limit.") for d in diags
         )
-        status = "resource_limit" if has_limit else "incomplete"
-        summary = (
-            f"Stopped at resource limit ({len(diags)} finding(s))."
-            if has_limit
-            else f"Validation incomplete ({len(diags)} finding(s))."
-        )
+        if has_unavailable:
+            status = "unavailable"
+            summary = next((d.message for d in diags if d.id.endswith(".backend_unavailable")), "Optional backend unavailable.")
+        elif has_limit:
+            status = "resource_limit"
+            summary = f"Stopped at resource limit ({len(diags)} finding(s))."
+        else:
+            status = "incomplete"
+            summary = f"Validation incomplete ({len(diags)} finding(s))."
     elif diags:
         status = "completed_with_findings"
         summary = f"Completed with {n_err} error(s), {n_warn} warning(s), {n_adv} advisory(s)."
