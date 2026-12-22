@@ -2446,7 +2446,7 @@ HELP_TOPICS = {
         '• Open Library: Works immediately with no API key or account. Usage limits apply.\n'
         '• Hardcover: Requires a personal API token from hardcover.app/account/api.\n'
         '• Google Books (optional): Requires a Google Cloud API key with Books API enabled '
-        '(separate from Google AI, Gemini, and Antigravity quotas).\n\n'
+        '(separate from unrelated Google AI or Gemini quotas).\n\n'
         'Click "Setup Guide" beside any provider in Settings → Providers for step-by-step instructions and direct links.'
     ),
     'Credential Security Guide': (

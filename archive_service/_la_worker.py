@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import json
+import locale
 import os
 import stat
 import struct
@@ -323,9 +324,21 @@ def _cmd_stream(path: str, max_entry: int, max_total: int, wanted_json: str = ''
                     continue
                 raise RuntimeError(f'SECURITY: unsupported entry type {kind}: {name}')
             if wanted is not None and name not in wanted:
-                src = lib.archive_read_data_skip(arc)
-                if src in (_ARCHIVE_FAILED, _ARCHIVE_FATAL):
-                    raise RuntimeError(_err_text(lib, arc))
+                # Drain skipped regular entries while counting streamed bytes against max_total
+                # so solid archives cannot bypass cumulative decompression budgets.
+                skipped_entry_bytes = 0
+                while True:
+                    n = lib.archive_read_data(arc, buf, 65536)
+                    if n == 0:
+                        break
+                    if n < 0:
+                        raise RuntimeError(_err_text(lib, arc))
+                    skipped_entry_bytes += n
+                    total += n
+                    if skipped_entry_bytes > max_entry:
+                        raise RuntimeError(f'LIMIT: entry exceeds max_entry_bytes: {name}')
+                    if total > max_total:
+                        raise RuntimeError('LIMIT: archive exceeds max_total_uncompressed')
                 continue
             chunks: list[bytes] = []
             entry_bytes = 0
@@ -355,7 +368,18 @@ def _cmd_stream(path: str, max_entry: int, max_total: int, wanted_json: str = ''
     return 0
 
 
+def _configure_utf8_locale() -> None:
+    """Activate a UTF-8 C locale so libarchive preserves non-ASCII entry pathnames."""
+    for candidate in ('', 'C.UTF-8', 'en_US.UTF-8'):
+        try:
+            locale.setlocale(locale.LC_CTYPE, candidate)
+            return
+        except locale.Error:
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_locale()
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         if not args or args[0] == 'probe':

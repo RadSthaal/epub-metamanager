@@ -50,6 +50,53 @@ from .policy import (
 # Stdlib ZIP Backend (CBZ / ZIP)
 # ---------------------------------------------------------------------------
 
+_SUPPORTED_ZIP_COMPRESS_TYPES = frozenset({
+    zipfile.ZIP_STORED,
+    zipfile.ZIP_DEFLATED,
+    zipfile.ZIP_BZIP2,
+    zipfile.ZIP_LZMA,
+})
+
+
+def _check_zip_multivolume(path: Path) -> None:
+    """Reject split / multi-volume ZIP archives via EOCD and ZIP64 locator headers."""
+    try:
+        file_size = path.stat().st_size
+        read_len = min(file_size, 65557 + 20)
+        if read_len < 22:
+            return
+        with path.open('rb') as f:
+            f.seek(file_size - read_len)
+            tail = f.read(read_len)
+    except OSError:
+        return
+    # Locate the End of Central Directory record matching the trailing comment length.
+    pos = len(tail) - 22
+    while pos >= 0:
+        idx = tail.rfind(b'PK\x05\x06', 0, pos + 4)
+        if idx < 0:
+            break
+        if idx + 22 <= len(tail):
+            _sig, disk_num, cd_disk, disk_entries, total_entries, _cd_sz, _cd_off, comment_len = (
+                struct.unpack_from('<4sHHHHIIH', tail, idx)
+            )
+            if idx + 22 + comment_len == len(tail):
+                if disk_num != 0 or cd_disk != 0 or disk_entries != total_entries:
+                    raise ArchiveUnsupportedError(
+                        'Split or multi-volume ZIP archives are not supported.'
+                    )
+                if idx >= 20 and tail[idx - 20 : idx - 16] == b'PK\x06\x07':
+                    _l_sig, l_cd_disk, _eocd64_off, total_disks = struct.unpack_from(
+                        '<4sIQI', tail, idx - 20
+                    )
+                    if l_cd_disk != 0 or total_disks > 1:
+                        raise ArchiveUnsupportedError(
+                            'Split or multi-volume ZIP64 archives are not supported.'
+                        )
+                return
+        pos = idx - 1
+
+
 class ZipArchiveHandle(ArchiveHandle):
     """Read-only random-access ZIP handle enforcing shared archive security policies."""
 
@@ -75,6 +122,7 @@ class ZipArchiveHandle(ArchiveHandle):
         self._index()
 
     def _index(self) -> None:
+        _check_zip_multivolume(self.path)
         try:
             with zipfile.ZipFile(self.path, 'r') as zf:
                 infolist = zf.infolist()
@@ -90,6 +138,10 @@ class ZipArchiveHandle(ArchiveHandle):
                 total_unc = 0
                 entries: list[ArchiveEntry] = []
                 for idx, zi in enumerate(infolist):
+                    if getattr(zi, 'volume', 0) != 0:
+                        raise ArchiveUnsupportedError(
+                            f'Split or multi-volume ZIP entry is not supported: {zi.filename!r}'
+                        )
                     if zi.filename in seen_exact:
                         raise ArchiveSecurityError(f'Archive contains duplicate entry: {zi.filename!r}')
                     safe_path = validate_entry_path(zi.filename, limits=self.limits)
@@ -99,7 +151,16 @@ class ZipArchiveHandle(ArchiveHandle):
                     if ((zi.external_attr >> 16) & 0o170000) == 0o120000:
                         raise ArchiveSecurityError(f'Archive symlink refused: {zi.filename!r}')
                     is_dir = zi.is_dir()
-                    if not is_dir:
+                    if is_dir:
+                        if zi.file_size != 0:
+                            raise ArchiveError(
+                                f'ZIP directory entry has unexpected non-zero payload: {zi.filename!r}'
+                            )
+                    else:
+                        if zi.compress_type not in _SUPPORTED_ZIP_COMPRESS_TYPES:
+                            raise ArchiveUnsupportedError(
+                                f'Unsupported ZIP compression method ({zi.compress_type}) for {zi.filename!r}'
+                            )
                         if zi.file_size < 0 or zi.file_size > self.limits.max_entry_bytes:
                             raise ArchiveLimitError(
                                 f'Archive entry exceeds single-entry size limit: {zi.filename!r}'
@@ -152,6 +213,10 @@ class ZipArchiveHandle(ArchiveHandle):
             with zipfile.ZipFile(self.path, 'r') as zf:
                 with zf.open(zi, 'r') as stream:
                     data = read_stream_bounded(stream, cap, cancel=cancel, label=entry.path)
+            if entry.size >= 0 and len(data) != entry.size:
+                raise ArchiveError(
+                    f'ZIP entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
+                )
         except ArchiveError:
             raise
         except NotImplementedError as exc:
@@ -220,6 +285,10 @@ class ZipArchiveHandle(ArchiveHandle):
                     zi = self._info_by_path[entry.path]
                     with zf.open(zi, 'r') as stream:
                         data = read_stream_bounded(stream, entry_cap, cancel=cancel, label=entry.path)
+                    if entry.size >= 0 and len(data) != entry.size:
+                        raise ArchiveError(
+                            f'ZIP entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
+                        )
                     total_read += len(data)
                     if total_read > total_cap:
                         raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
@@ -317,7 +386,12 @@ class TarArchiveHandle(ArchiveHandle):
                         raise ArchiveSecurityError(f'Unsafe TAR path refused: {m.name} ({exc})') from exc
                     check_name_collision(safe_path, seen_exact, seen_fold)
                     is_dir = m.isdir()
-                    if not is_dir:
+                    if is_dir:
+                        if m.size != 0:
+                            raise ArchiveError(
+                                f'TAR directory entry has unexpected non-zero payload: {m.name!r}'
+                            )
+                    else:
                         if m.size < 0 or m.size > self.limits.max_entry_bytes:
                             raise ArchiveLimitError(
                                 f'TAR entry exceeds single-entry size limit: {m.name}'
@@ -370,6 +444,10 @@ class TarArchiveHandle(ArchiveHandle):
                     raise ArchiveError(f'Cannot read TAR entry: {entry.raw_name!r}')
                 with f:
                     data = read_stream_bounded(f, cap, cancel=cancel, label=entry.path)
+            if entry.size >= 0 and len(data) != entry.size:
+                raise ArchiveError(
+                    f'TAR entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
+                )
         except ArchiveError:
             raise
         except (tarfile.TarError, KeyError, OSError, EOFError, ValueError) as exc:
@@ -421,6 +499,10 @@ class TarArchiveHandle(ArchiveHandle):
                         raise ArchiveError(f'Cannot read TAR entry: {m.name!r}')
                     with f:
                         data = read_stream_bounded(f, entry_cap, cancel=cancel, label=entry.path)
+                    if entry.size >= 0 and len(data) != entry.size:
+                        raise ArchiveError(
+                            f'TAR entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
+                        )
                     total_read += len(data)
                     if total_read > total_cap:
                         raise ArchiveLimitError('TAR archive exceeds total uncompressed size limit.')
@@ -452,8 +534,24 @@ def _worker_cmd(*extra: str) -> list[str]:
     return [sys.executable, '-m', 'archive_service._la_worker', *extra]
 
 
-def _classify_libarchive_error(stderr_text: str, default_msg: str) -> ArchiveError:
+def _classify_libarchive_error(
+    stderr_text: str,
+    default_msg: str,
+    *,
+    returncode: int | None = None,
+) -> ArchiveError:
     low = (stderr_text or '').lower()
+    if returncode is not None and (returncode < 0 or returncode >= 0xC0000000):
+        extra = ''
+        if sys.platform == 'win32':
+            extra = (
+                ' (Windows System32 tar.exe/bsdtar can fail on archives containing '
+                'non-codepage Unicode entry names; the main application process was unaffected.)'
+            )
+        return ArchiveError(
+            f'{default_msg}: isolated archive backend subprocess crashed '
+            f'(exit code {returncode:#x}){extra}'
+        )
     if stderr_text.startswith('ENCRYPTED:') or any(k in low for k in _ENCRYPT_ERR_MARKERS):
         return ArchiveEncryptedError(f'Encrypted archive refused: {stderr_text.strip() or default_msg}')
     if stderr_text.startswith('LIMIT:'):
@@ -462,7 +560,15 @@ def _classify_libarchive_error(stderr_text: str, default_msg: str) -> ArchiveErr
         return ArchiveSecurityError(stderr_text.strip())
     if any(k in low for k in _UNSUP_ERR_MARKERS):
         return ArchiveUnsupportedError(f'Unsupported archive feature: {stderr_text.strip() or default_msg}')
-    return ArchiveError(f'{default_msg}: {stderr_text.strip()}' if stderr_text.strip() else default_msg)
+    detail = stderr_text.strip()
+    if detail:
+        if detail == 'tar.exe: (null)' and sys.platform == 'win32':
+            return ArchiveError(
+                f'{default_msg}: {detail} (Windows System32 tar.exe/bsdtar may reject '
+                'non-codepage Unicode entry names in 7z/RAR archives.)'
+            )
+        return ArchiveError(f'{default_msg}: {detail}')
+    return ArchiveError(default_msg)
 
 
 def _find_verified_bsdtar() -> tuple[str, str] | None:
@@ -762,7 +868,11 @@ class LibArchiveHandle(ArchiveHandle):
                 creationflags=self._cflags(),
             )
             if cp.returncode != 0:
-                raise _classify_libarchive_error(cp.stderr, f'Failed to list {self.container_kind.upper()} archive')
+                raise _classify_libarchive_error(
+                    cp.stderr,
+                    f'Failed to list {self.container_kind.upper()} archive',
+                    returncode=cp.returncode,
+                )
             try:
                 payload = json.loads(cp.stdout)
             except json.JSONDecodeError as exc:
@@ -824,7 +934,11 @@ class LibArchiveHandle(ArchiveHandle):
                 raise ArchiveError(f'Failed to invoke bsdtar: {exc}') from exc
             stderr_txt = (cp.stderr or b'').decode('utf-8', errors='replace')
             if cp.returncode != 0:
-                raise _classify_libarchive_error(stderr_txt, f'Failed to list {self.container_kind.upper()} archive')
+                raise _classify_libarchive_error(
+                    stderr_txt,
+                    f'Failed to list {self.container_kind.upper()} archive',
+                    returncode=cp.returncode,
+                )
             self._entries = _parse_mtree_listing(cp.stdout or b'', self.limits)
 
         for e in self._entries:
@@ -892,6 +1006,7 @@ class LibArchiveHandle(ArchiveHandle):
                     raise _classify_libarchive_error(
                         stderr_b.decode('utf-8', errors='replace'),
                         f'Failed to read {self.container_kind.upper()} archive',
+                        returncode=rc,
                     )
             finally:
                 _kill_proc(proc)
@@ -929,7 +1044,18 @@ class LibArchiveHandle(ArchiveHandle):
                     except ArchiveSecurityError as exc:
                         raise ArchiveSecurityError(f'Unsafe archive path refused: {m.name} ({exc})') from exc
                     if wanted_paths is not None and safe_path not in wanted_paths:
-                        # Skip payload while enforcing total budget only for extracted/requested content
+                        # Drain skipped regular entry bytes so solid archives enforce cumulative limits.
+                        f_skip = tf.extractfile(m)
+                        if f_skip is not None:
+                            with f_skip:
+                                while True:
+                                    check_cancel(cancel)
+                                    chunk = f_skip.read(65536)
+                                    if not chunk:
+                                        break
+                                    total_read += len(chunk)
+                                    if total_read > max_total_bytes:
+                                        raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
                         continue
                     entry = self._by_path.get(safe_path)
                     if entry is None:
@@ -958,6 +1084,7 @@ class LibArchiveHandle(ArchiveHandle):
                 raise _classify_libarchive_error(
                     stderr_b.decode('utf-8', errors='replace'),
                     f'Failed to read {self.container_kind.upper()} archive',
+                    returncode=rc,
                 )
         except ArchiveError:
             _kill_proc(proc)

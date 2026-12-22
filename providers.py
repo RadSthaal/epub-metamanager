@@ -58,7 +58,7 @@ PROVIDER_GUIDES = {
         ],
         'notes': (
             'Google Books is completely optional. Google Books API credentials and quotas are managed in '
-            'Google Cloud Console and are separate from Google AI, Gemini, and Antigravity subscriptions '
+            'Google Cloud Console and are separate from unrelated Google AI or Gemini subscriptions '
             'or quotas. API quotas and terms are set by Google and may change.'
         ),
     },

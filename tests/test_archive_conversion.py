@@ -146,7 +146,7 @@ def test_independent_verification_negative_controls(tmp_path):
     from archive_service.converter import _verify_output_independent
 
     src, entries = _make_sample_cbz(tmp_path / 'orig.cbz')
-    exp = [(n, len(d), hashlib.sha256(d).hexdigest()) for n, d in entries]
+    exp = [('file', n, len(d), hashlib.sha256(d).hexdigest()) for n, d in entries]
 
     # Changed image byte detected
     tampered_byte = tmp_path / 'byte.cbz'

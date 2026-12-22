@@ -133,6 +133,8 @@ def validate_entry_path(
     for part in parts:
         if part in ('', '.', '..'):
             raise ArchiveSecurityError(f'Unsafe archive path segment in {name!r}')
+        if part.endswith((' ', '.')):
+            raise ArchiveSecurityError(f'Trailing space or dot refused in archive path segment: {name!r}')
         if ':' in part:
             raise ArchiveSecurityError(f'Colon / NTFS Alternate Data Stream refused in {name!r}')
         # Check Windows reserved device names (e.g. CON, nul.txt, com1.jpg)

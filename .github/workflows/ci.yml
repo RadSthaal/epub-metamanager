@@ -15,9 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-22.04, windows-latest, macos-latest]
         python-version: ['3.11', '3.13']
         exclude:
+          - os: ubuntu-22.04
+            python-version: '3.11'
           - os: macos-latest
             python-version: '3.11'
     steps:
@@ -29,13 +31,27 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install Linux GUI/Xvfb libraries
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.os != 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-tk xvfb libx11-6
 
+      - name: Install Ubuntu 22.04 GUI/Xvfb and libarchive13 libraries
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb libx11-6 libarchive13
+          ldd --version | head -n 1
+
       - name: Install dependencies
         run: python -m pip install --upgrade pip -r requirements-dev.txt -c requirements-constraints.txt
+
+      - name: Probe optional archive backend
+        run: python -c "import archive_service as a, json; print(json.dumps(a.probe_optional_archive_backend(force_refresh=True), indent=2))"
+
+      - name: Verify libarchive.ctypes availability on Ubuntu 22.04
+        if: matrix.os == 'ubuntu-22.04'
+        run: python -c "import archive_service as a; p=a.probe_optional_archive_backend(force_refresh=True); assert p['available']=='1' and p['backend']=='libarchive.ctypes', f'Unexpected backend: {p}'"
 
       - name: Repository hygiene check (no ebooks, private config, or secrets tracked)
         shell: bash
@@ -54,6 +70,18 @@ jobs:
       - name: Run automated tests (Windows / macOS)
         if: runner.os != 'Linux'
         run: python -m pytest -v tests
+
+      - name: Verify graceful optional-backend absence (Ubuntu 22.04)
+        if: matrix.os == 'ubuntu-22.04'
+        env:
+          EPUB_MM_DISABLE_LIBARCHIVE: '1'
+        run: xvfb-run -a python -m pytest -v tests/test_archive_service.py tests/test_m1_independent_acceptance.py
+
+      - name: Run GUI smoke test (Ubuntu 22.04)
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          python -c "import pathlib, zipfile, os; p=pathlib.Path(os.environ['RUNNER_TEMP'])/'smoke_cover.epub'; z=zipfile.ZipFile(p,'w'); z.writestr('mimetype','application/epub+zip',zipfile.ZIP_STORED); z.writestr('META-INF/container.xml','<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>'); z.writestr('OEBPS/content.opf','<?xml version=\"1.0\" encoding=\"utf-8\"?><package version=\"3.0\" unique-identifier=\"id\" xmlns=\"http://www.idpf.org/2007/opf\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"id\">urn:uuid:00000000-0000-0000-0000-000000000001</dc:identifier><dc:title>Smoke Test</dc:title><dc:language>en</dc:language><dc:creator>Tester</dc:creator></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/><item id=\"cov\" href=\"cover.png\" media-type=\"image/png\" properties=\"cover-image\"/></manifest><spine><itemref idref=\"nav\"/></spine></package>'); z.writestr('OEBPS/nav.xhtml','<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Nav</title></head><body><nav><h1>TOC</h1></nav></body></html>'); z.writestr('OEBPS/cover.png', bytes.fromhex('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082')); z.close()"
+          xvfb-run -a python main.py --config-dir "$RUNNER_TEMP/smoke_cfg" --gui-smoke-test "$RUNNER_TEMP/smoke_cover.epub"
 
       - name: Dependency vulnerability scan (pip-audit)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'

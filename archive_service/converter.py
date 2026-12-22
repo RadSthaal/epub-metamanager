@@ -60,21 +60,25 @@ class ConversionResult:
     manifest_digest: str = ''
 
 
-def _manifest_digest(manifest: list[tuple[str, int, str]]) -> str:
+def _manifest_digest(manifest: list[tuple[str, str, int, str]]) -> str:
     h = hashlib.sha256()
-    for path, size, sha in manifest:
-        h.update(f'{path}\0{size}\0{sha}\n'.encode('utf-8'))
+    for kind, path, size, sha in manifest:
+        h.update(f'{kind}\0{path}\0{size}\0{sha}\n'.encode('utf-8'))
     return h.hexdigest()
+
+
+def _normalize_dir_name(name: str) -> str:
+    return name if name.endswith('/') else name + '/'
 
 
 def _verify_output_independent(
     tmp_path: Path,
     target_format: str,
-    expected_manifest: list[tuple[str, int, str]],
+    expected_manifest: list[tuple[str, str, int, str]],
     limits: ArchiveLimits,
 ) -> None:
-    """Reopen the candidate archive using stdlib zipfile/tarfile and verify ordered file digests."""
-    got_manifest: list[tuple[str, int, str]] = []
+    """Reopen the candidate archive using stdlib zipfile/tarfile and verify ordered directories and file digests."""
+    got_manifest: list[tuple[str, str, int, str]] = []
     if target_format == 'cbz':
         with zipfile.ZipFile(tmp_path, 'r') as zf:
             bad = zf.testzip()
@@ -82,14 +86,18 @@ def _verify_output_independent(
                 raise ArchiveError(f'Converted CBZ failed CRC check at {bad!r}')
             for zi in zf.infolist():
                 if zi.is_dir():
+                    got_manifest.append(('dir', _normalize_dir_name(zi.filename), 0, ''))
                     continue
                 if zi.file_size > limits.max_entry_bytes:
                     raise ArchiveError(f'Converted CBZ entry exceeds size limit: {zi.filename!r}')
                 data = zf.read(zi)
-                got_manifest.append((zi.filename, len(data), hashlib.sha256(data).hexdigest()))
+                got_manifest.append(('file', zi.filename, len(data), hashlib.sha256(data).hexdigest()))
     elif target_format == 'cbt':
         with tarfile.open(tmp_path, 'r:') as tf:
             for m in tf.getmembers():
+                if m.isdir():
+                    got_manifest.append(('dir', _normalize_dir_name(m.name), 0, ''))
+                    continue
                 if not m.isfile():
                     continue
                 f = tf.extractfile(m)
@@ -97,7 +105,7 @@ def _verify_output_independent(
                     raise ArchiveError(f'Cannot read converted CBT entry: {m.name!r}')
                 with f:
                     data = f.read()
-                got_manifest.append((m.name, len(data), hashlib.sha256(data).hexdigest()))
+                got_manifest.append(('file', m.name, len(data), hashlib.sha256(data).hexdigest()))
     else:
         raise ArchiveUnsupportedError(f'Unsupported conversion target format: {target_format!r}')
 
@@ -106,10 +114,10 @@ def _verify_output_independent(
             raise ArchiveError(
                 f'Converted archive entry count mismatch: expected {len(expected_manifest)}, got {len(got_manifest)}'
             )
-        for (ep, es, eh), (gp, gs, gh) in zip(expected_manifest, got_manifest):
-            if (ep, es, eh) != (gp, gs, gh):
+        for (ek, ep, es, eh), (gk, gp, gs, gh) in zip(expected_manifest, got_manifest):
+            if (ek, ep, es, eh) != (gk, gp, gs, gh):
                 raise ArchiveError(
-                    f'Converted archive content/order mismatch at {ep!r} vs {gp!r}'
+                    f'Converted archive content/order mismatch at ({ek}, {ep!r}) vs ({gk}, {gp!r})'
                 )
 
 
@@ -133,6 +141,7 @@ def convert_archive(
     *,
     overwrite: bool = False,
     backup: bool = True,
+    approved_dest_snapshot: tx.Snapshot | None = None,
     limits: ArchiveLimits = DEFAULT_LIMITS,
     cancel: Callable[[], bool] | None = None,
     progress: Callable[[int, int, str], None] | None = None,
@@ -140,8 +149,9 @@ def convert_archive(
 ) -> ConversionResult:
     """Losslessly convert a comic archive (CBZ/CBT/CB7/CBR) to CBZ or CBT.
 
-    Never modifies the source file, never re-encodes images, and verifies ordered
-    per-entry SHA-256 digests independently before publishing the destination.
+    Never modifies the source file, never re-encodes images, preserves explicit
+    directory entries in exact archive order, and verifies ordered per-entry
+    SHA-256 digests independently before publishing the destination.
     """
     t0 = time.perf_counter()
     src = Path(src_path).resolve()
@@ -159,83 +169,158 @@ def convert_archive(
     if not src.is_file():
         raise ArchiveError(f'Source archive not found: {src}')
 
+    if approved_dest_snapshot is not None:
+        if not overwrite:
+            raise ArchiveError(
+                'approved_dest_snapshot requires explicit overwrite=True approval.'
+            )
+        expected_dst_snap: tx.Snapshot | None = approved_dest_snapshot
+    elif overwrite:
+        expected_dst_snap = (
+            tx.Snapshot.read(dst)
+            if os.path.lexists(dst) and dst.is_file()
+            else None
+        )
+    else:
+        if os.path.lexists(dst):
+            raise ArchiveError(
+                f'Destination already exists ({dst.name}); explicit overwrite approval is required.'
+            )
+        expected_dst_snap = None
+
     src_snapshot = tx.Snapshot.read(src)
     check_cancel(cancel)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     with open_archive(src, limits=limits, expected_kind=_expected_source_kind, cancel=cancel) as handle:
         src_kind = handle.container_kind
-        file_entries = [e for e in handle.entries() if not e.is_dir]
+        all_entries = handle.entries()
+        file_entries = [e for e in all_entries if not e.is_dir]
         if not file_entries:
             raise ArchiveError('Source archive contains no regular files to convert.')
 
-        manifest: list[tuple[str, int, str]] = []
+        manifest: list[tuple[str, str, int, str]] = []
+        file_count = 0
         total_bytes = 0
         backup_path: Path | None = None
 
-        with tx.directory_lock(dst.parent):
-            if os.path.lexists(dst) and not overwrite:
-                raise ArchiveError(
-                    f'Destination already exists ({dst.name}); explicit overwrite approval is required.'
-                )
-            with tx.sibling(dst, 'convert', suffix=f'.{tgt}') as tmp:
-                if tgt == 'cbz':
-                    with zipfile.ZipFile(tmp, 'w') as zout:
-                        for entry, data in handle.iter_entries_bytes(
-                            cancel=cancel, progress=progress
-                        ):
-                            ext = Path(entry.path).suffix.lower()
-                            ctype = zipfile.ZIP_STORED if ext in _COMPRESSED_IMG_EXTS else zipfile.ZIP_DEFLATED
-                            zi = zipfile.ZipInfo(entry.path, (2020, 1, 1, 0, 0, 0))
-                            zi.compress_type = ctype
+        with tx.sibling(dst, 'convert', suffix=f'.{tgt}') as tmp:
+            file_iter = iter(handle.iter_entries_bytes(cancel=cancel, progress=progress))
+            if tgt == 'cbz':
+                with zipfile.ZipFile(tmp, 'w') as zout:
+                    for entry in all_entries:
+                        check_cancel(cancel)
+                        if entry.is_dir:
+                            dir_name = _normalize_dir_name(entry.path)
+                            zi = zipfile.ZipInfo(dir_name, (2020, 1, 1, 0, 0, 0))
+                            zi.compress_type = zipfile.ZIP_STORED
+                            zi.external_attr = (0o40755 << 16) | 0x10
                             if entry.mtime is not None:
                                 try:
                                     lt = time.localtime(entry.mtime)
                                     if 1980 <= lt.tm_year <= 2107:
-                                        zi.date_time = (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec)
+                                        zi.date_time = (
+                                            lt.tm_year, lt.tm_mon, lt.tm_mday,
+                                            lt.tm_hour, lt.tm_min, lt.tm_sec,
+                                        )
                                 except (OSError, OverflowError, ValueError):
                                     pass
-                            zout.writestr(zi, data, compress_type=ctype)
-                            digest = hashlib.sha256(data).hexdigest()
-                            manifest.append((entry.path, len(data), digest))
-                            total_bytes += len(data)
-                else:
-                    with tarfile.open(tmp, 'w:', format=tarfile.PAX_FORMAT) as tout:
-                        for entry, data in handle.iter_entries_bytes(
-                            cancel=cancel, progress=progress
-                        ):
-                            ti = tarfile.TarInfo(name=entry.path)
-                            ti.size = len(data)
-                            ti.mode = 0o644
+                            zout.writestr(zi, b'', compress_type=zipfile.ZIP_STORED)
+                            manifest.append(('dir', dir_name, 0, ''))
+                            continue
+                        f_entry, data = next(file_iter)
+                        if f_entry.path != entry.path:
+                            raise ArchiveError(
+                                f'Archive stream order mismatch: expected {entry.path!r}, got {f_entry.path!r}'
+                            )
+                        ext = Path(entry.path).suffix.lower()
+                        ctype = zipfile.ZIP_STORED if ext in _COMPRESSED_IMG_EXTS else zipfile.ZIP_DEFLATED
+                        zi = zipfile.ZipInfo(entry.path, (2020, 1, 1, 0, 0, 0))
+                        zi.compress_type = ctype
+                        if entry.mtime is not None:
+                            try:
+                                lt = time.localtime(entry.mtime)
+                                if 1980 <= lt.tm_year <= 2107:
+                                    zi.date_time = (
+                                        lt.tm_year, lt.tm_mon, lt.tm_mday,
+                                        lt.tm_hour, lt.tm_min, lt.tm_sec,
+                                    )
+                            except (OSError, OverflowError, ValueError):
+                                pass
+                        zout.writestr(zi, data, compress_type=ctype)
+                        digest = hashlib.sha256(data).hexdigest()
+                        manifest.append(('file', entry.path, len(data), digest))
+                        file_count += 1
+                        total_bytes += len(data)
+            else:
+                with tarfile.open(tmp, 'w:', format=tarfile.PAX_FORMAT) as tout:
+                    for entry in all_entries:
+                        check_cancel(cancel)
+                        if entry.is_dir:
+                            dir_name = _normalize_dir_name(entry.path)
+                            ti = tarfile.TarInfo(name=dir_name)
+                            ti.type = tarfile.DIRTYPE
+                            ti.mode = 0o755
+                            ti.size = 0
                             if entry.mtime is not None:
                                 try:
                                     ti.mtime = int(entry.mtime)
                                 except (OSError, OverflowError, ValueError):
                                     ti.mtime = 0
-                            tout.addfile(ti, io.BytesIO(data))
-                            digest = hashlib.sha256(data).hexdigest()
-                            manifest.append((entry.path, len(data), digest))
-                            total_bytes += len(data)
+                            tout.addfile(ti)
+                            manifest.append(('dir', dir_name, 0, ''))
+                            continue
+                        f_entry, data = next(file_iter)
+                        if f_entry.path != entry.path:
+                            raise ArchiveError(
+                                f'Archive stream order mismatch: expected {entry.path!r}, got {f_entry.path!r}'
+                            )
+                        ti = tarfile.TarInfo(name=entry.path)
+                        ti.size = len(data)
+                        ti.mode = 0o644
+                        if entry.mtime is not None:
+                            try:
+                                ti.mtime = int(entry.mtime)
+                            except (OSError, OverflowError, ValueError):
+                                ti.mtime = 0
+                        tout.addfile(ti, io.BytesIO(data))
+                        digest = hashlib.sha256(data).hexdigest()
+                        manifest.append(('file', entry.path, len(data), digest))
+                        file_count += 1
+                        total_bytes += len(data)
 
-                tx._sync(tmp)
-                check_cancel(cancel)
-                _verify_output_independent(tmp, tgt, manifest, limits)
+            # Drain iterator to verify no trailing unexpected entries exist and subprocess closes cleanly.
+            extra = next(file_iter, None)
+            if extra is not None:
+                raise ArchiveError(f'Archive stream contained unexpected trailing entry: {extra[0].path!r}')
+
+            tx._sync(tmp)
+            check_cancel(cancel)
+            _verify_output_independent(tmp, tgt, manifest, limits)
+            src_snapshot.verify()
+
+            with tx.directory_lock(dst.parent):
                 src_snapshot.verify()
-
-                if os.path.lexists(dst):
-                    if not overwrite:
-                        raise ArchiveError(
-                            f'Destination appeared concurrently ({dst.name}); refusing to overwrite.'
-                        )
+                if expected_dst_snap is not None:
+                    expected_dst_snap.verify()
                     if backup and dst.is_file():
-                        backup_path = tx.publish_backup(tx.Snapshot.read(dst), dst, '.bak')
+                        backup_path = tx.publish_backup(expected_dst_snap, dst, '.bak')
                     os.replace(tmp, dst)
                     try:
                         tx._sync_dir(dst.parent)
                     except OSError:
                         pass
                 else:
-                    _publish_no_replace(tmp, dst)
+                    if os.path.lexists(dst):
+                        raise ArchiveError(
+                            f'Destination appeared concurrently ({dst.name}); refusing to overwrite.'
+                        )
+                    try:
+                        _publish_no_replace(tmp, dst)
+                    except FileExistsError as exc:
+                        raise ArchiveError(
+                            f'Destination appeared concurrently ({dst.name}); refusing to overwrite.'
+                        ) from exc
 
     src_snapshot.verify()
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 3)
@@ -245,11 +330,11 @@ def convert_archive(
         source_format=src_kind,
         target_format=tgt,
         status='converted',
-        entry_count=len(manifest),
+        entry_count=file_count,
         total_bytes=total_bytes,
         backup_path=backup_path,
         elapsed_ms=elapsed_ms,
-        message=f'Converted {len(manifest)} file(s) ({total_bytes:,} bytes) with verified ordered SHA-256 digests.',
+        message=f'Converted {file_count} file(s) ({total_bytes:,} bytes) with verified ordered SHA-256 digests.',
         source_unchanged=True,
         manifest_digest=_manifest_digest(manifest),
     )
