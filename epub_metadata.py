@@ -22,6 +22,7 @@ _LOG = logging.getLogger('epub_editor.epub')
 OPF = 'http://www.idpf.org/2007/opf'
 DC = 'http://purl.org/dc/elements/1.1/'
 CNT = 'urn:oasis:names:tc:opendocument:xmlns:container'
+XML_LANG = '{http://www.w3.org/XML/1998/namespace}lang'
 
 BASIC = [('title', 'Title', 'line'), ('title_sort', 'Title sort', 'line'), ('authors', 'Author(s)', 'lines'),
          ('author_sort', 'Author sort', 'line'), ('tags', 'Genre / Tags', 'lines'), ('series', 'Series', 'line'),
@@ -256,7 +257,7 @@ class Opf:
         return False
 
     def _meta_richness(self, e):
-        """Rank duplicate OPF elements so richer XML attributes/refinements are preserved."""
+        """Rank duplicate OPF elements by carried XML identity/refinement metadata."""
         refs = self.refine(e)
         return (
             1 if e.get('id') else 0,
@@ -265,31 +266,131 @@ class Opf:
             len(e.attrib),
         )
 
+    def _subsumes(self, winner, loser, k):
+        """Return True only when ``winner`` strictly carries all XML identity,
+        attribute, and refinement metadata of ``loser`` so dropping ``loser``
+        loses zero metadata. Elements with an ``id``, refinements, children, or
+        any attribute not identically present on ``winner`` are never subsumed."""
+        if loser.get('id') or self.refine(loser) or len(loser):
+            return False
+        role_attrs = {q(OPF, 'role'), 'role'}
+        default_role = 'aut' if k == 'authors' else ('trl' if k == 'translators' else None)
+        winner_role = self.attr(winner, 'role')
+        for ak, av in loser.attrib.items():
+            if winner.get(ak) == av:
+                continue
+            if default_role and ak in role_attrs and (av or '').strip() in ('', default_role):
+                if winner_role in ('', default_role):
+                    continue
+            return False
+        return True
+
+    def _el_xml_signature(self, e):
+        """Capture exact XML identity, attributes (incl. unknown extensions), and refinements."""
+        refs = tuple(
+            sorted(
+                (prop, m.get('scheme') or '', m.get(XML_LANG) or '', self.txt(m))
+                for prop, m in self.refine(e).items()
+            )
+        )
+        return (
+            self.T.get(e, self.txt(e)),
+            e.get('id') or '',
+            tuple(sorted((ak, av) for ak, av in e.attrib.items())),
+            refs,
+        )
+
     # ---- write
     def sync(self, k, vals, make, *, allow_sort_replace=False):
         old_els = list(self.E[k])
         old_texts = [self.T.get(e) for e in old_els]
-        deduped = list(dict.fromkeys(vals))
-        mapped = [None] * len(deduped)
+
+        # Partition exact-text duplicate groups into distinct non-subsuming identities
+        # vs strictly subsumed redundant copies (never using richness alone to drop
+        # complementary or distinct-ID elements).
+        by_exact = {}
+        for oi, ot in enumerate(old_texts):
+            by_exact.setdefault(ot, []).append(oi)
+        distinct_by_text = {}
+        subsumed_old = set()
+        for ot, indices in by_exact.items():
+            if len(indices) == 1:
+                distinct_by_text[ot] = list(indices)
+                continue
+            kept_idx = []
+            for oi in indices:
+                e_i = old_els[oi]
+                is_subsumed = False
+                for oj in indices:
+                    if oj == oi:
+                        continue
+                    e_j = old_els[oj]
+                    if self._subsumes(e_j, e_i, k):
+                        # Break ties deterministically in favor of earlier document order
+                        if not self._subsumes(e_i, e_j, k) or oj < oi:
+                            is_subsumed = True
+                            break
+                if is_subsumed:
+                    subsumed_old.add(oi)
+                else:
+                    kept_idx.append(oi)
+            distinct_by_text[ot] = kept_idx or [indices[0]]
+
+        # Detect ambiguous count reduction on non-subsuming duplicate identities:
+        # e.g. ['Alex', 'Alex'] -> ['Alex'] when both carry distinct XML identities.
+        req_counts = {}
+        for v in vals:
+            req_counts[v] = req_counts.get(v, 0) + 1
+        old_unique = list(dict.fromkeys(old_texts))
+        new_unique = list(dict.fromkeys(vals))
+        for ot, dist_idx in distinct_by_text.items():
+            if len(dist_idx) > 1 and 0 < req_counts.get(ot, 0) < len(dist_idx):
+                if new_unique == old_unique or set(new_unique) == set(old_unique):
+                    raise EpubError(
+                        f'Ambiguous {k} edit: cannot determine which distinct XML element '
+                        f'for {ot!r} to remove; remove all copies or leave unchanged.'
+                    )
+
+        # Build the target sequence preserving multiplicities of distinct retained
+        # identities (never silently collapsing distinct source elements when a
+        # flattened caller retains the value alongside another edit).
+        target_vals = []
+        seen_slots = {}
+        for v in vals:
+            dist_idx = distinct_by_text.get(v)
+            if dist_idx and len(dist_idx) > 1:
+                used = seen_slots.get(v, 0)
+                if req_counts.get(v, 0) < len(dist_idx):
+                    # Flattened caller kept value alongside another edit: preserve all distinct source elements
+                    if used == 0:
+                        target_vals.extend([v] * len(dist_idx))
+                        seen_slots[v] = len(dist_idx)
+                elif used < len(dist_idx):
+                    target_vals.append(v)
+                    seen_slots[v] = used + 1
+            else:
+                if seen_slots.get(v, 0) == 0:
+                    target_vals.append(v)
+                    seen_slots[v] = 1
+
+        mapped = [None] * len(target_vals)
         claimed_old = set()
 
-        # Pass 1: exact display-text match (when duplicate old elements share exact text,
-        # prefer the candidate with the richest XML attributes/refinements so opf:file-as,
-        # id, xml:lang, or EPUB 3 refines are never discarded in favor of a bare duplicate)
-        for ni, v in enumerate(deduped):
-            cands = [oi for oi, ot in enumerate(old_texts) if oi not in claimed_old and ot == v]
-            if cands:
-                best_oi = max(cands, key=lambda oi: (self._meta_richness(old_els[oi]), -oi))
-                mapped[ni] = old_els[best_oi]
-                claimed_old.add(best_oi)
+        # Pass 1: exact display-text match against non-subsumed distinct source elements in order
+        for ni, v in enumerate(target_vals):
+            for oi in distinct_by_text.get(v, ()):
+                if oi not in claimed_old:
+                    mapped[ni] = old_els[oi]
+                    claimed_old.add(oi)
+                    break
 
         claimed_exact_texts = {old_texts[oi] for oi in claimed_old}
-        unmatched_new = [(ni, v) for ni, v in enumerate(deduped) if mapped[ni] is None]
-        # Exclude redundant duplicate copies of values already kept in Pass 1
+        unmatched_new = [(ni, v) for ni, v in enumerate(target_vals) if mapped[ni] is None]
+        # Exclude only strictly subsumed redundant copies whose winner was kept or is competing
         unclaimed_old = [
             (oi, old_els[oi], old_texts[oi])
             for oi in range(len(old_els))
-            if oi not in claimed_old and old_texts[oi] not in claimed_exact_texts
+            if oi not in claimed_old and oi not in subsumed_old
         ]
 
         def _update_in_place(el, new_text):
@@ -314,16 +415,17 @@ class Opf:
                     _update_in_place(el, v)
                     mapped[ni] = el
                     claimed_old.add(oi)
-            unmatched_new = [(ni, v) for ni, v in enumerate(deduped) if mapped[ni] is None]
+            unmatched_new = [(ni, v) for ni, v in enumerate(target_vals) if mapped[ni] is None]
             unclaimed_old = [(oi, el, ot) for oi, el, ot in unclaimed_old if oi not in claimed_old]
 
         # Pass 2b: unambiguous single 1-to-1 positional person edit (preserves ID/file-as/role/refinements)
+        non_subsumed_old = [oi for oi in range(len(old_els)) if oi not in subsumed_old]
         if (
             k in ('authors', 'contributors', 'translators')
             and len(unmatched_new) == 1
             and len(unclaimed_old) == 1
-            and len(deduped) == len(old_els)
-            and unmatched_new[0][0] == unclaimed_old[0][0]
+            and len(target_vals) == len(non_subsumed_old)
+            and non_subsumed_old.index(unclaimed_old[0][0]) == unmatched_new[0][0]
         ):
             ni, v = unmatched_new[0]
             oi, el, _ = unclaimed_old[0]
@@ -336,9 +438,13 @@ class Opf:
         # Pass 2c: refuse ambiguous edits that would silently discard rich attributes or refinements
         if unmatched_new and unclaimed_old:
             multi_amb = len(unmatched_new) > 1 and len(unclaimed_old) > 1
+            norm_collision = any(
+                self._norm_key(nv) and sum(1 for _, _, ot in unclaimed_old if self._norm_key(ot) == self._norm_key(nv)) > 1
+                for _, nv in unmatched_new
+            )
             rich_lost = [
                 ot for _, el, ot in unclaimed_old
-                if self._has_rich_meta(el, k, allow_sort_replace=allow_sort_replace, multi_ambiguous=multi_amb)
+                if norm_collision or self._has_rich_meta(el, k, allow_sort_replace=allow_sort_replace, multi_ambiguous=multi_amb)
             ]
             if rich_lost:
                 raise EpubError(
@@ -348,15 +454,18 @@ class Opf:
         if k == 'authors':
             self._authors_dropped = bool(unclaimed_old)
 
-        # Pass 3: create fresh elements for remaining new entries and drop removed/duplicate old elements
+        # Pass 3: create fresh elements for remaining new entries and drop removed/subsumed old elements
         fresh = set()
         keep = []
-        for ni, v in enumerate(deduped):
+        preserved_sigs = []
+        for ni, v in enumerate(target_vals):
             el = mapped[ni]
             if el is None:
                 el = make(v)
                 self.T[el] = v
                 fresh.add(el)
+            else:
+                preserved_sigs.append(self._el_xml_signature(el))
             keep.append(el)
 
         for oi, el in enumerate(old_els):
@@ -379,6 +488,8 @@ class Opf:
                         nxt.addprevious(el)
                         el.tail = tail
         self.E[k] = keep
+        self._expected_list[k] = [self.T[e] for e in keep]
+        self._preserved_sigs[k] = preserved_sigs
 
     def set_simple(self, k, v):
         els = self.E[k]
@@ -459,6 +570,8 @@ class Opf:
         return mk(self.md, q(DC, 'identifier'), val, {q(OPF, 'scheme'): sch})
 
     def write(self, new, old):
+        self._expected_list = {}
+        self._preserved_sigs = {}
         ch = {k for k in KEYS if new[k] != old[k]}
         for k in ch & (SIMPLE | {'title'}):
             self.set_simple(k, new[k])
@@ -829,11 +942,23 @@ class Book:
                 cover_data = self.cover_new
             opf.touch()
             new_opf = opf.tobytes()
-            back, _ = Opf(new_opf).read()
+            back_opf = Opf(new_opf)
+            back, _ = back_opf.read()
             for k in KEYS:
                 if self.fields[k] != self.orig[k]:
-                    expected = list(dict.fromkeys(self.fields[k])) if k in LISTS else self.fields[k]
-                    if back[k] != expected:
+                    if k in LISTS:
+                        expected = opf._expected_list.get(k, list(dict.fromkeys(self.fields[k])))
+                        if back[k] != expected or list(dict.fromkeys(back[k])) != list(dict.fromkeys(self.fields[k])):
+                            raise EpubError(f'Verification failed for "{k}"; file not modified')
+                        if k in opf._preserved_sigs and k != 'authors' or (k == 'authors' and self.fields['author_sort'] == self.orig['author_sort']):
+                            back_sigs = [back_opf._el_xml_signature(e) for e in back_opf.E[k]]
+                            rem = list(back_sigs)
+                            for sig in opf._preserved_sigs.get(k, ()):
+                                if sig in rem:
+                                    rem.remove(sig)
+                                else:
+                                    raise EpubError(f'Verification failed: preserved XML metadata for "{k}" would be lost; file not modified')
+                    elif back[k] != self.fields[k]:
                         raise EpubError(f'Verification failed for "{k}"; file not modified')
                 elif k == 'author_sort':
                     # Untouched author_sort keys must survive whenever existing authors were kept/edited in place
