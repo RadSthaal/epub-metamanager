@@ -1838,19 +1838,21 @@ class App(tk.Tk):
         )
         self._actions_bar = cl = ttk.Frame(right)
         cl.pack(fill='x', pady=2)
-        ttk.Label(cl, text='Actions:').pack(side='left', padx=4)
-        for index, (t, c) in enumerate((('Review Online…', lambda: dialogs.open_review_online(self, self.cur) if self.cur else None),
-                     ('Manual Search…', lambda: dialogs.open_manual_search(self, self.cur) if self.cur else None),
-                     ('Select all', lambda: self.set_keep(True)), ('Deselect all', lambda: self.set_keep(False)),
-                     ('Profiles…', lambda: dialogs.open_cleanup_profiles(self)),
-                     ('Clear unchecked…', self.clear_unchecked), ('Reset current', self.reset_cur))):
-            button = ttk.Button(cl, text=t, command=c)
-            if self.winfo_screenwidth() / self.winfo_fpixels('1i') < 12:
-                for widget in cl.pack_slaves():
-                    widget.pack_forget()
-                button.grid(row=index // 3, column=index % 3, padx=2, sticky='ew')
-            else:
-                button.pack(side='left', padx=2)
+        compact_actions = (self.winfo_screenwidth() / max(1.0, self.winfo_fpixels('1i'))) < 12
+        action_items = (
+            ('Review Online…', lambda: dialogs.open_review_online(self, self.cur) if self.cur else None),
+            ('Manual Search…', lambda: dialogs.open_manual_search(self, self.cur) if self.cur else None),
+            ('Select all', lambda: self.set_keep(True)), ('Deselect all', lambda: self.set_keep(False)),
+            ('Profiles…', lambda: dialogs.open_cleanup_profiles(self)),
+            ('Clear unchecked…', self.clear_unchecked), ('Reset current', self.reset_cur),
+        )
+        if compact_actions:
+            for index, (t, c) in enumerate(action_items):
+                ttk.Button(cl, text=t, command=c).grid(row=index // 3, column=index % 3, padx=2, sticky='ew')
+        else:
+            ttk.Label(cl, text='Actions:').pack(side='left', padx=4)
+            for t, c in action_items:
+                ttk.Button(cl, text=t, command=c).pack(side='left', padx=2)
         nb = ttk.Notebook(right)
         nb.pack(fill='both', expand=True)
         basic_sf, adv_sf = ScrollableFrame(nb), ScrollableFrame(nb)

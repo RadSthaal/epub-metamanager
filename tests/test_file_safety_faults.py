@@ -489,7 +489,7 @@ def test_gui_smoke_test_loads_synthetic_epub_cover_and_dialogs(tmp_path):
     cfg = tmp_path / "cfg"
     repo_root = Path(__file__).resolve().parent.parent
     cp = subprocess.run(
-        [sys.executable, str(repo_root / "main.py"), "--config-dir", str(cfg), "--gui-smoke-test", str(p)],
+        [sys.executable, "-X", "faulthandler", str(repo_root / "main.py"), "--config-dir", str(cfg), "--gui-smoke-test", str(p)],
         capture_output=True, text=True, timeout=60,
     )
     assert cp.returncode == 0, f"stdout={cp.stdout}\nstderr={cp.stderr}"
