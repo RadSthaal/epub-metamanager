@@ -26,8 +26,8 @@ During `v1.0.0-beta.5` integration, infrastructure overlap across the codebase w
 
 ## 3. Future Shared-Service Opportunities (Post-`beta.5`)
 
-Planned architectural investigations documented in [ROADMAP.md](../ROADMAP.md) (not implemented in `v1.0.0-beta.5`):
+Planned architectural directions documented in [ROADMAP.md](../ROADMAP.md) (not implemented in `v1.0.0-beta.5`):
 
-1. **Shared Archive Service (read/security policy layer):** Standardize shared resource budgets, path-safety rules, and future archive backends (`CB7`, `CBR`, `FB2.BZ2`, `FB2.XZ`) without weakening the independent validation boundary.
+1. **Shared Archive Service (planned focus for `v1.0.0-beta.6`):** Standardize shared resource budgets, path-safety rules, and common container abstractions for supported and future archive backends (`CB7`, `CBR`, `FB2.BZ2`, `FB2.XZ`) without weakening the independent validation boundary.
 2. **Document Preview Engine & Appearance Engine:** Unified chapter/comic/PDF preview and optional reader appearance simulation built on detached read-only snapshots and revision-aware proposals.
 3. **Unified cross-module change plans:** Optional consolidation of Batch Edit, Normalization, Content Cleanup, and future Repair proposals under one common reviewable plan model.

@@ -27,8 +27,8 @@ Built-in security controls include:
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Once the public repository is hosted on GitHub:
-1. Use GitHub **Private Vulnerability Reporting** (Security tab → *Report a vulnerability*) if enabled, or contact the project maintainer directly via the contact address published in the repository profile.
+To report a security vulnerability in this repository:
+1. Use GitHub **Private Vulnerability Reporting** (Security tab → *Report a vulnerability*) if enabled, or contact the project maintainer directly via the contact address published in the GitHub profile.
 2. Include a description of the issue, reproduction steps or a minimal synthetic sample file (never send copyrighted ebooks or real API keys), and the affected application version and OS.
 
 ## Supported Versions

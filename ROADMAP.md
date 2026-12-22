@@ -1,29 +1,36 @@
 # Roadmap
 
-This document outlines completed quality milestones and potential future directions for **EPUB MetaManager**. Planned items are candidate directions under consideration, not existing functionality or guaranteed delivery commitments. EPUB MetaManager preserves its lightweight, offline-first, direct-file editing identity and will not introduce a mandatory library database.
+This document outlines completed quality milestones, the next planned development version, and potential future directions for **EPUB MetaManager**. Planned items are candidate directions under consideration, not existing functionality or guaranteed delivery commitments. EPUB MetaManager preserves its lightweight, offline-first, direct-file editing identity and will not introduce a mandatory library database.
 
 ---
 
 ## Completed Milestones
 
-- **Native Document Audit, Metadata Normalization & Real-World Corpus Verification (`v1.0.0-beta.5` local RC):** Integrated zero-dependency Native Document Audit (`0.4.1`) for EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT alongside optional official W3C EPUBCheck; integrated Metadata Normalizer (`0.2.1`) with Conservative/Standard/Advanced/Custom profiles, read-only `GenreCatalog` snapshots, staged-only transaction-safe approval, and Collection Consistency Analysis; completed full licensing audit (`LICENSES/` bundled, FictionBook `BSD-2-Clause`, Anansi ComicInfo `MIT`); expanded automated suite to `401` tests across `32` modules; audited `1,291` real-world corpus documents across 13 format categories (`895/895` eligible supported passed, `391/391` unsupported safely refused, `0` failures) plus the `303`-book private EPUB collection (`302/302` passed, `0` regressions).
-- **Shared single-file transaction architecture & integrity hardening (`v1.0.0-beta.4` local RC):** Unified all document saves, backup restorations, Content Cleanup writes, renames, genre catalog updates, and credential persistence through `persistence.py` and `mutations.py` with streaming SHA-256 snapshots, non-blocking directory locking, immutable approval plans, verified exclusive backup publication, copy-on-write EPUB cover replacement, strict FictionBook 2.0 & ComicInfo v2.0 XSD compliance, multilingual PDF XMP preservation, high-DPI dialog layout reserves, and Linux `libstdc++.so.6` exclusion + ELF ABI verification.
-- **Multi-format expansion, review workflows & CI attestations (`v1.0.0-beta.3` unpublished draft):** Added FB2/FB2.ZIP/FBZ/FB2.GZ/CBZ/CBT support, safe offline Visual Content Cleanup Preview, side-by-side Metadata Change Review, optional local EPUBCheck GUI, Ubuntu 22.04 (`GLIBC <= 2.35`) Linux baseline, and SHA-pinned GitHub Artifact Attestations.
-- **Real-world EPUB compatibility audit (`v1.0.0-beta.2`):** Verified metadata round-trips, cover replacement, archive-entry content preservation, byte-identical backup restoration, and W3C EPUBCheck `v5.4.0` validation across 302 DRM-free EPUB 2/3 files with zero regressions.
+- **Native Document Audit, Metadata Normalization & Reliability (`v1.0.0-beta.5`, published public prerelease `2026-12-22`):** Integrated zero-dependency Native Document Audit (`0.4.1`) for EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT alongside optional official W3C EPUBCheck; integrated Metadata Normalizer (`0.2.1`) with Conservative/Standard/Advanced/Custom profiles, read-only `GenreCatalog` snapshots, staged-only transaction-safe approval, and Collection Consistency Analysis; strengthened EPUB 2/3 creator/subject XML identity preservation and FictionBook dual category/person preservation; resolved Ubuntu 22.04 `libXft` emoji stability; completed full licensing audit (`LICENSES/` bundled, FictionBook `BSD-2-Clause`, Anansi ComicInfo `MIT`); expanded automated suite to `506` tests across `36` modules; completed large-scale multi-format (`1,291` documents: `895/895` eligible supported passed, `391/391` unsupported safely refused, `0` unexpected failures) and EPUBCheck `v5.4.0` (`302/302` eligible EPUBs passed, `0` new regressions) compatibility verification; and published cross-platform archives with per-platform CycloneDX 1.5 SBOMs and GitHub Artifact Attestations.
+- **Shared single-file transaction architecture & integrity hardening (`v1.0.0-beta.4`, unpublished milestone superseded by `v1.0.0-beta.5`):** Unified all document saves, backup restorations, Content Cleanup writes, renames, genre catalog updates, and credential persistence through `persistence.py` and `mutations.py` with streaming SHA-256 snapshots, non-blocking directory locking, immutable approval plans, verified exclusive backup publication, copy-on-write EPUB cover replacement, strict FictionBook 2.0 & ComicInfo v2.0 XSD compliance, multilingual PDF XMP preservation, high-DPI dialog layout reserves, and Linux `libstdc++.so.6` exclusion + ELF ABI verification.
+- **Multi-format expansion, review workflows & CI attestations (`v1.0.0-beta.3`, unpublished milestone superseded by `v1.0.0-beta.5`):** Added FB2/FB2.ZIP/FBZ/FB2.GZ/CBZ/CBT support, safe offline Visual Content Cleanup Preview, side-by-side Metadata Change Review, optional local EPUBCheck GUI, Ubuntu 22.04 (`GLIBC <= 2.35`) Linux baseline, and SHA-pinned GitHub Artifact Attestations.
+- **Real-world EPUB compatibility audit (`v1.0.0-beta.2`, published `2026-12-15`):** Verified metadata round-trips, cover replacement, archive-entry content preservation, byte-identical backup restoration, and W3C EPUBCheck `v5.4.0` validation across 302 DRM-free EPUB 2/3 files with zero regressions.
 
 ---
 
-## Potential Future Directions (Not Implemented in `v1.0.0-beta.5`)
+## Next Planned Development Version (`v1.0.0-beta.6`)
 
-### 1. Shared Infrastructure
-- **Shared Archive Service:** Consolidate shared resource budgets, archive path-safety rules, and common resource access without weakening independent validation boundaries (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
-- **Common security policies & validation reporting:** Unify archive/XML security policy configuration and structured reporting across modules.
+The next planned development version is **`v1.0.0-beta.6`**, focusing on **shared archive infrastructure**:
+
+- **Shared Archive Service:** Consolidate shared resource budgets, archive path-safety rules, signature validation, and common read/write container abstractions across supported archive-backed formats without weakening the independent validation boundary between document editors and `document_audit`/`epub_audit` (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+- **Common security policies & reporting:** Standardize archive and XML resource-limit policies, container error classification, and diagnostic reporting across modules.
+- **Foundation for future archive formats:** Prepare clean, reusable container boundaries so future archive formats (`CB7`, `CBR`, `FB2.BZ2`, `FB2.XZ`) can be evaluated and integrated cleanly without duplicating archive-safety logic, while preserving the existing EPUB ZIP implementation unless a demonstrated need justifies changing it.
+
+---
+
+## Potential Future Directions (Post-`beta.6`, Not Yet Implemented)
+
+### 1. Shared Preview & Change Plans
 - **Shared document preview & consistent cross-module change plans:** Align Batch Edit, Normalization, Content Cleanup, and future repair/appearance proposals under a shared reviewable plan and preview model.
 
 ### 2. Extended Archive Formats
 - **Comic archive expansion:** Investigate safe reading/writing for `CB7` (7z), reading and lossless conversion for `CBR` (RAR), and lossless comic archive conversion (`CBR` → `CBZ`/`CBT`).
 - **Additional FictionBook wrappers:** Evaluate `FB2.BZ2` and `FB2.XZ` support and pluggable archive backends where permissive, safe dependencies exist.
-- Preserve the existing EPUB ZIP implementation unless a demonstrated need justifies changing it.
 
 ### 3. Preview and Appearance
 - **Document Preview Engine:** Rich offline preview with chapter navigation, comic page preview, PDF preview, and Book Card Preview.

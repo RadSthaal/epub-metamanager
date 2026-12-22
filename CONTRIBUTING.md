@@ -25,6 +25,15 @@ Run from source:
 python main.py
 ```
 
+## Commit Messages & Public Presentation
+
+Keep commit messages, pull requests, release notes, source comments, and public documentation professional and user-oriented:
+
+- Use concise, descriptive [Conventional Commits](https://www.conventionalcommits.org/) style messages (for example: `fix: preserve EPUB creator identities and refinements`, `feat: add native document validation`, `refactor: consolidate document transaction handling`, `test: strengthen metadata preservation coverage`, `docs: prepare beta.5 release notes`).
+- Describe actual technical changes rather than internal development workflows, agent conversations, or internal tracking identifiers.
+- Never include private test files, private corpus details, personal paths, or internal verification logs in tracked files or public documentation.
+- Preserve legally required attribution, third-party license notices, provenance details, and accurate security disclosures and known limitations.
+
 ## Pull Request Guidelines
 
 1. Work on a feature or bugfix branch from `main`.
