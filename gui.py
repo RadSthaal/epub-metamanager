@@ -4310,10 +4310,10 @@ class App(tk.Tk):
 
         mode_var = tk.StringVar(value=self.cred_store.mode)
         mode_specs = [
-            ('plaintext', '🛡', '#d93025', 'Low Security — Plaintext (stored locally without encryption)'),
-            ('pin', '🛡', '#e67e22', 'Medium Security — PIN (4–12 digits, AES-256-GCM + Scrypt)'),
-            ('password', '🛡', '#1e8e3e', 'High Security — Password (12+ chars, AES-256-GCM + Scrypt)'),
-            ('session', '🕒', '#5f6368', 'Session Only (kept in memory only, never saved to disk)'),
+            ('plaintext', '●', '#d93025', 'Low Security — Plaintext (stored locally without encryption)'),
+            ('pin', '●', '#e67e22', 'Medium Security — PIN (4–12 digits, AES-256-GCM + Scrypt)'),
+            ('password', '●', '#1e8e3e', 'High Security — Password (12+ chars, AES-256-GCM + Scrypt)'),
+            ('session', '○', '#5f6368', 'Session Only (kept in memory only, never saved to disk)'),
         ]
         for val, icon, color, text in mode_specs:
             mr = ttk.Frame(sec_f)
@@ -4723,10 +4723,10 @@ class App(tk.Tk):
         sf.pack(fill='x', padx=12, pady=4)
         wmode = tk.StringVar(value=self.cred_store.mode if self.cred_store.mode in ('session', 'plaintext', 'pin', 'password') else 'session')
         wsec1, wsec2 = tk.StringVar(), tk.StringVar()
-        for val, lbl in (('session', '🕒 Session Only (recommended default — memory only)'),
-                         ('plaintext', '🛡 Low Security — Plaintext (unencrypted local file)'),
-                         ('pin', '🛡 Medium Security — PIN (4–12 digits, encrypted)'),
-                         ('password', '🛡 High Security — Password (12+ chars, encrypted)')):
+        for val, lbl in (('session', 'Session Only (recommended default — memory only)'),
+                         ('plaintext', 'Low Security — Plaintext (unencrypted local file)'),
+                         ('pin', 'Medium Security — PIN (4–12 digits, encrypted)'),
+                         ('password', 'High Security — Password (12+ chars, encrypted)')):
             ttk.Radiobutton(sf, text=lbl, value=val, variable=wmode, command=lambda: draw_wsec()).pack(anchor='w', padx=8)
         ws_box = ttk.Frame(sf); ws_box.pack(fill='x', padx=14, pady=4)
 
