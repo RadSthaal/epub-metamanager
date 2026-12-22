@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ import pytest
 import documents as d
 import epub_metadata as em
 from tests.native_audit.books import write_fb
-from tests.test_integrity_contract import build_synthetic_fixtures
+from tests.test_integrity_contract import OPF, build_synthetic_fixtures, rewrite
 from tools import corpus_audit_runner as cr
 from tools import epubcheck_compat_runner as ec
 
@@ -185,3 +186,193 @@ def test_s09_cover_pixel_verifier_checks_intended_png_and_jpeg_cover():
     Image.new("RGB", (180, 270), (220, 20, 20)).save(bad, format="PNG")
     ok_bad, _ = ec.verify_synthetic_cover_bytes(bad.getvalue())
     assert ok_bad is False
+
+
+# ---------------------------------------------------------------------------
+# RC3 S03: Strict EPUBCheck JSON validation (runner & application UI)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "payload,rc",
+    [
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"severity": "ERROR", "message": "no id"}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"ID": "RSC-005", "severity": "BOGUS", "message": "bad sev"}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"ID": "RSC-005", "severity": "ERROR", "message": ""}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"ID": "RSC-005", "severity": "ERROR", "message": "x", "locations": "bad"}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"ID": "RSC-005", "severity": "ERROR", "message": "x", "locations": [{"line": "bad"}]}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"ID": "RSC-005", "severity": "ERROR", "message": "x", "additionalLocations": -2}]}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": [{"ID": "RSC-005", "severity": "ERROR", "message": "err"}]}, 0),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": []}, 1),
+        ({"checker": {"checkerVersion": "5.4.0"}, "messages": []}, 2),
+    ],
+)
+def test_rc3_s03_rejects_malformed_or_inconsistent_epubcheck_reports_in_runner_and_ui(tmp_path, payload, rc):
+    import dialogs
+    import native_validation as nv
+    from types import SimpleNamespace
+
+    out = tmp_path / "report.json"
+    out.write_text(json.dumps(payload), encoding="utf-8")
+    with patch.object(ec.subprocess, "run", return_value=SimpleNamespace(returncode=rc, stdout="", stderr="")):
+        r = ec.run_epubcheck_json(tmp_path / "jar", tmp_path / "book.epub", out, 10)
+    assert not r["ok"], r
+
+    p = build_synthetic_fixtures(tmp_path)[1]
+    jar = tmp_path / "epubcheck.jar"
+    jar.touch()
+
+    class _FakeProc:
+        returncode = rc
+        def __init__(self, cmd, **kw):
+            Path(cmd[cmd.index("--json") + 1]).write_text(json.dumps(payload), encoding="utf-8")
+        def poll(self):
+            return rc
+
+    with patch.object(dialogs.subprocess, "Popen", _FakeProc), patch.object(dialogs, "detect_java_executable", return_value="java"):
+        rep = nv.validate_documents([p], engine="epubcheck", epubcheck_jar=str(jar))
+    assert rep.outcomes[0].status == "validator_error"
+    assert not rep.outcomes[0].complete
+
+
+def test_rc3_s03_accepts_valid_report_without_optional_locations_and_real_epubcheck_positive_control(tmp_path):
+    import dialogs
+    import native_validation as nv
+    from types import SimpleNamespace
+
+    # Valid warning without optional locations array is accepted
+    valid_payload = {
+        "checker": {"checkerVersion": "5.4.0"},
+        "publication": {"ePubVersion": "3.0"},
+        "messages": [
+            {"ID": "OPF-003", "severity": "WARNING", "message": "Item exists in archive but not in OPF"},
+            {"ID": "ACC-001", "severity": "INFO", "message": "Advisory note", "locations": []},
+        ],
+    }
+    out = tmp_path / "valid.json"
+    out.write_text(json.dumps(valid_payload), encoding="utf-8")
+    with patch.object(ec.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+        r = ec.run_epubcheck_json(tmp_path / "jar", tmp_path / "book.epub", out, 10)
+    assert r["ok"] is True
+    assert r["counts"]["WARNING"] == 1
+    assert r["counts"]["INFO"] == 1
+
+    # Positive control with real EPUBCheck v5.4.0 when configured
+    jar_env = os.environ.get("EPUBCHECK_JAR", "").strip()
+    if jar_env and Path(jar_env).is_file():
+        p = build_synthetic_fixtures(tmp_path)[1]
+        rep = nv.validate_documents([p], engine="both", epubcheck_jar=jar_env)
+        assert rep.outcomes[0].status in ("completed", "completed_with_findings")
+        assert rep.outcomes[0].complete is True
+
+
+# ---------------------------------------------------------------------------
+# RC3 S08 & S09: Changed-bytes resume, requested validator failure, idempotence exit, ComicInfo diff
+# ---------------------------------------------------------------------------
+
+def test_rc3_s08_resume_rehashes_actual_input_bytes_and_fails_on_tampered_file(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    entry = {"doc_id": "A", "actual_format": "EPUB2", "local_relative_path": p.name, "sha256": cr.sha256_file(p)}
+    (tmp_path / "manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    cmd = [sys.executable, cr.__file__, "--corpus-dir", str(tmp_path), "--tier", "T4", "--mode", "all", "--output-dir", str(out_dir)]
+    assert subprocess.run(cmd).returncode == 0
+    # Mutate actual input file bytes without changing manifest.json
+    p.write_bytes(b"mutated-input-bytes")
+    assert subprocess.run(cmd + ["--resume"]).returncode != 0
+
+
+def test_rc3_s08_requested_baseline_validator_failure_propagates_to_compat_fail(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    row = {"doc_id": "E1", "actual_format": "EPUB2", "local_relative_path": p.name, "sha256": cr.sha256_file(p)}
+    with patch.object(cr, "run_epubcheck_json", return_value={"ok": False, "counts": {}, "error": "malformed report"}):
+        rec = cr.audit_one_document(
+            row, tmp_path, mode="all", epubcheck_jar=tmp_path / "stub.jar",
+            schemas=cr._SchemaBank(None, None), is_holdout=False, run_epubcheck_on_edit=True,
+        )
+    assert rec["external"]["ok"] is False
+    assert rec["compat"]["post_external_status"] == "validator_error"
+    assert rec["compat"]["post_external_ok"] is False
+    assert rec["compat"]["status"] == "fail"
+
+
+def test_rc3_s09_failed_exercised_idempotence_exits_nonzero(tmp_path):
+    p = build_synthetic_fixtures(tmp_path)[0]
+    rewrite(p, {OPF: lambda s: s.replace(b"Sample Author", b"Sample   Author")})
+    entry = {"doc_id": "A", "actual_format": "EPUB2", "local_relative_path": p.name, "sha256": cr.sha256_file(p)}
+    (tmp_path / "manifest.json").write_text(json.dumps([entry]), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    argv = [cr.__file__, "--corpus-dir", str(tmp_path), "--tier", "T4", "--mode", "all", "--output-dir", str(out_dir)]
+    with patch.object(sys, "argv", argv), patch.object(cr.nm, "apply_approved_proposals", side_effect=RuntimeError("boom")):
+        try:
+            cr.main()
+            code = 0
+        except SystemExit as exc:
+            code = exc.code
+    summary = json.loads((out_dir / "anonymized_corpus_summary.json").read_text(encoding="utf-8"))
+    assert summary["denominators"]["norm_idempotent_exercised"] == 1
+    assert summary["denominators"]["norm_idempotent_ok"] == 0
+    assert code != 0
+
+
+@pytest.mark.parametrize(
+    "side_effect,has_xsd,expect_post_ok,expect_status",
+    [
+        ([(True, []), (True, [])], True, True, "pass"),
+        ([(True, []), (False, ["1: bad element"])], True, False, "fail"),
+        ([(False, ["1: old err"]), (False, ["2: old err"])], True, True, "pass"),
+        ([(False, ["1: old err"]), (False, ["1: old err", "2: new err"])], True, False, "fail"),
+        ([(False, ["1: old err"]), (False, ["1: different new err"])], True, False, "fail"),
+        ([], False, None, "pass"),
+        ([RuntimeError("xsd crash")], True, False, "fail"),
+    ],
+)
+def test_rc3_s09_comicinfo_schema_regression_matrix(tmp_path, side_effect, has_xsd, expect_post_ok, expect_status):
+    from tests.native_audit.comics import write_comic, png, INFO
+
+    p = tmp_path / "sample.cbz"
+    write_comic(p, "cbz", [("ComicInfo.xml", INFO), ("1.png", png())])
+    schemas = cr._SchemaBank(None, None)
+    if has_xsd:
+        schemas.comic_xsd = tmp_path / "dummy.xsd"
+    row = {"doc_id": "C1", "actual_format": "CBZ", "local_relative_path": p.name, "sha256": cr.sha256_file(p)}
+    if has_xsd:
+        with patch.object(schemas, "validate_comic", side_effect=side_effect):
+            rec = cr.audit_one_document(
+                row, tmp_path, mode="all", epubcheck_jar=None, schemas=schemas, is_holdout=False, run_epubcheck_on_edit=True
+            )
+    else:
+        rec = cr.audit_one_document(
+            row, tmp_path, mode="all", epubcheck_jar=None, schemas=schemas, is_holdout=False, run_epubcheck_on_edit=True
+        )
+    assert rec["compat"]["post_external_ok"] is expect_post_ok, rec["compat"]
+    assert rec["compat"]["status"] == expect_status, rec["compat"]
+
+
+# ---------------------------------------------------------------------------
+# RC3 Provenance: Deterministic cross-platform canonical vs raw source identity
+# ---------------------------------------------------------------------------
+
+def test_rc3_source_identity_canonical_matches_across_crlf_and_lf_while_raw_differs(tmp_path):
+    from tools.source_identity import compute_source_identity
+
+    t_lf = tmp_path / "lf"
+    t_crlf = tmp_path / "crlf"
+    for root, nl in ((t_lf, b"\n"), (t_crlf, b"\r\n")):
+        (root / "sub").mkdir(parents=True)
+        (root / "app.py").write_bytes(b"a = 1" + nl + b"b = 2" + nl)
+        (root / "sub" / "mod.py").write_bytes(b"def f():" + nl + b"    return 42" + nl)
+        (root / "README.md").write_bytes(b"# Title" + nl + b"Line" + nl)
+        (root / "icon.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02")
+        # Excluded artifacts must not affect digests
+        (root / "settings.json").write_text("{}", encoding="utf-8")
+        (root / "temp.zip").write_bytes(b"PK\x03\x04")
+
+    id_lf = compute_source_identity(t_lf)
+    id_crlf = compute_source_identity(t_crlf)
+    assert id_lf["canonical_source_digest"] == id_crlf["canonical_source_digest"]
+    assert id_lf["canonical_python_digest"] == id_crlf["canonical_python_digest"]
+    assert id_lf["raw_tree_digest"] != id_crlf["raw_tree_digest"]
+    assert id_lf["raw_python_digest"] != id_crlf["raw_python_digest"]
+    assert [f["path"] for f in id_lf["files"]] == ["README.md", "app.py", "icon.bin", "sub/mod.py"]
+    assert id_lf["file_count"] == 4 and id_lf["python_file_count"] == 2

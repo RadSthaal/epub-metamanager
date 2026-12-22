@@ -481,6 +481,10 @@ def audit_one_document(
                         rec["external"] = {"validator": "ComicInfo.xsd", "ok": True, "status": "not_applicable", "present": False, "valid": None}
                     else:
                         ok, errs = schemas.validate_comic(ci_b)
+                        norm_ci_errs = [
+                            (e.split(":", 1)[1].strip() if ":" in e and e.split(":", 1)[0].strip().isdigit() else str(e).strip())
+                            for e in errs
+                        ]
                         rec["external"] = {
                             "validator": "ComicInfo.xsd",
                             "ok": True,
@@ -489,6 +493,7 @@ def audit_one_document(
                             "valid": ok,
                             "error_count": len(errs),
                             "sample_errors": errs[:10],
+                            "error_msgs": norm_ci_errs,
                         }
                 except Exception as exc:
                     rec["external"] = {"validator": "ComicInfo.xsd", "ok": False, "status": "error", "valid": None, "error": str(exc)}
@@ -565,6 +570,7 @@ def audit_one_document(
 
                 idempotent_exercised = False
                 idempotent_ok: bool | None = None
+                idempotent_error = ""
                 applied_proposals_count = 0
                 if safe_pick and not p_std.error:
                     idempotent_exercised = True
@@ -576,12 +582,17 @@ def audit_one_document(
                         p_again = nm.analyze_book(b_clone, em.DEFAULTS, profile_name="standard")
                         still_low = [pr for pr in p_again.proposals if pr.risk == "low" and pr.field in {x.field for x in p_clone.proposals if x.id in safe_pick}]
                         idempotent_ok = len(still_low) == 0
-                    except Exception:
+                        if not idempotent_ok:
+                            idempotent_error = f"Normalization not idempotent: {len(still_low)} low-risk proposal(s) remained"
+                            rec["issues"].append(idempotent_error)
+                    except Exception as exc:
                         idempotent_ok = False
+                        idempotent_error = f"Normalization apply/idempotence error: {type(exc).__name__}: {exc}"
+                        rec["issues"].append(idempotent_error)
 
                 rec["normalize"] = {
                     "status": "error" if p_adv.error else "analyzed",
-                    "error": p_adv.error,
+                    "error": p_adv.error or idempotent_error,
                     "std_proposals": len(p_std.proposals),
                     "adv_proposals": len(p_adv.proposals),
                     "adv_findings": len(p_adv.findings),
@@ -594,6 +605,7 @@ def audit_one_document(
                     "rule_counts": dict(collections.Counter(pr.rule_id for pr in p_adv.proposals)),
                     "idempotent_exercised": idempotent_exercised,
                     "idempotent_ok": idempotent_ok,
+                    "idempotent_error": idempotent_error,
                 }
 
             # Compatibility write/round-trip/resource/backup audit
@@ -712,20 +724,30 @@ def audit_one_document(
                         if not bins_ok:
                             rec["issues"].append("FB2 unrelated <binary> resources changed after metadata edit")
 
-                    # Post-edit external validation (never default True when validator is unavailable)
+                    # Post-edit external validation (never downgrade requested validator failure to unavailable)
                     if fmt in ("EPUB2", "EPUB3"):
                         if not run_epubcheck_on_edit:
                             compat["post_external_status"] = "skipped"
                             compat["post_external_ok"] = None
-                        elif epubcheck_jar is None or not (pre_ec and pre_ec.get("ok")):
+                        elif epubcheck_jar is None:
                             compat["post_external_status"] = "unavailable"
                             compat["post_external_ok"] = None
+                        elif pre_ec is not None and not pre_ec.get("ok"):
+                            compat["post_external_status"] = "validator_error"
+                            compat["post_external_ok"] = False
+                            rec["issues"].append(f"Baseline EPUBCheck error: {pre_ec.get('error')}")
                         else:
                             post_ec = run_epubcheck_json(epubcheck_jar, work, Path(td) / "post.json", timeout)
                             if not post_ec.get("ok"):
                                 compat["post_external_status"] = "validator_error"
                                 compat["post_external_ok"] = False
                                 rec["issues"].append(f"Post-edit EPUBCheck error: {post_ec.get('error')}")
+                            elif pre_ec is None:
+                                # compat-only mode without baseline: execute post-edit validator cleanly
+                                compat["post_external_status"] = "executed"
+                                compat["post_external_ok"] = (
+                                    post_ec["counts"].get("FATAL", 0) == 0 and post_ec["counts"].get("ERROR", 0) == 0
+                                )
                             else:
                                 regs = diff_epubcheck_regressions(pre_ec, post_ec)
                                 compat["new_epubcheck_regressions"] = len(regs)
@@ -737,39 +759,77 @@ def audit_one_document(
                         if schemas.comic_xsd is None:
                             compat["post_external_status"] = "unavailable"
                             compat["post_external_ok"] = None
+                        elif rec["external"].get("status") == "error":
+                            compat["post_external_status"] = "validator_error"
+                            compat["post_external_ok"] = False
+                            rec["issues"].append(f"Baseline ComicInfo XSD validator error: {rec['external'].get('error')}")
                         else:
                             ci_after = _extract_comicinfo_xml(work, fmt)
                             if ci_after is None:
                                 compat["post_external_status"] = "not_applicable"
                                 compat["post_external_ok"] = None
                             else:
-                                ok_ci, errs_ci = schemas.validate_comic(ci_after)
-                                compat["post_external_status"] = "executed"
-                                if ok_ci or rec["external"].get("valid") is False:
-                                    compat["post_external_ok"] = bool(ok_ci) if rec["external"].get("valid") is not False else True
-                                else:
+                                try:
+                                    ok_ci, errs_ci = schemas.validate_comic(ci_after)
+                                except Exception as vexc:
+                                    compat["post_external_status"] = "validator_error"
                                     compat["post_external_ok"] = False
-                                    rec["issues"].append(f"Post-edit ComicInfo XSD errors: {errs_ci[:3]}")
+                                    rec["issues"].append(f"Post-edit ComicInfo XSD validator error: {vexc}")
+                                else:
+                                    compat["post_external_status"] = "executed"
+                                    if ok_ci:
+                                        compat["post_external_ok"] = True
+                                    elif rec["external"].get("valid") is True or rec["external"].get("present") is False:
+                                        compat["post_external_ok"] = False
+                                        rec["issues"].append(f"Post-edit ComicInfo XSD errors: {errs_ci[:3]}")
+                                    elif rec["external"].get("valid") is False:
+                                        # Compare diagnostic identities and multiplicities against already-invalid baseline
+                                        pre_msgs = collections.Counter(rec["external"].get("error_msgs") or [])
+                                        post_norm = [
+                                            (e.split(":", 1)[1].strip() if ":" in e and e.split(":", 1)[0].strip().isdigit() else str(e).strip())
+                                            for e in errs_ci
+                                        ]
+                                        post_msgs = collections.Counter(post_norm)
+                                        new_errs = [m for m, cnt in post_msgs.items() if cnt > pre_msgs.get(m, 0)]
+                                        compat["post_external_ok"] = (len(new_errs) == 0)
+                                        if new_errs:
+                                            rec["issues"].append(f"New ComicInfo XSD regressions: {new_errs[:3]}")
+                                    else:
+                                        compat["post_external_ok"] = False
+                                        rec["issues"].append(f"Post-edit ComicInfo XSD errors (no baseline verdict): {errs_ci[:3]}")
                     elif fmt in ("FB2", "FB2.ZIP", "FBZ", "FB2.GZ"):
                         if schemas.fb2_xsd is None:
                             compat["post_external_status"] = "unavailable"
                             compat["post_external_ok"] = None
+                        elif rec["external"].get("status") == "error":
+                            compat["post_external_status"] = "validator_error"
+                            compat["post_external_ok"] = False
+                            rec["issues"].append(f"Baseline FB2 XSD validator error: {rec['external'].get('error')}")
                         else:
-                            ok_fb, errs_fb = schemas.validate_fb2(_extract_fb2_xml(work, fmt))
-                            compat["post_external_status"] = "executed"
-                            if ok_fb:
-                                compat["post_external_ok"] = True
-                            elif rec["external"].get("valid") is True:
+                            try:
+                                ok_fb, errs_fb = schemas.validate_fb2(_extract_fb2_xml(work, fmt))
+                            except Exception as vexc:
+                                compat["post_external_status"] = "validator_error"
                                 compat["post_external_ok"] = False
-                                rec["issues"].append(f"Post-edit FB2 XSD errors: {errs_fb[:3]}")
+                                rec["issues"].append(f"Post-edit FB2 XSD validator error: {vexc}")
                             else:
-                                # Pre-existing invalid FB2: check for newly introduced XSD error signatures
-                                pre_msgs = collections.Counter(rec["external"].get("error_msgs") or [])
-                                post_msgs = collections.Counter(e.split(":", 1)[1] if ":" in e else e for e in errs_fb)
-                                new_errs = [m for m, cnt in post_msgs.items() if cnt > pre_msgs.get(m, 0)]
-                                compat["post_external_ok"] = (len(new_errs) == 0)
-                                if new_errs:
-                                    rec["issues"].append(f"New FB2 XSD regressions: {new_errs[:3]}")
+                                compat["post_external_status"] = "executed"
+                                if ok_fb:
+                                    compat["post_external_ok"] = True
+                                elif rec["external"].get("valid") is True:
+                                    compat["post_external_ok"] = False
+                                    rec["issues"].append(f"Post-edit FB2 XSD errors: {errs_fb[:3]}")
+                                elif rec["external"].get("valid") is False:
+                                    # Pre-existing invalid FB2: check for newly introduced XSD error signatures
+                                    pre_msgs = collections.Counter(rec["external"].get("error_msgs") or [])
+                                    post_msgs = collections.Counter(e.split(":", 1)[1] if ":" in e else e for e in errs_fb)
+                                    new_errs = [m for m, cnt in post_msgs.items() if cnt > pre_msgs.get(m, 0)]
+                                    compat["post_external_ok"] = (len(new_errs) == 0)
+                                    if new_errs:
+                                        rec["issues"].append(f"New FB2 XSD regressions: {new_errs[:3]}")
+                                else:
+                                    compat["post_external_ok"] = False
+                                    rec["issues"].append(f"Post-edit FB2 XSD errors (no baseline verdict): {errs_fb[:3]}")
 
                     # Backup restoration byte-for-byte — ANY restore exception is a HARD FAIL, never safely_refused!
                     baks = em.list_backups(work)
@@ -1160,9 +1220,10 @@ def main():
         "dependencies": dep_versions,
     }
 
-    all_rows = load_catalog_rows(args.corpus_dir.resolve())
+    corpus_root = args.corpus_dir.resolve()
+    all_rows = load_catalog_rows(corpus_root)
     selected, holdout_works = select_tier_rows(all_rows, args.tier, fmt_filter=args.format)
-    selected_sha_by_id = {str(r["doc_id"]): str(r.get("sha256") or "") for r in selected}
+    selected_by_id = {str(r["doc_id"]): r for r in selected}
 
     done_map: dict[str, dict[str, Any]] = {}
     if args.resume and jsonl_path.is_file():
@@ -1180,7 +1241,21 @@ def main():
             try:
                 obj = json.loads(line)
                 did = str(obj["doc_id"])
-                if selected_sha_by_id.get(did) and obj.get("expected_sha256") != selected_sha_by_id[did]:
+                row = selected_by_id.get(did)
+                if row is None:
+                    continue
+                expected_sha = str(row.get("sha256") or "")
+                recorded_sha = str(obj.get("expected_sha256") or "")
+                actual_path = corpus_root / row["local_relative_path"]
+                if not actual_path.is_file():
+                    continue
+                actual_sha = sha256_file(actual_path)
+                # Never trust an unchanged manifest alone: rehash actual file bytes before reusing row
+                if expected_sha and actual_sha != expected_sha:
+                    continue
+                if recorded_sha and actual_sha != recorded_sha:
+                    continue
+                if not obj.get("orig_sha_before_ok") or not obj.get("orig_sha_after_ok"):
                     continue
                 done_map[did] = obj
             except Exception:
@@ -1256,6 +1331,7 @@ def main():
         or t["orig_sha_before_ok"] < t["documents"]
         or t["orig_sha_after_ok"] < t["documents"]
         or t["norm_status"].get("error", 0) > 0
+        or d["norm_idempotent_ok"] < d["norm_idempotent_exercised"]
     )
     if failed_mandatory:
         raise SystemExit(1)

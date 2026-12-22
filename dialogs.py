@@ -1444,23 +1444,54 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
             return {'ok': False, 'passed': False, 'error': f'Could not parse EPUBCheck JSON output: {e}', 'counts': {}, 'diagnostics': []}
         if not isinstance(data, dict) or not isinstance(data.get('checker'), dict) or not isinstance(data.get('messages'), list):
             return {'ok': False, 'passed': False, 'error': 'EPUBCheck JSON report is missing required "checker" or "messages" structure.', 'counts': {}, 'diagnostics': []}
+        pub = data.get('publication')
+        if pub is not None and not isinstance(pub, dict):
+            return {'ok': False, 'passed': False, 'error': 'EPUBCheck JSON report has invalid "publication" field.', 'counts': {}, 'diagnostics': []}
 
+    valid_severities = {'FATAL', 'ERROR', 'WARNING', 'INFO', 'USAGE'}
     counts = {'FATAL': 0, 'ERROR': 0, 'WARNING': 0, 'INFO': 0, 'USAGE': 0}
     diags = []
-    for msg in data.get('messages', []):
-        sev = str(msg.get('severity', '')).upper() or 'INFO'
-        mid = str(msg.get('ID', 'UNKNOWN'))
-        text = str(msg.get('message', '') or '')
-        locs = msg.get('locations') or []
-        n_add = int(msg.get('additionalLocations', 0) or 0)
+    for idx, msg in enumerate(data.get('messages', [])):
+        if not isinstance(msg, dict):
+            return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}] is not an object.', 'counts': {}, 'diagnostics': []}
+        raw_sev = msg.get('severity')
+        raw_id = msg.get('ID')
+        raw_text = msg.get('message')
+        if not isinstance(raw_sev, str) or raw_sev.strip().upper() not in valid_severities:
+            return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}] has missing or invalid severity: {raw_sev!r}.', 'counts': {}, 'diagnostics': []}
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}] is missing required diagnostic ID.', 'counts': {}, 'diagnostics': []}
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}] is missing required message text.', 'counts': {}, 'diagnostics': []}
+        sev = raw_sev.strip().upper()
+        mid = raw_id.strip()
+        text = raw_text.strip()
+        raw_locs = msg.get('locations')
+        if raw_locs is not None and not isinstance(raw_locs, list):
+            return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}] has invalid "locations" structure.', 'counts': {}, 'diagnostics': []}
+        locs = raw_locs or []
+        raw_add = msg.get('additionalLocations', 0)
+        if raw_add is None:
+            raw_add = 0
+        if isinstance(raw_add, bool) or not isinstance(raw_add, int) or raw_add < 0:
+            return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}] has invalid "additionalLocations": {raw_add!r}.', 'counts': {}, 'diagnostics': []}
+        n_add = raw_add
         n_occ = max(1, len(locs) + n_add)
-        if sev in counts:
-            counts[sev] += n_occ
+        counts[sev] += n_occ
         if locs:
-            for loc in locs:
-                path_s = str(loc.get('path', '') or '')
+            for lidx, loc in enumerate(locs):
+                if not isinstance(loc, dict):
+                    return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}].locations[{lidx}] is not an object.', 'counts': {}, 'diagnostics': []}
+                raw_path = loc.get('path')
+                if raw_path is not None and not isinstance(raw_path, str):
+                    return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}].locations[{lidx}].path is invalid.', 'counts': {}, 'diagnostics': []}
                 line = loc.get('line', -1)
                 col = loc.get('column', -1)
+                if line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < -1):
+                    return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}].locations[{lidx}].line is invalid.', 'counts': {}, 'diagnostics': []}
+                if col is not None and (isinstance(col, bool) or not isinstance(col, int) or col < -1):
+                    return {'ok': False, 'passed': False, 'error': f'EPUBCheck JSON messages[{idx}].locations[{lidx}].column is invalid.', 'counts': {}, 'diagnostics': []}
+                path_s = raw_path or ''
                 line_i = line if isinstance(line, int) and line > 0 else None
                 col_i = col if isinstance(col, int) and col > 0 else None
                 loc_str = path_s
@@ -1495,6 +1526,13 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
                 'column': None,
                 'message': text,
             })
+
+    if proc.returncode not in (0, 1):
+        return {'ok': False, 'passed': False, 'error': f'EPUBCheck exited with unexpected code {proc.returncode}.', 'returncode': proc.returncode, 'counts': {}, 'diagnostics': []}
+    if proc.returncode == 0 and (counts['FATAL'] + counts['ERROR'] > 0):
+        return {'ok': False, 'passed': False, 'error': 'EPUBCheck exited 0 while reporting FATAL/ERROR diagnostics (inconsistent report).', 'returncode': proc.returncode, 'counts': {}, 'diagnostics': []}
+    if proc.returncode == 1 and (counts['FATAL'] + counts['ERROR'] + counts['WARNING'] == 0):
+        return {'ok': False, 'passed': False, 'error': 'EPUBCheck exited 1 without reporting any FATAL, ERROR, or WARNING diagnostics (inconsistent report).', 'returncode': proc.returncode, 'counts': {}, 'diagnostics': []}
 
     checker = data.get('checker') or {}
     pub = data.get('publication') or {}

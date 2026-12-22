@@ -123,22 +123,9 @@ def detect_tool_versions(jar: Path) -> dict[str, str]:
 
 
 def effective_source_tree_digest(repo_root: Path = REPO_ROOT) -> str:
-    """Compute a deterministic SHA-256 digest over all application and QA Python source files."""
-    h = hashlib.sha256()
-    skip_dirs = {".git", ".venv", "__pycache__", "build", "dist", "release", ".dev_tmp", ".epubcheck_reports", ".pytest_cache"}
-    files: list[Path] = []
-    for root, dirs, filenames in os.walk(repo_root):
-        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
-        for fn in sorted(filenames):
-            if fn.endswith(".py"):
-                files.append(Path(root) / fn)
-    for p in sorted(files):
-        rel = p.relative_to(repo_root).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\x00")
-        h.update(p.read_bytes())
-        h.update(b"\x00")
-    return h.hexdigest()
+    """Compute a deterministic cross-platform canonical SHA-256 digest over Python source files."""
+    from tools.source_identity import compute_source_identity
+    return compute_source_identity(repo_root, include_files=False)["canonical_python_digest"]
 
 
 def verify_synthetic_cover_bytes(cov_bytes: bytes | None) -> tuple[bool, str]:
@@ -203,6 +190,7 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
         not isinstance(data, dict)
         or not isinstance(data.get("checker"), dict)
         or not isinstance(data.get("messages"), list)
+        or (data.get("publication") is not None and not isinstance(data.get("publication"), dict))
     ):
         return {
             "ok": False,
@@ -214,27 +202,60 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
             "messages": [],
             "id_counts": {},
         }
+
+    def _invalid(reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": f"{reason} (rc={cp.returncode})",
+            "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
+            "messages": [],
+            "id_counts": {},
+        }
+
+    valid_severities = {"FATAL", "ERROR", "WARNING", "INFO", "USAGE"}
     counts = {"FATAL": 0, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0}
     id_counts: dict[str, int] = collections.Counter()
     detail_counts: dict[str, int] = collections.Counter()
     messages = []
-    for msg in data.get("messages", []):
+    for idx, msg in enumerate(data.get("messages", [])):
         if not isinstance(msg, dict):
-            return {
-                "ok": False,
-                "error": f"EPUBCheck JSON messages entry is not an object (rc={cp.returncode})",
-                "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
-                "messages": [],
-                "id_counts": {},
-            }
-        sev = str(msg.get("severity", "")).upper()
-        mid = str(msg.get("ID", "UNKNOWN"))
-        text = str(msg.get("message", "") or "")
-        n_additional = int(msg.get("additionalLocations", 0) or 0)
-        locs = msg.get("locations") or []
+            return _invalid(f"EPUBCheck JSON messages[{idx}] is not an object")
+        raw_sev = msg.get("severity")
+        raw_id = msg.get("ID")
+        raw_text = msg.get("message")
+        if not isinstance(raw_sev, str) or raw_sev.strip().upper() not in valid_severities:
+            return _invalid(f"EPUBCheck JSON messages[{idx}] has missing or invalid severity: {raw_sev!r}")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return _invalid(f"EPUBCheck JSON messages[{idx}] is missing required diagnostic ID")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return _invalid(f"EPUBCheck JSON messages[{idx}] is missing required message text")
+        sev = raw_sev.strip().upper()
+        mid = raw_id.strip()
+        text = raw_text.strip()
+        raw_add = msg.get("additionalLocations", 0)
+        if raw_add is None:
+            raw_add = 0
+        if isinstance(raw_add, bool) or not isinstance(raw_add, int) or raw_add < 0:
+            return _invalid(f"EPUBCheck JSON messages[{idx}] has invalid additionalLocations: {raw_add!r}")
+        n_additional = raw_add
+        raw_locs = msg.get("locations")
+        if raw_locs is not None and not isinstance(raw_locs, list):
+            return _invalid(f"EPUBCheck JSON messages[{idx}] has invalid locations structure")
+        locs = raw_locs or []
+        for lidx, loc in enumerate(locs):
+            if not isinstance(loc, dict):
+                return _invalid(f"EPUBCheck JSON messages[{idx}].locations[{lidx}] is not an object")
+            rp = loc.get("path")
+            if rp is not None and not isinstance(rp, str):
+                return _invalid(f"EPUBCheck JSON messages[{idx}].locations[{lidx}].path is invalid")
+            ln = loc.get("line", -1)
+            cl = loc.get("column", -1)
+            if ln is not None and (isinstance(ln, bool) or not isinstance(ln, int) or ln < -1):
+                return _invalid(f"EPUBCheck JSON messages[{idx}].locations[{lidx}].line is invalid")
+            if cl is not None and (isinstance(cl, bool) or not isinstance(cl, int) or cl < -1):
+                return _invalid(f"EPUBCheck JSON messages[{idx}].locations[{lidx}].column is invalid")
         n_occ = max(1, len(locs) + n_additional)
-        if sev in counts:
-            counts[sev] += n_occ
+        counts[sev] += n_occ
         if sev in ("FATAL", "ERROR", "WARNING"):
             id_counts[f"{sev}:{mid}"] += n_occ
             if locs:
@@ -252,14 +273,12 @@ def run_epubcheck_json(jar: Path, epub_path: Path, json_out: Path, timeout: int)
                 "occurrences": n_occ,
                 "resources": sorted({str(loc.get("path", "") or "") for loc in locs if loc.get("path")}),
             })
-    if cp.returncode not in (0, 1) and (counts["FATAL"] + counts["ERROR"] == 0):
-        return {
-            "ok": False,
-            "error": f"EPUBCheck exited with unexpected code {cp.returncode} and zero errors",
-            "counts": {"FATAL": 1, "ERROR": 0, "WARNING": 0, "INFO": 0, "USAGE": 0},
-            "messages": [],
-            "id_counts": {},
-        }
+    if cp.returncode not in (0, 1):
+        return _invalid(f"EPUBCheck exited with unexpected code {cp.returncode}")
+    if cp.returncode == 0 and (counts["FATAL"] + counts["ERROR"] > 0):
+        return _invalid("EPUBCheck exited 0 while reporting FATAL/ERROR diagnostics")
+    if cp.returncode == 1 and (counts["FATAL"] + counts["ERROR"] + counts["WARNING"] == 0):
+        return _invalid("EPUBCheck exited 1 without reporting any FATAL, ERROR, or WARNING diagnostics")
     return {
         "ok": True,
         "returncode": cp.returncode,
