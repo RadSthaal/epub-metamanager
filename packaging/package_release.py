@@ -14,7 +14,7 @@ _SECRET_PATTERNS = (
     ('JWT token', re.compile(rb'eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}')),
     ('Google API key', re.compile(rb'AIza[0-9A-Za-z_-]{30,}')),
 )
-FORBIDDEN_SUFFIXES = {'.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt', '.bak', '.tmp', '.log'}
+FORBIDDEN_SUFFIXES = {'.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt', '.cb7', '.cbr', '.bak', '.tmp', '.log'}
 FORBIDDEN_DIRS = {'.venv', '.dev_tmp', '.dev_cache', '.test_config', '.test_data', 'tests', '__pycache__', '.git'}
 REQUIRED_ROOT_DOCS = ('LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md')
 REQUIRED_LICENSE_NOTICES = (
@@ -44,7 +44,7 @@ Portable Mode:
   or launch with "--portable". Settings, genres and any saved credentials use a local "data/" folder. The response cache stays in RAM.
 
 Notes:
-  - Supports EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT metadata editing.
+  - Supports EPUB 2/3, PDF, FB2/ZIP/FBZ/GZ/BZ2/XZ, CBZ, CBT, CB7 (read-only), and CBR (read-only).
   - Works completely offline; no account or API key is required.
   - Optional online providers (Hardcover, Open Library, Google Books) can be configured under Settings -> Providers.
   - Backups (.bak) are enabled by default before overwriting any file, and can be restored under Tools -> Restore Backup.
@@ -61,7 +61,7 @@ def check_release_entry(rel_path):
     if (
         name in FORBIDDEN_NAMES
         or Path(name).suffix.lower() in FORBIDDEN_SUFFIXES
-        or name.endswith(('.fb2.zip', '.fb2.gz'))
+        or name.endswith(('.fb2.zip', '.fb2.gz', '.fb2.bz2', '.fb2.xz'))
     ):
         raise ValueError(f'Forbidden file in release archive: {rel_path}')
     if '.bak' in name:

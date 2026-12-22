@@ -2,14 +2,15 @@
 
 **EPUB MetaManager** uses a capability-driven document adapter architecture (`documents.py`) that separates metadata serialization from archive/compression container handling.
 
-## Currently Supported Formats (`v1.0.0-beta.5`)
+## Currently Supported Formats (`integration/v1.0` — Milestone 1)
 
 | Format | Container & Metadata Standard | Library & License | Cover Support | Notes & Safety Guarantees |
 |---|---|---|---|---|
 | **EPUB 2 / 3** | ZIP + OPF XML (Dublin Core + OPF3 refinements + Calibre meta) | `zipfile` + `lxml` (BSD-3-Clause) | Preview, Replace, Online Cover Browser | DRM/encrypted archives refused; unmodified entries preserved byte-for-byte; `mimetype` stored first uncompressed. |
 | **PDF** | PDF Document Info + XMP XML | `pypdf` (BSD-3-Clause, pure Python) | Disabled (page 1 is document content) | Encrypted PDFs refused; digitally signed PDFs require explicit confirmation; preserves pages, bookmarks, links, annotations, forms, attachments, and unknown XMP namespaces. |
-| **FB2 / FB2.ZIP / FBZ / FB2.GZ** | FictionBook 2.0 XML (`<description><title-info>`, `<publish-info>`), optionally in ZIP or GZIP | `lxml` + stdlib `zipfile` / `gzip` (zero new deps) | Preview, Replace, Online Cover Browser (`<coverpage>` + base64 `<binary>`) | Validates actual file signature; preserves body text, custom XML namespaces, unrelated binaries, and unrelated ZIP entries; refuses ambiguous multi-FB2 archives; blocks XXE and bounded against GZIP decompression bombs. |
-| **CBZ / CBT** | ZIP (`.cbz`) or TAR (`.cbt`, uncompressed or gzip/bzip2/xz) + `ComicInfo.xml` | `lxml` + stdlib `zipfile` / `tarfile` (zero new deps) | Read-only preview (first comic page); replacement disabled | Validates actual ZIP/TAR signatures; preserves all comic page images byte-for-byte, archive ordering, and unrelated entries; creates `ComicInfo.xml` only on explicit save; refuses TAR symlinks, hard links, devices/FIFOs, path traversal, and oversized streams. |
+| **FB2 / FB2.ZIP / FBZ / FB2.GZ / FB2.BZ2 / FB2.XZ** | FictionBook 2.0 XML (`<description><title-info>`, `<publish-info>`), optionally in ZIP, GZIP, BZIP2, or XZ | `lxml` + stdlib `zipfile` / `gzip` / `bz2` / `lzma` (zero new deps) | Preview, Replace, Online Cover Browser (`<coverpage>` + base64 `<binary>`) | Validates actual file signature; preserves body text, custom XML namespaces, unrelated binaries, and unrelated ZIP entries; refuses ambiguous multi-FB2 archives; blocks XXE and enforces bounded decompression via `archive_service.policy`. |
+| **CBZ / CBT** | ZIP (`.cbz`) or TAR (`.cbt`, uncompressed or gzip/bzip2/xz) + `ComicInfo.xml` | `archive_service` + `lxml` + stdlib `zipfile` / `tarfile` | Read-only preview (first comic page); replacement disabled | Validates actual ZIP/TAR signatures; preserves all comic page images byte-for-byte, archive ordering, and unrelated entries; creates `ComicInfo.xml` only on explicit save; refuses symlinks, hard links, devices/FIFOs, sparse entries, path traversal, and NFC/case collisions. Losslessly convertible between CBZ and CBT. |
+| **CB7 / CBR *(read-only)*** | 7-Zip (`.cb7`) or RAR4/RAR5 (`.cbr`) + `ComicInfo.xml` | Optional isolated OS `libarchive` / `bsdtar` (`BSD-2-Clause`, never bundled) | Read-only preview (first comic page); replacement disabled | Read-only metadata/page/cover access and native validation when optional backend is available; refuses encrypted and multi-volume RAR archives; losslessly convertible to editable CBZ or CBT. RAR creation and direct CB7 writing are not supported. |
 
 ---
 

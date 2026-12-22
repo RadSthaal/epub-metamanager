@@ -40,6 +40,7 @@ Zero GPL, AGPL, LGPL, or custom-restricted runtime dependencies are included.
 | **pikepdf** (`requirements-qa.txt`) | 10.18.5 | https://github.com/pikepdf/pikepdf | `MPL-2.0` (bundles `libqpdf` `Apache-2.0`) | Optional isolated QA PDF syntax/metadata validator (QA only, never bundled). |
 | **reportlab** (`requirements-qa.txt`) | 4.4.10 | https://www.reportlab.com/ | `BSD-3-Clause` | Optional isolated QA synthetic PDF fixture generator (QA only, never bundled). |
 | **W3C EPUBCheck** *(external optional CLI)* | 5.4.0 | https://github.com/w3c/epubcheck | `BSD-3-Clause` | External optional user-supplied Java CLI validator; never bundled or downloaded automatically. |
+| **libarchive / bsdtar** *(external optional OS library or CLI)* | OS-provided (e.g., Windows `System32\tar.exe`, Linux `libarchive13`, macOS Homebrew `libarchive`) | https://www.libarchive.org/ | `BSD-2-Clause` | Optional isolated subprocess reader for read-only `.cb7` (7z) and `.cbr` (RAR4/RAR5) archives; never bundled or downloaded automatically. Core editing works without it. |
 
 ## 4. Included Assets & Synthetic Fixtures
 

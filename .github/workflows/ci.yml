@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'integration/**']
   pull_request:
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
       - name: Repository hygiene check (no ebooks, private config, or secrets tracked)
         shell: bash
         run: |
-          BAD="$(git ls-files | grep -iE '(\.(epub|pdf|fb2|fb2\.zip|fbz|fb2\.gz|cbz|cbt|bak|bak[0-9]+)$|(^|/)\.env($|\.)|(^|/)(credentials\.enc|credentials\.json|settings\.json|genres\.json|metadata_cache\.db)$)' || true)"
+          BAD="$(git ls-files | grep -iE '(\.(epub|pdf|fb2|fb2\.zip|fbz|fb2\.gz|fb2\.bz2|fb2\.xz|cbz|cbt|cb7|cbr|bak|bak[0-9]+)$|(^|/)\.env($|\.)|(^|/)(credentials\.enc|credentials\.json|settings\.json|genres\.json|metadata_cache\.db)$)' || true)"
           if [ -n "$BAD" ]; then
             echo "ERROR: Forbidden files tracked in Git:"
             echo "$BAD"

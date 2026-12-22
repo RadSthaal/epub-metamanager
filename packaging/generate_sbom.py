@@ -81,6 +81,7 @@ def generate_sbom(
 
     # 1. Embedded internal packages & bundled schema vocabularies
     embedded = [
+        ("archive_service", app_info.APP_VERSION, "MIT", "embedded-module", "Shared bounded archive reading, security policies & lossless comic conversion"),
         ("epub_audit", document_audit.VERSION, "MIT", "embedded-module", "Native EPUB 2/3 read-only validator"),
         ("document_audit", document_audit.VERSION, "MIT", "embedded-module", "Native FB2/CBZ/CBT read-only validator"),
         ("metadata_normalizer", getattr(metadata_normalizer, "__version__", getattr(metadata_normalizer, "VERSION", "0.2.1")), "MIT", "embedded-module", "Offline metadata normalization & collection analysis"),
