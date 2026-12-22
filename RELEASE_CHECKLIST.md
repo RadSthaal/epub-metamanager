@@ -20,11 +20,11 @@ Verification checklist for **EPUB MetaManager** `v1.0.0-beta.5` — Native Valid
 
 - [x] Native Document Audit (`0.4.1`) integrated directly via Python API (`native_validation.py`, **Tools → Validate Documents…**) with distinct `native.*` / `epubcheck.*` namespaces, cancellation, stale-callback guards, and explicit `unsupported` PDF handling.
 - [x] Metadata Normalizer (`0.2.1`) and Collection Consistency Analysis integrated (`normalization.py`, **Tools → Normalize Metadata…**, **Tools → Collection Consistency Analysis…**) with detached read-only `GenreCatalog` snapshots, staged-only application, undo/redo, and shared `persistence.py`/`mutations.py` transaction safety.
-- [x] Windows 11 x64 (`Python 3.13.17`) full regression suite passes (`399 passed, 0 failed, 2 skipped` with built `v1.0.0-beta.5` EXE, `EPUBCHECK_JAR`, pinned official `FB2_SCHEMA` & `COMIC_SCHEMA`, plus independent `pikepdf`/`reportlab` QA validation).
-- [x] Ubuntu 26.04.1 LTS WSL2 / WSLg verification completed (Xvfb full suite, High-DPI `1024×768 @ 144 DPI` five-dialog audit, WSLg `--gui-smoke-test`, local Linux PyInstaller build + ELF ABI scan + `LICENSES/` check + `test_28_extracted_package`).
-- [x] Full 1,291-document real-world corpus audit (`T4`/`T3`) completed (`895/895` eligible supported passed, `391/391` unsupported refused, `0` failures, `0` new EPUBCheck regressions, `1,291/1,291` SHA-256 unchanged).
-- [x] Private 303-book EPUBCheck `v5.4.0` compatibility audit (`T5`) re-verified (`302/302` passed, `0` new regressions, `303/303` SHA-256 unchanged).
-- [x] `pip-audit` reports `0` known vulnerabilities; `packaging/sbom.cdx.json` regenerated; CodeQL Alert #1 & #2 remediations intact.
+- [x] Windows 11 x64 (`Python 3.13.17`) full regression suite passes (`454 passed, 0 failed, 2 skipped` across `36` modules with rebuilt `v1.0.0-beta.5` EXE, `EPUBCHECK_JAR`, pinned official `FB2_SCHEMA` & `COMIC_SCHEMA`, plus independent `pikepdf`/`reportlab` QA validation).
+- [x] Ubuntu 26.04.1 LTS WSL2 / WSLg verification completed (`450 passed, 0 failed, 6 skipped` under Xvfb, High-DPI `1024×768 @ 144 DPI` main-window and five-dialog audit `36 passed, 1 skipped`, WSLg `--gui-smoke-test`, local Linux PyInstaller build + ELF ABI scan + `LICENSES/` check + `test_28_extracted_package`).
+- [x] Full 1,291-document real-world corpus audit (`T4`, fail-closed exit code `0`) completed (`895/895` eligible supported passed, `571/571` pixel-verified covers, `796/796` post-edit external checks executed, `391/391` unsupported refused, `5` `expected_policy_refusal`s, `0` unexpected failures, `0` new EPUBCheck regressions, `14/14` exercised normalization idempotence + `881` no-op, `1,291/1,291` SHA-256 unchanged).
+- [x] Private 303-book EPUBCheck `v5.4.0` compatibility audit (`T5`, fail-closed exit code `0`) re-verified (`302/302` passed, `604/604` round-trips, `299/299` pixel-verified covers, `0` new regressions, `303/303` SHA-256 unchanged).
+- [x] `pip-audit` reports `0` known vulnerabilities; CycloneDX 1.5 `packaging/sbom.cdx.json` regenerated with SPDX licenses and role separation; CodeQL Alert #1 & #2 remediations intact.
 - [ ] Local branch reviewed, merged/pushed to `origin/main` after explicit owner approval, and all GitHub Actions CI + CodeQL jobs pass on `main`.
 
 ## 4. Official Cross-Platform Packaging & Release (Deferred Pending Approval)

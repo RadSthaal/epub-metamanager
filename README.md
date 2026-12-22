@@ -129,14 +129,14 @@ Standalone portable archives are available on the [GitHub Release page](https://
 
 ## Testing and Verification
 
-- **Automated test suite (`v1.0.0-beta.5` local RC):** **401 tests across 32 test modules** (`pytest -q tests`), combining the `beta.4` transaction/format/GUI suite, the integrated Native Document Audit (`0.4.1`) and Metadata Normalizer (`0.2.1`) suites, and full integration/cross-feature tests:
-  - **Windows 11 x64 (`Python 3.13.17`, with `EPUBCHECK_JAR`, pinned official `FB2_SCHEMA` & `COMIC_SCHEMA`, and built `v1.0.0-beta.5` EXE):** **399 passed, 0 failed, 2 skipped** (`12` subtests passed). Independent `pikepdf`/`reportlab` syntax validation also passed in an isolated QA venv (`requirements-qa.txt`).
-  - **Ubuntu 26.04.1 LTS WSL2 / WSLg (`Python 3.14.4`, `Tk 8.6`):** Full Xvfb suite, High-DPI (`1024×768 @ 144 DPI`) five-dialog accessibility audit, live WSLg `--gui-smoke-test`, and local Linux PyInstaller build + ELF ABI inspection (`libstdc++.so.6` excluded, zero `GLIBCXX`/`CXXABI` versioned symbols) + packaged `test_28_extracted_package`.
-- **Real-world multi-format corpus audit (`1,291` documents across 13 format categories):** Audited read-only originals with disposable write copies (`tools/corpus_audit_runner.py`, `1,291/1,291` original SHA-256 unchanged):
+- **Automated test suite (`v1.0.0-beta.5` local RC):** **456 tests across 36 test modules** (`pytest -q tests`), combining the `beta.4` transaction/format/GUI suite, the integrated Native Document Audit (`0.4.1`) and Metadata Normalizer (`0.2.1`) suites, and full integration, metadata-identity, reliability, QA-runner, and packaging regression suites:
+  - **Windows 11 x64 (`Python 3.13.17`, with `EPUBCHECK_JAR`, pinned official `FB2_SCHEMA` & `COMIC_SCHEMA`, and built `v1.0.0-beta.5` EXE):** **454 passed, 0 failed, 2 skipped** (`12` subtests passed; `453 passed, 3 skipped` in source-only run plus `1 passed` on `test_28_extracted_package` against the rebuilt `v1.0.0-beta.5` executable). Independent `pikepdf`/`reportlab` syntax validation also passed in an isolated QA venv (`requirements-qa.txt`).
+  - **Ubuntu 26.04.1 LTS WSL2 / WSLg (`Python 3.14.4`, `Tk 8.6`):** Full Xvfb suite, High-DPI (`1024×768 @ 144 DPI`) main-window and five-dialog accessibility audit, live WSLg `--gui-smoke-test`, and local Linux PyInstaller build + ELF ABI inspection (`libstdc++.so.6` excluded, zero `GLIBCXX`/`CXXABI` versioned symbols) + packaged `test_28_extracted_package`.
+- **Real-world multi-format corpus audit (`1,291` documents across 13 format categories):** Audited read-only originals with disposable write copies (`tools/corpus_audit_runner.py`, `1,291/1,291` original SHA-256 unchanged, exit code `0`):
   - **391/391** unsupported future formats (`CBR`, `CB7`, `MOBI`, `AZW3`) safely refused.
-  - **895/895** eligible supported documents (`100` EPUB2, `100` EPUB3, `99` unencrypted PDF, `99` valid FB2 × 4 containers, `100` CBZ, `100` CBT) passed individual + combined edits, resource preservation, post-edit validation (`0` new EPUBCheck regressions), and byte-identical backup restoration (`5` unreadable/encrypted originals safely refused at open: `1` encrypted PDF + `1` malformed FB2 without `<title-info>` and its `3` repackaged derivatives).
-  - **895/895** normalization dry-runs passed idempotence (`0` failures), and **Collection Consistency** scanned all `895` opened documents in `691.8 ms`.
-- **Private real-world EPUB compatibility audit (W3C EPUBCheck `v5.4.0`):** Re-verified across all 303 private EPUB files (`302/302` eligible EPUB 2/3 passed, `604/604` round-trips, `299/299` cover replacements, `0` new EPUBCheck regressions, `303/303` original SHA-256 unchanged).
+  - **895/895** eligible supported documents (`100` EPUB2, `100` EPUB3, `99` unencrypted PDF, `99` valid FB2 × 4 containers, `100` CBZ, `100` CBT) passed Pass 1 individual edits, Pass 2 combined edits (including `description`), resource preservation, pixel-verified cover replacement (**571/571**), post-edit external validation (**796/796** executed across EPUBCheck `v5.4.0` + pinned official `FictionBook.xsd` & `ComicInfo.xsd` with `0` new EPUBCheck regressions; `99` PDFs `not_applicable`), and byte-identical backup restoration (`5` unreadable/encrypted originals recorded as `expected_policy_refusal`: `1` encrypted PDF + `1` malformed FB2 without `<title-info>` and its `3` repackaged derivatives; `0` unexpected failures).
+  - **895/895** opened documents analyzed for normalization (`14/14` exercised multi-proposal/single-proposal idempotence runs passed, `881` no-op with zero safe auto-applied proposals); **Collection Consistency** scanned all `895` opened documents in `234.1 ms` (`19` observations, `complete=True`, explicit omitted-member count tracking).
+- **Private real-world EPUB compatibility audit (W3C EPUBCheck `v5.4.0`):** Re-verified across all 303 private EPUB files (`302/302` eligible EPUB 2/3 passed, `604/604` round-trips, `299/299` pixel-verified cover replacements, `302/302` archive hashes and byte-exact backup restorations, `0` new EPUBCheck regressions, `303/303` original SHA-256 unchanged, exit code `0`).
 
 See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix, Native vs. External validator comparisons, and known limitations; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) for system architecture and transaction guarantees; and [ROADMAP.md](ROADMAP.md) for future directions.
 
@@ -212,10 +212,10 @@ Rebuilding platform icons from `icon.png`:
 python packaging/build_icons.py
 ```
 
-Running tests and dependency audit:
+Running tests and dependency audit (reproducible pinned setup):
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt -c requirements-constraints.txt
 pytest -v tests
 pip-audit
 ```
