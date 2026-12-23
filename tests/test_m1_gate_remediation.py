@@ -489,3 +489,45 @@ def test_audit_runner_rejects_reordered_missing_dir_and_stale_checkpoint(tmp_pat
     last = json.loads((out_dir / 'results.jsonl').read_text('utf-8').splitlines()[-1])
     assert last['convert_verified'] is False
     assert last['sha256_before'] == hashlib.sha256(b'corrupted-input').hexdigest()
+
+
+def test_bsdtar_index_preserves_true_archive_order_over_sorted_mtree(tmp_path):
+    """bsdtar --format=mtree sorts lexicographically and may synthesize dirs; -tf restores true order."""
+    src = _make_cbt(tmp_path / 'ord.cbt', [('a.jpg', b'1'), ('B.jpg', b'2')])
+    snap = tx.Snapshot.read(src)
+    caps = arc.ArchiveCapabilities(
+        container_kind='rar5',
+        backend_name='libarchive.bsdtar',
+        backend_version='synthetic',
+        random_access=False,
+        selective_read=True,
+        writable=False,
+        convertible_targets=('cbz', 'cbt'),
+        is_solid=False,
+    )
+    h = object.__new__(backends.LibArchiveHandle)
+    arc.ArchiveHandle.__init__(h, src, snap, 'rar5', caps, arc.DEFAULT_LIMITS, None)
+    h._backend = 'libarchive.bsdtar'
+    h._exe = 'synthetic'
+    h._is_solid = False
+
+    mtree_out = (
+        b'#mtree\n'
+        b'./B.jpg type=file size=1\n'
+        b'./a.jpg type=file size=1\n'
+        b'./phantom_dir type=dir\n'
+    )
+    tf_out = b'a.jpg\nB.jpg\n'
+
+    def _fake_run(cmd, **kw):
+        if '--format=mtree' in cmd:
+            return subprocess.CompletedProcess(cmd, 0, mtree_out, b'')
+        if '-tf' in cmd:
+            return subprocess.CompletedProcess(cmd, 0, tf_out, b'')
+        raise AssertionError(f'Unexpected cmd: {cmd}')
+
+    with patch.object(backends.subprocess, 'run', side_effect=_fake_run):
+        h._index()
+    assert [e.path for e in h.entries()] == ['a.jpg', 'B.jpg']
+    assert [e.index for e in h.entries()] == [0, 1]
+

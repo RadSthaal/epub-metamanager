@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -1074,7 +1075,64 @@ class LibArchiveHandle(ArchiveHandle):
                     f'Failed to list {self.container_kind.upper()} archive',
                     returncode=cp.returncode,
                 )
-            self._entries = _parse_mtree_listing(cp.stdout or b'', self.limits)
+            mtree_entries = _parse_mtree_listing(cp.stdout or b'', self.limits)
+            # bsdtar --format=mtree sorts sibling entries lexicographically and may synthesize
+            # parent directories. Run a fast header-only '-tf -' pass to establish true archive order
+            # while keeping mtree authoritative for entry types, links, and sizes.
+            try:
+                with self.path.open('rb') as raw_in:
+                    if tx._identity(os.fstat(raw_in.fileno())) != self.snapshot.identity:
+                        self._cache.invalidate(self.path)
+                        raise tx.ExternalChange('Archive file changed on disk since it was opened.')
+                    cp_ord = subprocess.run(
+                        [self._exe, '-tf', '-'],
+                        stdin=raw_in,
+                        capture_output=True,
+                        timeout=self.limits.max_subprocess_timeout_s,
+                        creationflags=self._cflags(),
+                    )
+            except subprocess.TimeoutExpired as exc:
+                raise ArchiveLimitError('Archive ordering listing timed out.') from exc
+            except OSError as exc:
+                raise ArchiveError(f'Failed to invoke bsdtar for entry ordering: {exc}') from exc
+            if cp_ord.returncode != 0:
+                raise _classify_libarchive_error(
+                    (cp_ord.stderr or b'').decode('utf-8', errors='replace'),
+                    f'Failed to determine entry order for {self.container_kind.upper()} archive',
+                    returncode=cp_ord.returncode,
+                )
+            by_lookup: dict[str, ArchiveEntry] = {}
+            for me in mtree_entries:
+                by_lookup[me.path] = me
+                if me.is_dir:
+                    by_lookup[me.path.rstrip('/')] = me
+                    by_lookup[me.path.rstrip('/') + '/'] = me
+            ordered_entries: list[ArchiveEntry] = []
+            seen_ordered: set[str] = set()
+            for raw_line in (cp_ord.stdout or b'').splitlines():
+                name_txt = raw_line.decode('utf-8', errors='surrogateescape').rstrip('\r\n')
+                if not name_txt or name_txt in ('.', './'):
+                    continue
+                safe_p = validate_entry_path(name_txt, limits=self.limits, allow_leading_dot_slash=True)
+                matched = by_lookup.get(safe_p)
+                if matched is None:
+                    matched = by_lookup.get(safe_p.rstrip('/') + '/')
+                if matched is None:
+                    matched = by_lookup.get(safe_p.rstrip('/'))
+                if matched is None:
+                    raise ArchiveError(f'Archive listing mismatch: unexpected entry {name_txt!r}')
+                if matched.path in seen_ordered:
+                    raise ArchiveError(f'Archive listing contains duplicate entry {name_txt!r}')
+                seen_ordered.add(matched.path)
+                ordered_entries.append(replace(matched, index=len(ordered_entries)))
+            missing_files = [me.path for me in mtree_entries if not me.is_dir and me.path not in seen_ordered]
+            if missing_files:
+                raise ArchiveError(
+                    f'Archive listing mismatch: missing file entry {missing_files[0]!r}'
+                )
+            if not ordered_entries:
+                raise ArchiveError('Archive is empty or contains no readable entries.')
+            self._entries = tuple(ordered_entries)
 
         for e in self._entries:
             self._by_path[e.path] = e
