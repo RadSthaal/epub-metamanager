@@ -294,7 +294,7 @@ def open_content_editor_dialog(
     tab_fr = ttk.Frame(nb)
     nb.add(tab_fr, text='Find & Replace')
 
-    fr_top = ttk.LabelFrame(tab_fr, text='Search & Replace Options')
+    fr_top = ttk.LabelFrame(tab_fr, text='1. Search & Replace  (leave Replace empty to remove matched text)')
     fr_top.pack(fill='x', padx=8, pady=(6, 4))
 
     q_var = tk.StringVar(value=initial_query)
@@ -344,6 +344,9 @@ def open_content_editor_dialog(
     btn_fr_batch.pack(side='right', padx=(4, 0))
     btn_fr_apply.pack(side='right', padx=(4, 0))
 
+    fr_counts_var = tk.StringVar(value='Steps: 1. Search -> 2. Plan Edits -> 3. Review & Approve -> 4. Apply Selected')
+    ttk.Label(tab_fr, textvariable=fr_counts_var, style='Muted.TLabel', anchor='w').pack(fill='x', padx=8, pady=(0, 2))
+
     fr_split = ttk.PanedWindow(tab_fr, orient='vertical')
     fr_split.pack(fill='both', expand=True, padx=8, pady=(2, 6))
 
@@ -351,8 +354,8 @@ def open_content_editor_dialog(
     fr_cols = ('sel', 'entry', 'para', 'flags', 'before', 'after')
     fr_tv = ttk.Treeview(fr_tv_frame, columns=fr_cols, show='headings', selectmode='extended', height=10)
     for col, txt, w in (
-        ('sel', 'Apply', 50), ('entry', 'Document Entry', 180), ('para', 'Anchor', 90),
-        ('flags', 'Protection', 150), ('before', 'Before', 210), ('after', 'After', 210),
+        ('sel', 'Approve', 62), ('entry', 'Chapter / File', 175), ('para', 'Location', 90),
+        ('flags', 'Protection', 145), ('before', 'Before', 210), ('after', 'After', 210),
     ):
         fr_tv.heading(col, text=txt)
         fr_tv.column(col, width=w, anchor=('center' if col == 'sel' else 'w'))
@@ -362,8 +365,13 @@ def open_content_editor_dialog(
     fr_vs.pack(side='right', fill='y')
     fr_split.add(fr_tv_frame, weight=3)
 
-    fr_detail_frame = ttk.LabelFrame(fr_split, text='Selected Proposal Detail')
+    fr_detail_frame = ttk.LabelFrame(fr_split, text='Before / After Context for Highlighted Row')
     fr_detail = tk.Text(fr_detail_frame, height=6, wrap='word', font=('TkFixedFont', 9), state='disabled')
+    try:
+        fr_detail.tag_configure('removed_hl', background='#fde2e1', foreground='#8a1c1c')
+        fr_detail.tag_configure('added_hl', background='#e2f5e6', foreground='#175c2b')
+    except Exception:
+        pass
     fr_dvs = ttk.Scrollbar(fr_detail_frame, orient='vertical', command=fr_detail.yview)
     fr_detail.configure(yscrollcommand=fr_dvs.set)
     fr_detail.pack(side='left', fill='both', expand=True, padx=4, pady=4)
@@ -384,11 +392,29 @@ def open_content_editor_dialog(
             btn_fr_apply.config(state=('normal' if state['fr_checked'] else 'disabled'))
             btn_rm_apply.config(state=('normal' if state['rm_checked'] else 'disabled'))
 
+    def _update_fr_counts() -> None:
+        pl = state['fr_plan']
+        total = len(pl.items) if pl is not None else 0
+        approved = len(state['fr_checked'])
+        try:
+            rows_sel = len(fr_tv.selection() or ())
+        except Exception:
+            rows_sel = 0
+        if pl is None:
+            fr_counts_var.set('Steps: 1. Search -> 2. Plan Edits -> 3. Review & Approve -> 4. Apply Selected')
+        elif total == 0:
+            fr_counts_var.set('No matching text found in this book. Adjust search terms or options and click Plan Edits.')
+        else:
+            fr_counts_var.set(
+                f'{total} match(es) found  |  {approved} approved to change  |  {rows_sel} row(s) highlighted in table'
+            )
+
     def _render_fr_rows() -> None:
         fr_tv.delete(*fr_tv.get_children())
         pl = state['fr_plan']
         state['fr_items'].clear()
         if pl is None:
+            _update_fr_counts()
             return
         for it in pl.items:
             state['fr_items'][it.edit_id] = it
@@ -397,28 +423,39 @@ def open_content_editor_dialog(
             fr_tv.insert('', 'end', iid=it.edit_id, values=(
                 mark, it.entry, it.paragraph_id, flags,
                 it.before.replace('\n', ' ')[:120],
-                it.after.replace('\n', ' ')[:120],
+                (it.after.replace('\n', ' ')[:120] if it.after else '(removed)'),
             ))
         btn_fr_toggle.config(state=('normal' if pl.items else 'disabled'))
         btn_fr_safe.config(state=('normal' if pl.items else 'disabled'))
         btn_fr_clear.config(state=('normal' if pl.items else 'disabled'))
         btn_fr_apply.config(state=('normal' if state['fr_checked'] else 'disabled'))
+        _update_fr_counts()
 
     def _on_fr_select(_ev: Any = None) -> None:
+        _update_fr_counts()
         sel = fr_tv.selection()
         if not sel:
             return
         it = state['fr_items'].get(sel[0])
         if it is None:
             return
-        txt = (
-            f'Edit ID: {it.edit_id}\n'
-            f'Entry: {it.entry}  |  Anchor: {it.paragraph_id}  |  Kind: {it.kind}\n'
-            f'Technical block: {it.technical_block or "None"}\n'
-            f'Editorial flags: {", ".join(it.editorial_flags) if it.editorial_flags else "None"}\n'
-            f'BEFORE:\n{it.before}\n\nAFTER:\n{it.after}'
+        prot_line = (
+            f'Protected (cannot modify): {it.technical_block}\n'
+            if it.technical_block else
+            (f'Protection warning: {", ".join(it.editorial_flags)}\n' if it.editorial_flags else 'Protection: Safe to modify\n')
         )
-        _set_text_readonly(fr_detail, txt)
+        try:
+            fr_detail.config(state='normal')
+            fr_detail.delete('1.0', 'end')
+            fr_detail.insert('end', 'BEFORE:\n')
+            fr_detail.insert('end', f'{it.before}\n\n', ('removed_hl',))
+            fr_detail.insert('end', 'AFTER:\n')
+            fr_detail.insert('end', f'{it.after if it.after else "(text removed)"}\n\n', ('added_hl',))
+            fr_detail.insert('end', prot_line)
+            fr_detail.insert('end', f'Location: {it.entry}  #{it.paragraph_id}  |  Kind: {it.kind}  |  ID: {it.edit_id}')
+            fr_detail.config(state='disabled')
+        except Exception:
+            _set_text_readonly(fr_detail, f'BEFORE:\n{it.before}\n\nAFTER:\n{it.after}\n\n{prot_line}')
 
     def _fr_toggle_selected() -> None:
         sel = fr_tv.selection()
@@ -435,7 +472,7 @@ def open_content_editor_dialog(
                     continue
                 state['fr_checked'].add(eid)
         _render_fr_rows()
-        status_var.set(f'{len(state["fr_checked"])} edit(s) selected.')
+        status_var.set(f'{len(state["fr_checked"])} edit(s) approved to change.')
 
     def _fr_select_safe() -> None:
         pl = state['fr_plan']
@@ -445,12 +482,12 @@ def open_content_editor_dialog(
             it.edit_id for it in pl.items if not it.technical_block and not it.editorial_flags
         }
         _render_fr_rows()
-        status_var.set(f'Selected {len(state["fr_checked"])} safe edit(s).')
+        status_var.set(f'Approved {len(state["fr_checked"])} safe edit(s).')
 
     def _fr_clear_sel() -> None:
         state['fr_checked'].clear()
         _render_fr_rows()
-        status_var.set('Cleared selection.')
+        status_var.set('Cleared approved changes.')
 
     def _do_fr_plan() -> None:
         if state['running']:

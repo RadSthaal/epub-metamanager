@@ -750,8 +750,8 @@ def open_document_preview(app, book_or_path, parent=None):
     search_status = ttk.Label(search_bar, text='', style='Muted.TLabel')
     btn_search = ttk.Button(search_bar, text='Search')
     btn_find_sel = ttk.Button(search_bar, text='Find Selected')
-    btn_prev_hit = ttk.Button(search_bar, text='Prev Hit')
-    btn_next_hit = ttk.Button(search_bar, text='Next Hit')
+    btn_prev_hit = ttk.Button(search_bar, text='◀ Prev Match')
+    btn_next_hit = ttk.Button(search_bar, text='Next Match ▶')
     btn_search.pack(side='left', padx=2)
     btn_find_sel.pack(side='left', padx=2)
     btn_prev_hit.pack(side='left', padx=2)
@@ -778,13 +778,21 @@ def open_document_preview(app, book_or_path, parent=None):
     split.add(content_frame, weight=4)
 
     text_pane = SafeXhtmlPane(content_frame, 'Preview', palette=pal, compact=False)
+    try:
+        text_pane.text.config(padx=14, pady=10, spacing2=3)
+        text_pane.text.tag_configure('active_hit_hl', background='#ff9800', foreground='#111111')
+    except Exception:
+        pass
     image_lbl = ttk.Label(content_frame, anchor='center')
     text_pane.pack(fill='both', expand=True)
 
     for sec in session.sections:
         nav_list.insert('end', f'{sec.index + 1}. {sec.title}')
 
-    status_lbl = ttk.Label(d, text=dprev.PREVIEW_LIMITATIONS_NOTE, style='Muted.TLabel', wraplength=980)
+    tech_state = {'open': False}
+    tech_frame = ttk.LabelFrame(d, text='Technical Details (Internal Resource & Security Containment)')
+    status_lbl = ttk.Label(tech_frame, text=dprev.PREVIEW_LIMITATIONS_NOTE, style='Muted.TLabel', wraplength=960, justify='left')
+    status_lbl.pack(fill='x', padx=8, pady=4)
 
     def _render_index(idx: int, highlight_query: str = '', focus_occ: int = 1):
         if state['closed'] or session.is_closed:
@@ -874,12 +882,21 @@ def open_document_preview(app, book_or_path, parent=None):
                             focus_idx = found
                         pos = end_idx
                     if focus_idx or first_idx:
-                        text_pane.text.see(focus_idx or first_idx)
+                        target_idx = focus_idx or first_idx
+                        try:
+                            text_pane.text.tag_add('active_hit_hl', target_idx, f'{target_idx}+{len(q_norm)}c')
+                        except Exception:
+                            pass
+                        text_pane.text.see(target_idx)
             text_pane.text.config(state='disabled')
 
-        hz = f'  |  Blocked hazards: {", ".join(res.hazards_blocked)}' if res.hazards_blocked else ''
-        wn = f'  |  Warning: {res.warnings[0]}' if res.warnings else ''
-        status_lbl.config(text=f'{res.section.title} ({idx + 1}/{len(session.sections)}){hz}{wn}  |  {dprev.PREVIEW_LIMITATIONS_NOTE}')
+        hz = f'\nBlocked hazards: {", ".join(res.hazards_blocked)}' if res.hazards_blocked else ''
+        wn = f'\nWarning: {res.warnings[0]}' if res.warnings else ''
+        status_lbl.config(
+            text=f'Chapter {idx + 1}/{len(session.sections)}: {res.section.title}\n'
+                 f'Internal resource: {res.section.resource_path}{hz}{wn}\n'
+                 f'{dprev.PREVIEW_LIMITATIONS_NOTE}'
+        )
 
     def _on_select(_ev=None):
         sel = nav_list.curselection()
@@ -898,7 +915,7 @@ def open_document_preview(app, book_or_path, parent=None):
                 sec_idx = s.index
                 break
         _render_index(sec_idx, highlight_query=h.matched_text or search_var.get())
-        search_status.config(text=f'Hit {state["hit_idx"] + 1}/{len(hits)}')
+        search_status.config(text=f'Match {state["hit_idx"] + 1} of {len(hits)}')
 
     def _run_search():
         q = search_var.get()
@@ -916,9 +933,9 @@ def open_document_preview(app, book_or_path, parent=None):
             if rep.error:
                 search_status.config(text=rep.error)
             elif not rep.matches:
-                search_status.config(text='0 hits')
+                search_status.config(text='No matches')
             else:
-                search_status.config(text=f'1/{len(rep.matches)}')
+                search_status.config(text=f'Match 1 of {len(rep.matches)}')
                 _jump_hit(0)
         except Exception as exc:
             search_status.config(text=f'Search error: {exc}')
@@ -991,8 +1008,21 @@ def open_document_preview(app, book_or_path, parent=None):
         ttk.Button(bt, text='Find & Replace Selected…', command=_send_to_find_replace).pack(side='left', padx=2)
         ttk.Button(bt, text='Propose Removal…', command=_send_to_remove).pack(side='left', padx=2)
         ttk.Button(bt, text='Cleanup Rule…', command=_send_to_cleanup).pack(side='left', padx=2)
+    btn_tech = ttk.Button(bt, text='Technical Details')
+
+    def _toggle_tech():
+        if tech_state['open']:
+            tech_frame.pack_forget()
+            tech_state['open'] = False
+            btn_tech.config(text='Technical Details')
+        else:
+            tech_frame.pack(fill='x', padx=8, pady=(0, 6))
+            tech_state['open'] = True
+            btn_tech.config(text='Hide Technical Details')
+
+    btn_tech.config(command=_toggle_tech)
     ttk.Button(bt, text='Close', command=d.destroy).pack(side='right', padx=2)
-    status_lbl.pack(fill='x', padx=8, pady=(0, 6))
+    btn_tech.pack(side='right', padx=2)
 
     def _cleanup(_ev=None):
         if state['closed']:

@@ -558,7 +558,7 @@ class DocumentPreviewSession:
                     cover_path = manifest[cid][0]
                     break
 
-        # Parse TOC labels from nav.xhtml if present
+        # Parse TOC labels from nav.xhtml first, then toc.ncx fallback
         toc_labels: dict[str, str] = {}
         if nav_path:
             try:
@@ -573,6 +573,48 @@ class DocumentPreviewSession:
             except Exception:
                 pass
 
+        # Fallback: parse NCX navPoint labels for EPUB 2 (or EPUB 3 without complete nav.xhtml)
+        ncx_path = ''
+        spine_els = opf.xpath('//*[local-name()="spine"]')
+        if spine_els:
+            ncx_id = (spine_els[0].get('toc') or '').strip()
+            if ncx_id and ncx_id in manifest:
+                ncx_path = manifest[ncx_id][0]
+        if not ncx_path:
+            for _iid, (rp, mt, _pr) in manifest.items():
+                if 'ncx' in mt:
+                    ncx_path = rp
+                    break
+        if ncx_path:
+            try:
+                ncx_raw = sess.read_bytes(ncx_path, max_bytes=self.max_xml_bytes)
+                ncx_root = etree.fromstring(ncx_raw, parser=_safe_xml_parser())
+                for np in ncx_root.xpath('//*[local-name()="navPoint"]'):
+                    lab_els = np.xpath('./*[local-name()="navLabel"]/*[local-name()="text"]')
+                    cnt_els = np.xpath('./*[local-name()="content"]/@src')
+                    if not lab_els or not cnt_els:
+                        continue
+                    label = ' '.join(''.join(lab_els[0].itertext()).split())
+                    resolved, _ = _resolve_internal_ref(ncx_path, str(cnt_els[0]).strip())
+                    if resolved and label and resolved not in toc_labels:
+                        toc_labels[resolved] = label
+            except Exception:
+                pass
+
+        def _heading_label(entry_path: str) -> str:
+            try:
+                raw_x = sess.read_bytes(entry_path, max_bytes=self.max_xml_bytes)
+                root_x = etree.fromstring(raw_x, parser=_safe_xml_parser())
+                for tag in ('h1', 'h2', 'title'):
+                    els = root_x.xpath(f'//*[local-name()="{tag}"]')
+                    for el in els[:2]:
+                        txt = ' '.join(''.join(el.itertext()).split())
+                        if txt:
+                            return txt[:90]
+            except Exception:
+                pass
+            return ''
+
         sections: list[PreviewSection] = []
         for idx, iref in enumerate(opf.xpath('//*[local-name()="spine"]/*[local-name()="itemref"]')):
             idref = (iref.get('idref') or '').strip()
@@ -581,7 +623,7 @@ class DocumentPreviewSession:
             rpath, mt, _props = manifest[idref]
             if 'html' not in mt and 'xml' not in mt:
                 continue
-            title = toc_labels.get(rpath) or Path(rpath).name
+            title = toc_labels.get(rpath) or _heading_label(rpath) or f'Section {len(sections) + 1}'
             sections.append(PreviewSection(idx, idref, title, rpath, 'xhtml'))
         self.sections = tuple(sections)
 

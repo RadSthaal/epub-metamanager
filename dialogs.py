@@ -1280,43 +1280,8 @@ def open_export_import_settings(app):
 
 
 def open_validate_epub(app):
-    if not app.cur:
-        return
-    fmt_lbl = getattr(app.cur, 'format_label', 'EPUB')
-    res = documents.validate_document(app.cur.path)
-    lines = [
-        f'File: {app.cur.path.name}',
-        f'Format / Version: {fmt_lbl} ({res["version"] or "unknown"})',
-        f'Lightweight structural check: {"PASSED" if res["ok"] else "ISSUES FOUND"}',
-    ]
-    if fmt_lbl == 'EPUB':
-        lines.append('(Note: this is a lightweight structural check, not full EPUBCheck specification validation.)')
-    lines.append('')
-    if res['errors']:
-        lines.append('Errors:')
-        lines.extend(f'  • {e}' for e in res['errors'])
-    if res['warnings']:
-        lines.append('Warnings:')
-        lines.extend(f'  • {w}' for w in res['warnings'])
-    if not res['errors'] and not res['warnings']:
-        lines.append('No structural errors or warnings found.')
-    if fmt_lbl == 'EPUB':
-        ec = run_epubcheck(app.cur.path)
-        if ec is not None:
-            lines.extend(['', f'External EPUBCheck (exit {ec["returncode"]}):', ec['output'][:1500]])
-        else:
-            lines.extend(['', 'External EPUBCheck: not installed on PATH (optional).'])
-
-    d = _prep_dialog(app, f'Validate {fmt_lbl}', 620, 400)
-    txt = tk.Text(d, wrap='word', font='TkDefaultFont')
-    txt.insert('1.0', '\n'.join(lines))
-    txt.config(state='disabled')
-    txt.pack(fill='both', expand=True, padx=8, pady=8)
-    bt = ttk.Frame(d); bt.pack(pady=(0, 8))
-    if fmt_lbl == 'EPUB':
-        ttk.Button(bt, text='Run Full EPUBCheck…', command=lambda: (d.destroy(), open_epubcheck_dialog(app))).pack(side='left', padx=4)
-    ttk.Button(bt, text='Close', command=d.destroy).pack(side='left', padx=4)
-    d.bind('<Escape>', lambda e: d.destroy())
+    """Open unified Validate Documents dialog scoped to the current document (native engine)."""
+    return open_validate_documents(app, initial_scope='current', initial_engine='native')
 
 
 # ---- 9a. Optional Local EPUBCheck Validation Dialog (Read-Only)
@@ -1576,190 +1541,151 @@ def format_epubcheck_markdown(res):
     return '\n'.join(lines) + '\n'
 
 
-def open_epubcheck_dialog(app, book=None):
-    """Optional read-only EPUBCheck validation dialog (local JAR + Java; never modifies EPUB)."""
-    b = book or app.cur
-    if not b:
-        messagebox.showinfo('EPUBCheck Validation', 'Select an EPUB file first.', parent=app)
-        return
-    if getattr(b, 'format_id', 'epub') != 'epub':
-        messagebox.showinfo('EPUBCheck Validation',
-                            f'EPUBCheck validates EPUB files only (selected file is {getattr(b, "format_label", "non-EPUB")}).',
-                            parent=app)
-        return
+def open_epubcheck_setup(app, parent=None):
+    """Shared setup dialog for optional local W3C EPUBCheck and Java detection/testing."""
+    official_url = 'https://github.com/w3c/epubcheck/releases'
+    d = _prep_dialog(app, 'Configure Official EPUBCheck (Optional)', 660, 400)
+    d.minsize(560, 340)
 
-    d = _prep_dialog(app, f'EPUBCheck Validation — {b.path.name}', 920, 600)
-    jar_var = tk.StringVar(value=app.settings.get('epubcheck_jar') or detect_epubcheck_jar())
-    java_var = tk.StringVar(value=app.settings.get('java_path') or detect_java_executable())
-    cancel_ev = threading.Event()
-    proc_holder = {'proc': None}
-    last_result = {'res': None}
+    detected_jar = str(detect_epubcheck_jar(app.settings.get('epubcheck_jar', '')) or '')
+    detected_java = str(detect_java_executable(app.settings.get('java_path', '')) or '')
+    jar_var = tk.StringVar(value=str(app.settings.get('epubcheck_jar') or detected_jar))
+    java_var = tk.StringVar(value=str(app.settings.get('java_path') or detected_java))
+    status_var = tk.StringVar(value='Status: Not tested yet.')
+    detail_var = tk.StringVar(value='')
 
-    info_box = ttk.Frame(d)
-    info_box.pack(fill='x', padx=10, pady=(8, 4))
+    def _refresh_state_label():
+        jp = jar_var.get().strip()
+        jv = java_var.get().strip()
+        if not jp:
+            status_var.set('Status: Missing — epubcheck.jar not configured (Native Document Audit still works without Java).')
+        elif not Path(jp).is_file():
+            status_var.set('Status: Failed — configured epubcheck.jar path was not found.')
+        elif not jv:
+            status_var.set('Status: Configured — epubcheck.jar found, but Java executable is missing.')
+        else:
+            status_var.set('Status: Configured — click "Test Installation" to verify Java and EPUBCheck versions.')
+
     ttk.Label(
-        info_box, wraplength=880,
-        text='Optional local W3C EPUBCheck validation (read-only: never modifies the EPUB file or downloads external tools). '
-             'Java and epubcheck.jar are only needed if you run this check.',
-    ).pack(anchor='w')
-    if b.dirty:
-        ttk.Label(
-            info_box, style='Warn.TLabel', wraplength=880,
-            text='Note: this book has unsaved edits in memory. EPUBCheck validates the file currently saved on disk.',
-        ).pack(anchor='w', pady=(2, 0))
+        d, wraplength=620, justify='left',
+        text='Official W3C EPUBCheck is optional. Built-in Native Document Audit works completely offline without Java.\n'
+             'EPUBCheck requires both a local Java runtime and epubcheck.jar for official EPUB specification checks. '
+             'This application never downloads or installs external tools automatically.',
+    ).pack(anchor='w', padx=12, pady=(10, 6))
 
-    cfg = ttk.LabelFrame(d, text='Local EPUBCheck Tool Configuration')
-    cfg.pack(fill='x', padx=10, pady=4)
-    r1 = ttk.Frame(cfg); r1.pack(fill='x', padx=6, pady=3)
-    ttk.Label(r1, text='epubcheck.jar:', width=14).pack(side='left')
+    url_row = ttk.Frame(d)
+    url_row.pack(fill='x', padx=12, pady=(0, 8))
+    ttk.Label(url_row, text=f'Official download: {official_url}', style='Muted.TLabel').pack(side='left')
+    ttk.Button(
+        url_row, text='Copy URL',
+        command=lambda: (d.clipboard_clear(), d.clipboard_append(official_url), status_var.set('Official W3C download URL copied to clipboard.')),
+    ).pack(side='right')
+
+    cfg = ttk.LabelFrame(d, text='Local Tool Paths (shared across manual checks and Batch Profiles)')
+    cfg.pack(fill='x', padx=12, pady=4)
+
+    r1 = ttk.Frame(cfg); r1.pack(fill='x', padx=8, pady=4)
+    ttk.Label(r1, text='epubcheck.jar:', width=15).pack(side='left')
     ttk.Entry(r1, textvariable=jar_var).pack(side='left', fill='x', expand=True, padx=4)
+    ttk.Button(
+        r1, text='Browse…',
+        command=lambda: (
+            (p := filedialog.askopenfilename(title='Select epubcheck.jar', filetypes=[('JAR files', '*.jar'), ('All files', '*.*')], parent=d))
+            and (jar_var.set(p), _refresh_state_label())
+        ),
+    ).pack(side='left')
 
-    def browse_jar():
-        p = filedialog.askopenfilename(title='Select epubcheck.jar', filetypes=[('JAR files', '*.jar'), ('All files', '*.*')], parent=d)
-        if p:
-            jar_var.set(p)
-            app.settings['epubcheck_jar'] = p
-            save_settings(app.settings)
-
-    ttk.Button(r1, text='Browse…', command=browse_jar).pack(side='left')
-
-    r2 = ttk.Frame(cfg); r2.pack(fill='x', padx=6, pady=(0, 4))
-    ttk.Label(r2, text='Java executable:', width=14).pack(side='left')
+    r2 = ttk.Frame(cfg); r2.pack(fill='x', padx=8, pady=(0, 6))
+    ttk.Label(r2, text='Java executable:', width=15).pack(side='left')
     ttk.Entry(r2, textvariable=java_var).pack(side='left', fill='x', expand=True, padx=4)
+    ft_java = [('Executable', '*.exe'), ('All files', '*.*')] if sys.platform == 'win32' else [('All files', '*.*')]
+    ttk.Button(
+        r2, text='Browse…',
+        command=lambda: (
+            (p := filedialog.askopenfilename(title='Select Java executable', filetypes=ft_java, parent=d))
+            and (java_var.set(p), _refresh_state_label())
+        ),
+    ).pack(side='left')
 
-    def browse_java():
-        ft = [('Executable', '*.exe'), ('All files', '*.*')] if sys.platform == 'win32' else [('All files', '*.*')]
-        p = filedialog.askopenfilename(title='Select Java executable', filetypes=ft, parent=d)
-        if p:
-            java_var.set(p)
-            app.settings['java_path'] = p
-            save_settings(app.settings)
+    ttk.Label(d, textvariable=status_var, wraplength=620, justify='left').pack(anchor='w', padx=12, pady=(8, 2))
+    ttk.Label(d, textvariable=detail_var, style='Muted.TLabel', wraplength=620, justify='left').pack(anchor='w', padx=12, pady=(0, 4))
 
-    ttk.Button(r2, text='Browse…', command=browse_java).pack(side='left')
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=12, pady=(4, 10))
+    btn_test = ttk.Button(bt, text='Test Installation')
+    btn_test.pack(side='left', padx=(0, 6))
 
-    summary_lbl = ttk.Label(d, text='Click "Run EPUBCheck" to validate the current EPUB on disk.', style='Muted.TLabel')
-    summary_lbl.pack(anchor='w', padx=10, pady=(2, 2))
-    pb = ttk.Progressbar(d, mode='indeterminate', length=220)
-
-    tw = ttk.Frame(d); tw.pack(fill='both', expand=True, padx=10, pady=4)
-    tv = ttk.Treeview(tw, columns=('sev', 'code', 'res', 'msg'), show='headings')
-    for c, t, wd in (('sev', 'Severity', 85), ('code', 'Code', 100), ('res', 'Resource', 220), ('msg', 'Message', 460)):
-        tv.heading(c, text=t)
-        tv.column(c, width=wd, stretch=(c in ('res', 'msg')))
-    ysb = ttk.Scrollbar(tw, orient='vertical', command=tv.yview)
-    tv.configure(yscrollcommand=ysb.set)
-    ysb.pack(side='right', fill='y')
-    tv.pack(fill='both', expand=True)
-    pal = getattr(app, '_palette', {})
-    tv.tag_configure('FATAL', foreground=pal.get('err_fg', '#c0392b'))
-    tv.tag_configure('ERROR', foreground=pal.get('err_fg', '#c0392b'))
-    tv.tag_configure('WARNING', foreground=pal.get('warn_fg', '#9a6700'))
-    tv.tag_configure('INFO', foreground=pal.get('muted', '#555555'))
-
-    def run_check():
-        jar_cfg = jar_var.get().strip()
-        java_cfg = java_var.get().strip()
-        app.settings['epubcheck_jar'] = jar_cfg
-        app.settings['java_path'] = java_cfg
+    def _save_paths():
+        app.settings['epubcheck_jar'] = jar_var.get().strip()
+        app.settings['java_path'] = java_var.get().strip()
         save_settings(app.settings)
-        tv.delete(*tv.get_children())
-        last_result['res'] = None
-        cancel_ev.clear()
-        run_btn.config(state='disabled')
-        cancel_btn.config(state='normal')
-        export_btn.config(state='disabled')
-        summary_lbl.config(style='Accent.TLabel', text=f'Running EPUBCheck on {b.path.name}…')
-        pb.pack(anchor='w', padx=10, pady=(0, 4), before=tw)
-        pb.start(14)
+        _refresh_state_label()
 
-        def worker():
-            res = run_epubcheck_cli(
-                b.path, jar_path=jar_cfg, java_path=java_cfg,
-                cancel_event=app._combined_cancel(cancel_ev), proc_holder=proc_holder,
-            )
+    def _do_test():
+        btn_test.config(state='disabled')
+        status_var.set('Testing Java and EPUBCheck…')
+        detail_var.set('')
+        jp = jar_var.get().strip()
+        jv = java_var.get().strip() or 'java'
 
-            def done():
+        def _worker():
+            java_ver = ''
+            ec_ver = ''
+            err = ''
+            if not jp or not Path(jp).is_file():
+                err = 'epubcheck.jar was not found at the selected path.'
+            else:
+                try:
+                    rj = subprocess.run([jv, '-version'], capture_output=True, text=True, timeout=15)
+                    java_ver = ((rj.stderr or rj.stdout).strip().splitlines() or [''])[0]
+                    if rj.returncode != 0:
+                        err = f'Java exited with code {rj.returncode}: {java_ver}'
+                except Exception as exc:
+                    err = f'Unable to run Java ({jv}): {exc}'
+                if not err:
+                    try:
+                        rc = subprocess.run([jv, '-jar', jp, '--version'], capture_output=True, text=True, timeout=20)
+                        ec_ver = ((rc.stdout or rc.stderr).strip().splitlines() or [''])[0]
+                        if rc.returncode != 0:
+                            err = f'EPUBCheck exited with code {rc.returncode}: {ec_ver}'
+                    except Exception as exc:
+                        err = f'Unable to run epubcheck.jar: {exc}'
+
+            def _done():
                 if not d.winfo_exists():
                     return
-                pb.stop()
-                pb.pack_forget()
-                run_btn.config(state='normal')
-                cancel_btn.config(state='disabled')
-                if not res.get('ok'):
-                    summary_lbl.config(style='Err.TLabel', text=res.get('error', 'EPUBCheck failed.').splitlines()[0])
-                    if not res.get('cancelled'):
-                        messagebox.showwarning('EPUBCheck Validation', res.get('error', 'EPUBCheck failed.'), parent=d)
-                    return
-                last_result['res'] = res
-                c = res['counts']
-                for item in res['diagnostics']:
-                    sev = item['severity']
-                    tv.insert('', 'end', values=(sev, item['code'], item['resource'], item['message']), tags=(sev,))
-                ver = f'EPUB {res["epub_version"]}' if res.get('epub_version') else 'EPUB'
-                tv_ver = f' · EPUBCheck {res["tool_version"]}' if res.get('tool_version') else ''
-                tot_issues = c.get('FATAL', 0) + c.get('ERROR', 0)
-                st_style = 'Err.TLabel' if tot_issues else ('Warn.TLabel' if c.get('WARNING', 0) else 'Accent.TLabel')
-                summary_lbl.config(
-                    style=st_style,
-                    text=f'{ver}{tv_ver}  —  Fatal: {c.get("FATAL", 0)}  ·  Errors: {c.get("ERROR", 0)}  ·  Warnings: {c.get("WARNING", 0)}  ·  Info: {c.get("INFO", 0)}',
-                )
-                export_btn.config(state='normal')
+                btn_test.config(state='normal')
+                if err:
+                    status_var.set('Status: Failed')
+                    detail_var.set(err)
+                else:
+                    status_var.set('Status: Available and verified')
+                    detail_var.set(f'Java: {java_ver or "detected"}\nEPUBCheck: {ec_ver or "detected"}')
+                    _save_paths()
+            app._post(_done)
 
-            app._post(done)
+        threading.Thread(target=_worker, daemon=True).start()
 
-        threading.Thread(target=worker, daemon=True).start()
+    btn_test.config(command=_do_test)
+    ttk.Button(bt, text='Save & Close', command=lambda: (_save_paths(), d.destroy())).pack(side='right', padx=(4, 0))
+    ttk.Button(bt, text='Cancel', command=d.destroy).pack(side='right')
+    _refresh_state_label()
+    d.bind('<Escape>', lambda _e: d.destroy())
+    return d
 
-    def do_cancel():
-        cancel_ev.set()
-        p = proc_holder.get('proc')
-        if p is not None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
 
-    def do_export():
-        res = last_result.get('res')
-        if not res:
-            return
-        p = filedialog.asksaveasfilename(
-            title='Export EPUBCheck Report',
-            defaultextension='.md',
-            initialfile=f'{b.path.stem}_epubcheck.md',
-            filetypes=[('Markdown report', '*.md'), ('JSON report', '*.json')],
-            parent=d,
+def open_epubcheck_dialog(app, book=None):
+    """Open unified Validate Documents dialog with Official EPUBCheck selected."""
+    if book is not None and getattr(book, 'format_id', 'epub') != 'epub':
+        messagebox.showinfo(
+            'EPUBCheck Validation',
+            f'EPUBCheck validates EPUB files only (selected file is {getattr(book, "format_label", "non-EPUB")}).',
+            parent=app,
         )
-        if not p:
-            return
-        try:
-            out = Path(p)
-            if out.suffix.lower() == '.json':
-                out.write_text(json.dumps(res, indent=2, ensure_ascii=False), 'utf-8')
-            else:
-                out.write_text(format_epubcheck_markdown(res), 'utf-8')
-            messagebox.showinfo('Report Exported', f'Saved EPUBCheck report to:\n{out}', parent=d)
-        except OSError as e:
-            messagebox.showerror('Export failed', str(e), parent=d)
-
-    def on_close():
-        do_cancel()
-        d.destroy()
-
-    bt = ttk.Frame(d); bt.pack(fill='x', padx=10, pady=8)
-    run_btn = ttk.Button(bt, text='Run EPUBCheck', command=run_check)
-    cancel_btn = ttk.Button(bt, text='Cancel', command=do_cancel, state='disabled')
-    export_btn = ttk.Button(bt, text='Export Report…', command=do_export, state='disabled')
-    run_btn.pack(side='left', padx=2)
-    cancel_btn.pack(side='left', padx=2)
-    export_btn.pack(side='left', padx=(8, 2))
-    ttk.Button(bt, text='Close', command=on_close).pack(side='right')
-    d.protocol('WM_DELETE_WINDOW', on_close)
-    d.bind('<Escape>', lambda _e: on_close())
-    d._epubcheck_hooks = {
-        'jar_var': jar_var, 'java_var': java_var, 'tv': tv,
-        'summary_lbl': summary_lbl, 'run_check': run_check,
-        'do_cancel': do_cancel, 'do_export': do_export, 'last_result': last_result,
-    }
+        return None
+    if book is not None:
+        app.cur = book
+    return open_validate_documents(app, initial_scope='current', initial_engine='epubcheck')
 
 
 # ---- 9b. Restore Backup Workflow
@@ -2821,9 +2747,32 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
         ttk.Radiobutton(ctrl, text=lbl, value=val, variable=engine_var).pack(side='left', padx=(4, 6))
 
     jar_found = detect_epubcheck_jar(app.settings.get('epubcheck_jar', ''))
+    avail_var = tk.StringVar()
+
+    def _update_avail():
+        jf = detect_epubcheck_jar(app.settings.get('epubcheck_jar', ''))
+        jv = detect_java_executable(app.settings.get('java_path', ''))
+        if jf and jv:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Configured)')
+        elif jf:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (JAR found, Java missing)')
+        else:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Not configured — optional)')
+
+    _update_avail()
+    avail_row = ttk.Frame(d)
+    avail_row.pack(fill='x', padx=10, pady=(0, 2))
+    ttk.Label(avail_row, textvariable=avail_var, style='Muted.TLabel').pack(side='left', fill='x', expand=True)
+    ttk.Button(
+        avail_row, text='Configure EPUBCheck…',
+        command=lambda: (open_epubcheck_setup(app, parent=d).wait_window() if hasattr(d, 'wait_window') else None, _update_avail()),
+    ).pack(side='right', padx=(4, 0))
+    ttk.Button(
+        avail_row, text='Repair EPUB…',
+        command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(app, app.cur, parent=d) if app.cur else None,
+    ).pack(side='right', padx=(4, 0))
+
     note_txt = nv.NATIVE_LIMITATIONS_NOTE
-    if not jar_found:
-        note_txt += ' Official EPUBCheck is not currently configured (configure in Tools → Validate EPUB with EPUBCheck…).'
     ttk.Label(d, text=note_txt, wraplength=860, justify='left', foreground='#666666').pack(
         fill='x', padx=10, pady=(0, 4)
     )

@@ -1338,7 +1338,11 @@ class App(tk.Tk):
         m_file.add_command(label='Review All Staged Changes…', command=lambda: dialogs.open_review_all_changes(self))
         m_file.add_separator()
         m_file.add_command(label='Settings…', command=self.settings_dialog)
+        m_file.add_command(label='Configure EPUBCheck…', command=lambda: dialogs.open_epubcheck_setup(self))
         m_file.add_command(label='Export / Import Settings…', command=lambda: dialogs.open_export_import_settings(self))
+        m_file.add_separator()
+        m_file.add_command(label='Lock Credentials', command=self.lock_credentials)
+        m_file.add_command(label='Unlock Credentials…', command=self.prompt_unlock)
         m_file.add_separator()
         m_file.add_command(label='Quit', command=self.on_close)
 
@@ -1359,34 +1363,34 @@ class App(tk.Tk):
         m_meta.add_separator()
         m_meta.add_command(label='Find Covers (Cover Browser)…', command=lambda: dialogs.open_cover_browser(self, self.cur) if self.cur else None)
         m_meta.add_command(label='Batch Metadata Lookup…', command=lambda: dialogs.open_extended_batch_lookup(self))
+        m_meta.add_separator()
+        m_meta.add_command(label='Metadata Audit…', command=lambda: dialogs.open_audit_dialog(self))
+        m_meta.add_command(label='Normalize Metadata…', command=lambda: dialogs.open_normalize_metadata(self))
+        m_meta.add_command(label='Collection Consistency Analysis…', command=lambda: dialogs.open_collection_consistency(self))
+        m_meta.add_command(label='Detect Duplicate Books…', command=lambda: dialogs.open_duplicates_dialog(self))
+        m_meta.add_separator()
         m_meta.add_command(label='Cleanup Profiles…', command=lambda: dialogs.open_cleanup_profiles(self))
 
-        m_tools = tk.Menu(parent_for_menus, tearoff=0)
-        m_tools.add_command(label='Batch Edit Rules…', command=self.batch_dialog)
-        m_tools.add_command(label='Batch Processing Profiles…', command=lambda: __import__('batch_profile_dialog').open_batch_profiles_dialog(self))
-        m_tools.add_command(label='Smart Batch Workflows…', command=lambda: dialogs.open_smart_batch_dialog(self))
-        m_tools.add_command(label='Rename Files…', command=self.rename_dialog)
-        m_tools.add_command(label='Convert Archive (CBZ / CBT)…', command=lambda: dialogs.open_convert_archive_dialog(self))
-        m_tools.add_separator()
-        m_tools.add_command(label='Document Preview…', command=lambda: __import__('preview_widget').open_document_preview(self, self.cur) if self.cur else None)
-        m_tools.add_command(label='Appearance Editor (EPUB)…', command=lambda: __import__('appearance_dialog').open_appearance_editor(self, self.cur) if self.cur else None)
-        m_tools.add_command(label='Advanced Content Editor (EPUB)…', command=lambda: __import__('workspace_dialogs').open_content_editor_dialog(self, self.cur) if self.cur else None)
-        m_tools.add_command(label='Content Cleanup (EPUB)…', command=lambda: dialogs.open_content_cleanup(self))
-        m_tools.add_command(label='EPUB Repair…', command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(self, self.cur) if self.cur else None)
-        m_tools.add_command(label='Optimize Images & Resources (EPUB)…', command=lambda: __import__('workspace_dialogs').open_image_optimizer_dialog(self, self.cur) if self.cur else None)
-        m_tools.add_command(label='Modernize EPUB 2 to EPUB 3…', command=lambda: __import__('workspace_dialogs').open_epub_modernizer_dialog(self, self.cur) if self.cur else None)
-        m_tools.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
-        m_tools.add_separator()
-        m_tools.add_command(label='Metadata Audit…', command=lambda: dialogs.open_audit_dialog(self))
-        m_tools.add_command(label='Collection Consistency Analysis…', command=lambda: dialogs.open_collection_consistency(self))
-        m_tools.add_command(label='Normalize Metadata…', command=lambda: dialogs.open_normalize_metadata(self))
-        m_tools.add_command(label='Detect Duplicate Books…', command=lambda: dialogs.open_duplicates_dialog(self))
-        m_tools.add_command(label='Validate Documents…', command=lambda: dialogs.open_validate_documents(self))
-        m_tools.add_command(label='Validate Current Document…', command=lambda: dialogs.open_validate_epub(self))
-        m_tools.add_command(label='Validate EPUB with EPUBCheck…', command=lambda: dialogs.open_epubcheck_dialog(self))
-        m_tools.add_separator()
-        m_tools.add_command(label='Lock Credentials', command=self.lock_credentials)
-        m_tools.add_command(label='Unlock Credentials…', command=self.prompt_unlock)
+        m_doc = tk.Menu(parent_for_menus, tearoff=0)
+        m_doc.add_command(label='Document Preview…', command=lambda: __import__('preview_widget').open_document_preview(self, self.cur) if self.cur else None)
+        m_doc.add_separator()
+        m_doc.add_command(label='Appearance Editor (EPUB)…', command=lambda: __import__('appearance_dialog').open_appearance_editor(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Advanced Content Editor (EPUB)…', command=lambda: __import__('workspace_dialogs').open_content_editor_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Content Cleanup (EPUB)…', command=lambda: dialogs.open_content_cleanup(self))
+        m_doc.add_separator()
+        m_doc.add_command(label='Validate Documents…', command=lambda: dialogs.open_validate_documents(self))
+        m_doc.add_command(label='EPUB Repair…', command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Optimize Images & Resources (EPUB)…', command=lambda: __import__('workspace_dialogs').open_image_optimizer_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Modernize EPUB 2 to EPUB 3…', command=lambda: __import__('workspace_dialogs').open_epub_modernizer_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_separator()
+        m_doc.add_command(label='Convert Archive (CBZ / CBT)…', command=lambda: dialogs.open_convert_archive_dialog(self))
+        m_doc.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
+
+        m_batch = tk.Menu(parent_for_menus, tearoff=0)
+        m_batch.add_command(label='Batch Processing Profiles…', command=lambda: __import__('batch_profile_dialog').open_batch_profiles_dialog(self))
+        m_batch.add_command(label='Batch Edit Rules…', command=self.batch_dialog)
+        m_batch.add_command(label='Smart Batch Workflows…', command=lambda: dialogs.open_smart_batch_dialog(self))
+        m_batch.add_command(label='Rename Files…', command=self.rename_dialog)
 
         m_view = tk.Menu(parent_for_menus, tearoff=0)
         for th, lbl in (('system', 'System Theme'), ('light', 'Light Mode'), ('dark', 'Dark Mode')):
@@ -1405,7 +1409,7 @@ class App(tk.Tk):
 
         top_menus = [
             ('File', 'f', m_file), ('Edit', 'e', m_edit), ('Metadata', 'm', m_meta),
-            ('Tools', 't', m_tools), ('View', 'v', m_view), ('Help', 'h', m_help),
+            ('Document', 'd', m_doc), ('Batch', 'b', m_batch), ('View', 'v', m_view), ('Help', 'h', m_help),
         ]
         self._menu_widgets = [m for _, _, m in top_menus] + [self.recent_menu]
         self._refresh_recent_menu()
@@ -1815,6 +1819,7 @@ class App(tk.Tk):
         )
         self.empty_lbl._is_drop_overlay = True
         self.tree.bind('<<TreeviewSelect>>', self.on_select)
+        self.tree.bind('<Button-3>', self._show_book_context_menu)
 
         right = ttk.Frame(pw)
         pw.add(right, weight=3)
@@ -2538,6 +2543,75 @@ class App(tk.Tk):
             self.cover_lbl.config(image='', text='No cover')
 
     # ---------- online genre suggestions & full metadata enrichment
+    def _show_book_context_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+                self.on_select()
+        book = self.cur
+        if not book:
+            return
+        fmt = str(getattr(book, 'format_id', '') or '').lower()
+        is_epub = (fmt == 'epub')
+        is_comic = fmt in ('cbz', 'cbt', 'cb7', 'cbr')
+        epub_state = 'normal' if is_epub else 'disabled'
+        comic_state = 'normal' if is_comic else 'disabled'
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(
+            label='Preview Document…',
+            command=lambda: __import__('preview_widget').open_document_preview(self, book),
+        )
+        m.add_command(
+            label='Validate Document…',
+            command=lambda: dialogs.open_validate_documents(self, initial_scope='current'),
+        )
+        m.add_separator()
+        m.add_command(
+            label='Appearance Editor (EPUB only)…' if not is_epub else 'Appearance Editor…',
+            state=epub_state,
+            command=lambda: __import__('appearance_dialog').open_appearance_editor(self, book),
+        )
+        m.add_command(
+            label='Advanced Content Editor (EPUB only)…' if not is_epub else 'Advanced Content Editor…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_content_editor_dialog(self, book),
+        )
+        m.add_command(
+            label='Content Cleanup (EPUB only)…' if not is_epub else 'Content Cleanup…',
+            state=epub_state,
+            command=lambda: dialogs.open_content_cleanup(self),
+        )
+        m.add_command(
+            label='EPUB Repair (EPUB only)…' if not is_epub else 'EPUB Repair…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(self, book),
+        )
+        m.add_command(
+            label='Optimize Images (EPUB only)…' if not is_epub else 'Optimize Images…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_image_optimizer_dialog(self, book),
+        )
+        m.add_command(
+            label='Modernize EPUB 2 → 3 (EPUB only)…' if not is_epub else 'Modernize EPUB 2 → 3…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_epub_modernizer_dialog(self, book),
+        )
+        m.add_command(
+            label='Convert Archive (comics only)…' if not is_comic else 'Convert Archive (CBZ / CBT)…',
+            state=comic_state,
+            command=lambda: dialogs.open_convert_archive_dialog(self, [book]),
+        )
+        m.add_separator()
+        m.add_command(label='Save Current', command=self.save_current)
+        m.add_command(label='Rename Selected…', command=self.rename_dialog)
+        m.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
+        m.add_command(label='Remove Selected', command=self.remove_sel)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
     def _ui_alive(self):
         return not self.closing.is_set() and bool(self.winfo_exists())
 
@@ -4163,6 +4237,7 @@ class App(tk.Tk):
         gb_row = ttk.Frame(gen); gb_row.pack(fill='x', padx=12, pady=6)
         ttk.Button(gb_row, text='Manage Genres…', command=lambda: self.manage_genres_dialog(d)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Provider Setup Wizard…', command=lambda: self.setup_wizard_dialog(d)).pack(side='left', padx=2)
+        ttk.Button(gb_row, text='Configure EPUBCheck…', command=lambda: dialogs.open_epubcheck_setup(self, parent=d)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Export / Import Settings…', command=lambda: dialogs.open_export_import_settings(self)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Clear Recent Locations',
                    command=lambda: (self.clear_recent_locations(), messagebox.showinfo('Recent Locations', 'Saved recent folders and last-opened paths have been cleared.', parent=d))).pack(side='left', padx=2)

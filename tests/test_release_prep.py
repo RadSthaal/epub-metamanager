@@ -492,7 +492,7 @@ def test_gui_multiformat_layout_progress_and_diagnostics(tmp_path, monkeypatch):
         if sys.platform == 'win32':
             assert app._win_hicon_sm is not None and app._win_hicon_lg is not None
             assert app.menubar_frame is not None
-            assert [b.cget('text') for b in app._menu_buttons] == ['File', 'Edit', 'Metadata', 'Tools', 'View', 'Help']
+            assert [b.cget('text') for b in app._menu_buttons] == ['File', 'Edit', 'Metadata', 'Document', 'Batch', 'View', 'Help']
 
         # 0c. Dark-mode Toplevel backgrounds, themed menu bar & live theme updates across newly opened dialogs
         app.settings['theme'] = 'dark'
