@@ -210,20 +210,32 @@ def open_batch_profiles_dialog(app, parent=None):
             d.after(0, lambda: prog_lbl.config(text=f'Processing {i}/{n}: {nm}'))
 
         def _worker():
-            rep = bp.execute_batch_profile(
-                prof, targets, dry_run=dry_run, cancel_event=ev,
-                progress_cb=_prog, settings=getattr(app, 'settings', None),
-            )
+            rep = None
+            err_msg = ''
+            try:
+                rep = bp.execute_batch_profile(
+                    prof, targets, dry_run=dry_run, cancel_event=ev,
+                    progress_cb=_prog, settings=getattr(app, 'settings', None),
+                )
+            except Exception as exc:
+                err_msg = str(exc)
 
             def _done():
                 state['running'] = False
                 btn_dry.config(state='normal')
                 btn_run.config(state='normal')
                 btn_cancel.config(state='disabled')
-                prog_lbl.config(text=f'Completed ({len(rep.documents)} document(s), {rep.elapsed_ms:.0f} ms).')
-                _set_report(rep.to_text())
+                if rep is not None:
+                    prog_lbl.config(text=f'Completed ({len(rep.documents)} document(s), {rep.elapsed_ms:.0f} ms).')
+                    _set_report(rep.to_text())
+                else:
+                    prog_lbl.config(text=f'Failed: {err_msg}')
+                    _set_report(f'Batch profile execution failed:\n{err_msg}')
 
-            d.after(0, _done)
+            try:
+                d.after(0, _done)
+            except Exception:
+                state['running'] = False
 
         threading.Thread(target=_worker, daemon=True).start()
 

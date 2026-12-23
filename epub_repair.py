@@ -9,6 +9,7 @@ atomically via persistence.py.
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import os
 import posixpath
@@ -386,13 +387,20 @@ def apply_epub_repairs(
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before repair.')
         pre_errs = 0
-        base_set: set[tuple[str, str, str]] = set()
+        base_counts: Counter[tuple[str, str, str, str]] = Counter()
         if validate_native:
             base = native_validation.validate_single_document(
                 plan.path, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
             )
-            base_set = {(d.id, d.resource, d.message) for o in base for d in o.diagnostics if d.severity in ('fatal', 'error')}
-            pre_errs = len(base_set)
+            for o in base:
+                if o.cancelled:
+                    raise tx.IntegrityError(f'Baseline validation cancelled ({o.engine}).')
+                if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                    raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
+                for d in o.diagnostics:
+                    if d.severity in ('fatal', 'error'):
+                        base_counts[(o.engine, d.id, d.resource, d.message)] += 1
+            pre_errs = sum(base_counts.values())
 
         with tx.sibling(plan.path, 'repair', '.epub') as tmp:
             changed = apply_repairs_to_zip(plan.path, tmp, selected)
@@ -403,19 +411,31 @@ def apply_epub_repairs(
                 cand = native_validation.validate_single_document(
                     tmp, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
                 )
-                cand_set = {(d.id, d.resource, d.message) for o in cand for d in o.diagnostics if d.severity in ('fatal', 'error')}
-                post_errs = len(cand_set)
-                new_errs = cand_set - base_set
+                cand_counts: Counter[tuple[str, str, str, str]] = Counter()
+                for o in cand:
+                    if o.cancelled:
+                        raise tx.IntegrityError(f'Candidate validation cancelled ({o.engine}).')
+                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
+                    for d in o.diagnostics:
+                        if d.severity in ('fatal', 'error'):
+                            cand_counts[(o.engine, d.id, d.resource, d.message)] += 1
+                post_errs = sum(cand_counts.values())
+                new_errs = cand_counts - base_counts
                 if new_errs:
-                    sample = sorted(new_errs)[0]
+                    sample = sorted(new_errs.keys())[0]
                     raise tx.IntegrityError(
-                        f'Repair refused: introduced {len(new_errs)} new validation error(s) ({sample[0]}: {sample[2]}).'
+                        f'Repair refused: introduced {sum(new_errs.values())} new validation error(s) ({sample[1]}: {sample[3]}).'
                     )
             cand_snap.verify()
             plan.source_snapshot.verify()
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before publishing repair.')
             saved_bak = tx.publish_backup(plan.source_snapshot, plan.path) if backup else None
             cand_snap.verify()
             plan.source_snapshot.verify()
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before publishing repair.')
             os.replace(tmp, plan.path)
 
         warning = ''

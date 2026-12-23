@@ -17,6 +17,7 @@ Follows the host integration contract:
 from __future__ import annotations
 
 import base64
+from collections import Counter, OrderedDict
 import hashlib
 import json
 import os
@@ -228,13 +229,49 @@ def _write_candidate_zip(src_path: Path, dst_tmp: Path, replacements: tuple[Any,
                             fout.write(chunk)
 
 
-def _baseline_error_keys(outcome_list) -> set[tuple[str, str, str]]:
-    keys = set()
+_SESSION_JOURNALS_MAX = 128
+_SESSION_JOURNALS: OrderedDict[str, ea.Journal] = OrderedDict()
+
+
+def register_session_journal(post_digest_hex: str, journal: ea.Journal | None) -> None:
+    """Store a trusted recovery journal in memory keyed by post-commit SHA-256 hex."""
+    if not post_digest_hex or journal is None:
+        return
+    key = post_digest_hex.lower()
+    _SESSION_JOURNALS[key] = journal
+    _SESSION_JOURNALS.move_to_end(key)
+    while len(_SESSION_JOURNALS) > _SESSION_JOURNALS_MAX:
+        _SESSION_JOURNALS.popitem(last=False)
+
+
+def _lookup_trusted_journal(path: Path, digest_hex: str, journal_dir: Path | None = None) -> ea.Journal | None:
+    key = digest_hex.lower()
+    jp = _journal_path_for(path, journal_dir)
+    if jp is not None and jp.is_file():
+        try:
+            loaded = _load_journal(jp)
+            if loaded is not None and loaded[0].lower() == key:
+                return loaded[1]
+        except Exception:
+            pass
+    return _SESSION_JOURNALS.get(key)
+
+
+def _validation_error_counts(outcome_list) -> Counter[tuple[str, str, str, str]]:
+    counts: Counter[tuple[str, str, str, str]] = Counter()
     for o in outcome_list:
         for d in o.diagnostics:
             if d.severity in ('fatal', 'error'):
-                keys.add((d.id, d.resource, d.message))
-    return keys
+                counts[(o.engine, d.id, d.resource, d.message)] += 1
+    return counts
+
+
+def _ensure_validation_complete(outcome_list, label: str) -> None:
+    for o in outcome_list:
+        if o.cancelled:
+            raise ea.Cancelled(f'{label} validation cancelled ({o.engine}).')
+        if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+            raise tx.IntegrityError(f'{label} validation did not complete ({o.engine}: {o.status} - {o.summary}).')
 
 
 @dataclass(frozen=True)
@@ -256,6 +293,7 @@ class AppearanceApplyResult:
     post_digest: bytes | None
     warning: str = ''
     journal_saved: bool = False
+    journal: ea.Journal | None = None
 
 
 def analyze_appearance(path: Path | str, *, cancel: Callable[[], bool] | None = None) -> dict[str, Any]:
@@ -295,6 +333,7 @@ def plan_appearance(
     path: Path | str,
     config: ea.Config,
     *,
+    journal_dir: Path | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> AppearancePlanResult:
     """Compute a revision-bound appearance change plan without modifying disk."""
@@ -303,8 +342,9 @@ def plan_appearance(
     if not prot.editable:
         raise tx.IntegrityError(prot.summary)
     snap = tx.Snapshot.read(p)
+    trusted_journal = _lookup_trusted_journal(p, snap.digest.hex(), journal_dir=journal_dir)
     book = ea.read(p, revision=snap.digest.hex(), cancel=cancel)
-    review = ea.plan(book, config, cancel=cancel)
+    review = ea.plan(book, config, journal=trusted_journal, cancel=cancel)
     warnings = list(review.warnings) if hasattr(review, 'warnings') else []
     return AppearancePlanResult(
         path=p,
@@ -351,12 +391,13 @@ def _commit_bundle(
         if cancel and cancel():
             raise ea.Cancelled('Cancelled before writing candidate.')
 
-        base_errors = set()
+        base_errors: Counter[tuple[str, str, str, str]] = Counter()
         if validate_native:
             base_out = native_validation.validate_single_document(
                 path, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
             )
-            base_errors = _baseline_error_keys(base_out)
+            _ensure_validation_complete(base_out, 'Baseline')
+            base_errors = _validation_error_counts(base_out)
 
         with tx.sibling(path, 'appearance', '.epub') as tmp:
             _write_candidate_zip(path, tmp, bundle.replacements)
@@ -367,13 +408,14 @@ def _commit_bundle(
                 cand_out = native_validation.validate_single_document(
                     tmp, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
                 )
-                cand_errors = _baseline_error_keys(cand_out)
+                _ensure_validation_complete(cand_out, 'Candidate')
+                cand_errors = _validation_error_counts(cand_out)
                 new_errors = cand_errors - base_errors
                 if new_errors:
-                    sample = sorted(new_errors)[0]
+                    sample = sorted(new_errors.keys())[0]
                     raise tx.IntegrityError(
-                        f'Appearance change refused: {len(new_errors)} new validation error(s) introduced '
-                        f'({sample[0]}: {sample[2]}).'
+                        f'Appearance change refused: {sum(new_errors.values())} new validation error(s) introduced '
+                        f'({sample[1]}: {sample[3]}).'
                     )
 
             cand_snap.verify()
@@ -384,6 +426,8 @@ def _commit_bundle(
             saved_backup = tx.publish_backup(source_snapshot, path) if backup else None
             cand_snap.verify()
             source_snapshot.verify()
+            if cancel and cancel():
+                raise ea.Cancelled('Cancelled before publishing appearance change.')
             os.replace(tmp, path)
 
         warning = ''
@@ -393,6 +437,8 @@ def _commit_bundle(
             warning = 'Directory sync failed. Durability is uncertain.'
 
         j_saved = False
+        if save_journal and bundle.journal is not None:
+            register_session_journal(cand_snap.digest.hex(), bundle.journal)
         jp = _journal_path_for(path, journal_dir)
         if jp is not None:
             if clear_journal and jp.is_file():
@@ -415,6 +461,7 @@ def _commit_bundle(
             post_digest=cand_snap.digest,
             warning=warning,
             journal_saved=j_saved,
+            journal=bundle.journal if save_journal else None,
         )
 
 

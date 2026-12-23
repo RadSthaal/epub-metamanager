@@ -14,6 +14,7 @@ optimization offers no meaningful savings. Skips animated GIF, SVG, and CMYK con
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import io
 import os
@@ -427,20 +428,36 @@ def optimize_epub_images(
             val_errs = 0
             if validate_native:
                 base = native_validation.validate_single_document(p, engine='native')
-                base_errs = {(d.id, d.resource, d.message) for o in base for d in o.diagnostics if d.severity in ('fatal', 'error')}
+                base_errs: Counter[tuple[str, str, str, str]] = Counter()
+                for o in base:
+                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                        raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
+                    for d in o.diagnostics:
+                        if d.severity in ('fatal', 'error'):
+                            base_errs[(o.engine, d.id, d.resource, d.message)] += 1
                 cand = native_validation.validate_single_document(tmp, engine='native')
-                cand_errs = {(d.id, d.resource, d.message) for o in cand for d in o.diagnostics if d.severity in ('fatal', 'error')}
-                val_errs = len(cand_errs)
+                cand_errs: Counter[tuple[str, str, str, str]] = Counter()
+                for o in cand:
+                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
+                    for d in o.diagnostics:
+                        if d.severity in ('fatal', 'error'):
+                            cand_errs[(o.engine, d.id, d.resource, d.message)] += 1
+                val_errs = sum(cand_errs.values())
                 new_errs = cand_errs - base_errs
                 if new_errs:
-                    sample = sorted(new_errs)[0]
+                    sample = sorted(new_errs.keys())[0]
                     raise tx.IntegrityError(
-                        f'Image optimization refused: introduced {len(new_errs)} new validation error(s) '
-                        f'({sample[0]} in {sample[1]}: {sample[2]}).'
+                        f'Image optimization refused: introduced {sum(new_errs.values())} new validation error(s) '
+                        f'({sample[1]} in {sample[2]}: {sample[3]}).'
                     )
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before publishing optimized images.')
             saved_bak = tx.publish_backup(snap, p) if backup else None
             cand_snap.verify()
             snap.verify()
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before publishing optimized images.')
             new_size = tmp.stat().st_size
             os.replace(tmp, p)
         try:

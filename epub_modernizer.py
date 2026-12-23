@@ -11,6 +11,7 @@ Performs semantic migration (never merely changing @version):
 
 from __future__ import annotations
 
+from collections import Counter
 import datetime
 import html
 import os
@@ -236,15 +237,31 @@ def modernize_epub2_to_epub3(
             cand_snap = tx.Snapshot.read(tmp)
             if validate_native:
                 base = native_validation.validate_single_document(plan.path, engine='native')
-                base_errs = {(d.id, d.resource, d.message) for o in base for d in o.diagnostics if d.severity in ('fatal', 'error')}
+                base_errs: Counter[tuple[str, str, str, str]] = Counter()
+                for o in base:
+                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                        raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
+                    for d in o.diagnostics:
+                        if d.severity in ('fatal', 'error'):
+                            base_errs[(o.engine, d.id, d.resource, d.message)] += 1
                 cand = native_validation.validate_single_document(tmp, engine='native')
-                cand_errs = {(d.id, d.resource, d.message) for o in cand for d in o.diagnostics if d.severity in ('fatal', 'error')}
+                cand_errs: Counter[tuple[str, str, str, str]] = Counter()
+                for o in cand:
+                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
+                    for d in o.diagnostics:
+                        if d.severity in ('fatal', 'error'):
+                            cand_errs[(o.engine, d.id, d.resource, d.message)] += 1
                 if cand_errs - base_errs:
                     raise tx.IntegrityError('Modernization refused: introduced new native validation errors.')
 
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before publishing modernization.')
             saved_bak = tx.publish_backup(plan.source_snapshot, plan.path) if backup else None
             cand_snap.verify()
             plan.source_snapshot.verify()
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before publishing modernization.')
             os.replace(tmp, plan.path)
 
         warning = ''

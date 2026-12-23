@@ -15,6 +15,7 @@ Guarantees:
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import difflib
 import hashlib
 import json
@@ -607,12 +608,19 @@ def apply_content_edits(
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before applying content edits.')
 
-        base_errors = set()
+        base_errors: Counter[tuple[str, str, str, str]] = Counter()
         if validate_native:
             base_out = native_validation.validate_single_document(
                 plan.path, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
             )
-            base_errors = {(d.id, d.resource, d.message) for o in base_out for d in o.diagnostics if d.severity in ('fatal', 'error')}
+            for o in base_out:
+                if o.cancelled:
+                    raise tx.IntegrityError(f'Baseline validation cancelled ({o.engine}).')
+                if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                    raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
+                for d in o.diagnostics:
+                    if d.severity in ('fatal', 'error'):
+                        base_errors[(o.engine, d.id, d.resource, d.message)] += 1
 
         with tx.sibling(plan.path, 'contentedit', '.epub') as tmp:
             changed_entries = apply_content_edits_to_zip(plan.path, tmp, selected)
@@ -623,12 +631,20 @@ def apply_content_edits(
                 cand_out = native_validation.validate_single_document(
                     tmp, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
                 )
-                cand_errors = {(d.id, d.resource, d.message) for o in cand_out for d in o.diagnostics if d.severity in ('fatal', 'error')}
+                cand_errors: Counter[tuple[str, str, str, str]] = Counter()
+                for o in cand_out:
+                    if o.cancelled:
+                        raise tx.IntegrityError(f'Candidate validation cancelled ({o.engine}).')
+                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
+                    for d in o.diagnostics:
+                        if d.severity in ('fatal', 'error'):
+                            cand_errors[(o.engine, d.id, d.resource, d.message)] += 1
                 new_errs = cand_errors - base_errors
                 if new_errs:
-                    sample = sorted(new_errs)[0]
+                    sample = sorted(new_errs.keys())[0]
                     raise tx.IntegrityError(
-                        f'Content edit refused: {len(new_errs)} new validation error(s) ({sample[0]}: {sample[2]}).'
+                        f'Content edit refused: {sum(new_errs.values())} new validation error(s) ({sample[1]}: {sample[3]}).'
                     )
 
             cand_snap.verify()
@@ -639,6 +655,8 @@ def apply_content_edits(
             saved_backup = tx.publish_backup(plan.source_snapshot, plan.path) if backup else None
             cand_snap.verify()
             plan.source_snapshot.verify()
+            if cancel and cancel():
+                raise tx.IntegrityError('Cancelled before committing content edits.')
             os.replace(tmp, plan.path)
 
         warning = ''

@@ -19,6 +19,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+from collections import Counter
 import copy
 import json
 import os
@@ -378,12 +379,75 @@ def _doc_path(item: Any) -> Path:
     return Path(item.path).resolve() if hasattr(item, 'path') else Path(item).resolve()
 
 
-def _error_keys(outcomes) -> set[tuple[str, str, str]]:
-    return {
-        (d.id, d.resource, d.message)
-        for o in outcomes for d in o.diagnostics
-        if d.severity in ('fatal', 'error')
-    }
+def _validation_error_counts(outcomes) -> Counter[tuple[str, str, str, str]]:
+    counts: Counter[tuple[str, str, str, str]] = Counter()
+    for o in outcomes:
+        for d in o.diagnostics:
+            if d.severity in ('fatal', 'error'):
+                counts[(o.engine, d.id, d.resource, d.message)] += 1
+    return counts
+
+
+def _check_validation_outcomes(outcomes, requested_engine: str) -> tuple[bool, str, bool]:
+    """Return (ok, error_message, was_cancelled) verifying requested engines completed cleanly."""
+    expected = {'native', 'epubcheck'} if requested_engine == 'both' else {requested_engine}
+    seen: set[str] = set()
+    for o in outcomes:
+        seen.add(o.engine)
+        if o.cancelled:
+            return False, f'Validation cancelled ({o.engine}).', True
+        if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+            return False, f'Validation incomplete ({o.engine}: {o.status} - {o.summary}).', False
+    missing = expected - seen
+    if missing:
+        return False, f'Requested validation engine(s) did not execute: {sorted(missing)}.', False
+    return True, '', False
+
+
+def _map_cleanup_approved_ids(src: Path, cand_path: Path, params: dict[str, Any]) -> tuple[list[str], str]:
+    """Resolve explicit cleanup IDs on verified src and map uniquely onto cand_path by structural signature."""
+    import content_cleanup as cc
+    import epub_metadata as em
+
+    raw_ids = params.get('approved_ids')
+    if not isinstance(raw_ids, (list, tuple, set)):
+        return [], 'approved_ids must be a list of string IDs.'
+    requested = list(dict.fromkeys(raw_ids))
+    if not requested:
+        return [], ''
+
+    domains = params.get('domains') or []
+    options = dict(params.get('options') or {})
+    if params.get('promo_phrases'):
+        options['promo_phrases'] = list(params['promo_phrases'])
+
+    src_book = em.Book(src)
+    src_findings = cc.scan_epub_content(src_book, domains, options)
+    by_id = {f.finding_id: f for f in src_findings}
+    missing = [fid for fid in requested if fid not in by_id]
+    if missing:
+        return [], f'Approved cleanup finding(s) not found on verified source: {missing}'
+
+    def _sig(f) -> tuple[str, str, str, str, str]:
+        return (f.location, f.kind, f.target_path, f.sub_slot, f.before)
+
+    cand_book = em.Book(cand_path)
+    cand_findings = cc.scan_epub_content(cand_book, domains, options)
+    cand_by_sig: dict[tuple[str, str, str, str, str], list[str]] = {}
+    for cf in cand_findings:
+        cand_by_sig.setdefault(_sig(cf), []).append(cf.finding_id)
+
+    mapped: list[str] = []
+    for fid in requested:
+        sig = _sig(by_id[fid])
+        matches = cand_by_sig.get(sig, [])
+        if len(matches) != 1:
+            return [], (
+                f'Approved cleanup finding {fid} could not be uniquely mapped onto candidate '
+                f'({len(matches)} matches for {sig[0]}).'
+            )
+        mapped.append(matches[0])
+    return mapped, ''
 
 
 def preflight_batch_profile(
@@ -542,19 +606,60 @@ def execute_batch_profile(
             meta_dirty = False
             cand_doc = None
             aborted_err = ''
+            aborted_cancelled = False
             val_before_errs = 0
             val_after_errs = 0
+            pending_journals: list[Any] = []
+            dry_rename_fields: dict[str, Any] | None = None
+            source_keys_all = {os.path.normcase(str(pf_i.path)) for pf_i in preflights}
 
-            # Compute baseline validation errors if gating is requested
-            base_err_set: set[tuple[str, str, str]] = set()
-            if (val_steps or profile.policy.reject_new_errors) and src.name.lower().endswith(('.epub', '.fb2', '.cbz', '.cbt')):
-                base_val = native_validation.validate_single_document(src, engine='native')
-                base_err_set = _error_keys(base_val)
-                val_before_errs = len(base_err_set)
+            # Build complete list of requested validation runs (never silently downgrading EPUBCheck!)
+            val_requests: list[tuple[ProfileStep | None, str, str, str]] = []
+            for vs in val_steps:
+                eng = str(vs.params.get('engine') or 'native').strip().lower()
+                if eng not in ('native', 'epubcheck', 'both'):
+                    aborted_err = f'Unknown validation engine: {eng!r}'
+                    step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'refused', aborted_err))
+                    break
+                jar = str(vs.params.get('epubcheck_jar') or profile.policy.epubcheck_jar or '').strip()
+                java = str(vs.params.get('java_path') or profile.policy.java_path or 'java').strip()
+                val_requests.append((vs, eng, jar, java))
+
+            # Run baseline validation per requested engine (or native default when reject_new_errors=True)
+            base_counts_by_req: dict[int, Counter[tuple[str, str, str, str]]] = {}
+            is_validatable_ext = src.name.lower().endswith(('.epub', '.fb2', '.cbz', '.cbt'))
+            if not aborted_err and is_validatable_ext:
+                reqs_for_base = val_requests if val_requests else (
+                    [(None, 'native', '', profile.policy.java_path)] if profile.policy.reject_new_errors else []
+                )
+                for r_i, (vs, eng, jar, java) in enumerate(reqs_for_base):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled_all = True
+                        aborted_cancelled = True
+                        aborted_err = 'Cancelled before baseline validation.'
+                        break
+                    base_val = native_validation.validate_single_document(
+                        src, engine=eng, epubcheck_jar=jar, java_path=java, cancel_event=cancel_event,
+                    )
+                    ok_v, err_v, was_c = _check_validation_outcomes(base_val, eng)
+                    if not ok_v:
+                        aborted_err = err_v
+                        aborted_cancelled = was_c
+                        if was_c:
+                            cancelled_all = True
+                        if vs is not None:
+                            step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled' if was_c else 'refused', err_v))
+                        break
+                    cnt = _validation_error_counts(base_val)
+                    base_counts_by_req[r_i] = cnt
+                    val_before_errs = max(val_before_errs, sum(cnt.values()))
 
             for s in mut_steps:
+                if aborted_err:
+                    break
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled_all = True
+                    aborted_cancelled = True
                     aborted_err = 'Cancelled.'
                     step_outcomes.append(StepOutcome(s.step_id, s.operation_id, 'cancelled', 'Cancelled.'))
                     break
@@ -562,12 +667,24 @@ def execute_batch_profile(
                 is_meta_op = s.operation_id in ('metadata.edit', 'metadata.normalize', 'metadata.author_sort', 'metadata.title_sort')
                 # Flush staged metadata before non-metadata file operations run on cand_path
                 if not is_meta_op and meta_dirty and cand_doc is not None:
-                    cand_doc.save(backup=False)
+                    if not dry_run:
+                        cand_doc.save(backup=False)
+                        cand_mutated = True
+                    else:
+                        dry_rename_fields = copy.deepcopy(cand_doc.fields)
                     meta_dirty = False
                     cand_doc = None
-                    cand_mutated = True
 
                 step_params = dict(s.params)
+                # D12: Map explicit content.cleanup IDs from verified src onto cand_path
+                if s.operation_id == 'content.cleanup' and step_params.get('approved_ids') is not None:
+                    mapped_ids, map_err = _map_cleanup_approved_ids(src, cand_path, step_params)
+                    if map_err:
+                        aborted_err = map_err
+                        step_outcomes.append(StepOutcome(s.step_id, s.operation_id, 'refused', map_err))
+                        break
+                    step_params['approved_ids'] = mapped_ids
+
                 if is_meta_op:
                     step_params['commit'] = False
                     if cand_doc is None:
@@ -580,11 +697,22 @@ def execute_batch_profile(
                     dry_run=dry_run, backup=False, allow_signed_pdf=profile.policy.allow_signed_pdf,
                     cancel_event=cancel_event, settings=(settings or {}),
                 )
-                before_cand_digest = tx.Snapshot.read(cand_path).digest if (not is_meta_op and not dry_run) else None
-                pl = op.plan(target_obj, step_params, ctx)
-                rs = op.apply(target_obj, pl, ctx)
+                try:
+                    before_cand_digest = tx.Snapshot.read(cand_path).digest if (not is_meta_op and not dry_run) else None
+                    pl = op.plan(target_obj, step_params, ctx)
+                    rs = op.apply(target_obj, pl, ctx)
+                except Exception as exc:
+                    aborted_err = f'{s.operation_id}: {exc}'
+                    step_outcomes.append(StepOutcome(s.step_id, s.operation_id, 'refused', str(exc)))
+                    break
+
                 step_outcomes.append(StepOutcome(s.step_id, s.operation_id, rs.status, rs.summary, rs.warnings))
-                if rs.status == 'error':
+                if rs.status == 'cancelled':
+                    cancelled_all = True
+                    aborted_cancelled = True
+                    aborted_err = rs.summary or 'Cancelled.'
+                    break
+                if rs.status in ('error', 'refused'):
                     aborted_err = f'{s.operation_id}: {rs.summary}'
                     break
                 if rs.status == 'applied' and not dry_run:
@@ -595,61 +723,152 @@ def execute_batch_profile(
                         after_cand_digest = tx.Snapshot.read(cand_path).digest
                         if after_cand_digest != before_cand_digest:
                             cand_mutated = True
+                        if s.operation_id == 'epub.appearance' and isinstance(rs.data, dict) and rs.data.get('journal') is not None:
+                            pending_journals.append(rs.data['journal'])
+                elif dry_run and is_meta_op and cand_doc is not None and pl.changes:
+                    # Apply metadata changes in memory on temp cand_doc so dry-run rename reflects post-edit metadata
+                    dry_ctx = ops.OperationContext(
+                        dry_run=False, backup=False, allow_signed_pdf=profile.policy.allow_signed_pdf,
+                        cancel_event=cancel_event, settings=(settings or {}),
+                    )
+                    try:
+                        op.apply(cand_doc, pl, dry_ctx)
+                        dry_rename_fields = copy.deepcopy(cand_doc.fields)
+                    except Exception:
+                        pass
 
             # Flush any trailing staged metadata ONCE into the candidate
-            if not aborted_err and not dry_run and meta_dirty and cand_doc is not None:
-                try:
-                    if getattr(cand_doc, 'is_signed', False):
-                        cand_doc.save(backup=False, allow_signed=profile.policy.allow_signed_pdf)
-                    else:
-                        cand_doc.save(backup=False)
-                    cand_mutated = True
-                except Exception as exc:
-                    aborted_err = f'Metadata save failed on candidate: {exc}'
+            if not aborted_err and meta_dirty and cand_doc is not None:
+                if not dry_run:
+                    try:
+                        if getattr(cand_doc, 'is_signed', False):
+                            cand_doc.save(backup=False, allow_signed=profile.policy.allow_signed_pdf)
+                        else:
+                            cand_doc.save(backup=False)
+                        cand_mutated = True
+                    except Exception as exc:
+                        aborted_err = f'Metadata save failed on candidate: {exc}'
+                else:
+                    dry_rename_fields = copy.deepcopy(cand_doc.fields)
 
-            # Validation step / regression gate on the single combined candidate
-            if not aborted_err and (val_steps or (cand_mutated and profile.policy.reject_new_errors)):
+            # D10: Compute post-edit rename destination and check collisions BEFORE validation/commit!
+            post_rename_plan = None
+            post_planned_dest = src
+            if not aborted_err and rename_step is not None:
+                try:
+                    if not dry_run:
+                        r_doc = documents.open_document(cand_path if cand_mutated else src)
+                    else:
+                        r_doc = documents.open_document(src)
+                        if dry_rename_fields is not None:
+                            r_doc.fields = dry_rename_fields
+                    # Use src as anchor path so destination resolves in src's directory
+                    anchor_doc = copy.copy(r_doc)
+                    anchor_doc.path = src
+                    rp = renamer.preview_renames(
+                        [anchor_doc],
+                        str(rename_step.params.get('template') or '{author} - {title}'),
+                        collision_policy='skip',
+                        space_mode=str(rename_step.params.get('space_mode') or 'keep'),
+                    )[0]
+                    if rp.status == 'rename':
+                        post_planned_dest = rp.new_path.resolve(strict=False)
+                        dkey = os.path.normcase(str(post_planned_dest))
+                        if dkey in source_keys_all and dkey != os.path.normcase(str(src)):
+                            aborted_err = f'Rename destination overlaps another batch source: {post_planned_dest.name}'
+                            step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+                        elif post_planned_dest.exists() and not renamer._is_same_file(src, post_planned_dest):
+                            aborted_err = f'Rename destination already exists: {post_planned_dest.name}'
+                            step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+                        else:
+                            post_rename_plan = rp
+                    elif rp.status == 'collision':
+                        post_planned_dest = rp.new_path.resolve(strict=False)
+                        aborted_err = rp.reason or f'Rename destination already exists: {post_planned_dest.name}'
+                        step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+                except Exception as exc:
+                    aborted_err = f'Rename preflight error: {exc}'
+                    step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+
+            # Validation step / regression gate on the single combined candidate (D04)
+            if not aborted_err and (val_requests or (cand_mutated and profile.policy.reject_new_errors)):
                 target_val = cand_path if (cand_mutated and not dry_run) else src
-                eng = 'native'
-                jar = profile.policy.epubcheck_jar
-                if val_steps:
-                    eng = str(val_steps[0].params.get('engine') or 'native')
-                    jar = str(val_steps[0].params.get('epubcheck_jar') or jar)
-                if eng in ('epubcheck', 'both') and not jar:
-                    eng = 'native'
-                if target_val.name.lower().endswith(('.epub', '.fb2', '.cbz', '.cbt')):
-                    cand_val = native_validation.validate_single_document(
-                        target_val, engine=eng, epubcheck_jar=jar, java_path=profile.policy.java_path,
-                    )
-                    cand_err_set = _error_keys(cand_val)
-                    val_after_errs = len(cand_err_set)
-                    for vs in val_steps:
-                        step_outcomes.append(StepOutcome(
-                            vs.step_id, vs.operation_id, 'applied' if not dry_run else 'dry_run',
-                            f'Validation complete: {val_after_errs} error(s).',
-                        ))
-                    if cand_mutated and profile.policy.reject_new_errors and (cand_err_set - base_err_set):
-                        sample = sorted(cand_err_set - base_err_set)[0]
-                        aborted_err = f'Validation regression refused: {sample[0]} ({sample[2]})'
+                if is_validatable_ext:
+                    reqs_for_cand = val_requests if val_requests else [(None, 'native', '', profile.policy.java_path)]
+                    for r_i, (vs, eng, jar, java) in enumerate(reqs_for_cand):
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_all = True
+                            aborted_cancelled = True
+                            aborted_err = 'Cancelled before candidate validation.'
+                            if vs is not None:
+                                step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled', aborted_err))
+                            break
+                        cand_val = native_validation.validate_single_document(
+                            target_val, engine=eng, epubcheck_jar=jar, java_path=java, cancel_event=cancel_event,
+                        )
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_all = True
+                            aborted_cancelled = True
+                            aborted_err = 'Cancelled after candidate validation.'
+                            if vs is not None:
+                                step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled', aborted_err))
+                            break
+                        ok_v, err_v, was_c = _check_validation_outcomes(cand_val, eng)
+                        if not ok_v:
+                            aborted_err = err_v
+                            aborted_cancelled = was_c
+                            if was_c:
+                                cancelled_all = True
+                            if vs is not None:
+                                step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled' if was_c else 'refused', err_v))
+                            break
+                        cand_counts = _validation_error_counts(cand_val)
+                        cur_errs = sum(cand_counts.values())
+                        val_after_errs = max(val_after_errs, cur_errs)
+                        if vs is not None:
+                            step_outcomes.append(StepOutcome(
+                                vs.step_id, vs.operation_id, 'applied' if not dry_run else 'dry_run',
+                                f'Validation complete ({eng}): {cur_errs} error(s).',
+                            ))
+                        base_counts = base_counts_by_req.get(r_i, Counter())
+                        if cand_mutated and profile.policy.reject_new_errors and (cand_counts - base_counts):
+                            sample = sorted((cand_counts - base_counts).keys())[0]
+                            aborted_err = f'Validation regression refused ({sample[0]}): {sample[1]} ({sample[3]})'
+                            break
 
             # Compute dry-run rename summary
             if dry_run:
-                if rename_step is not None and pf.planned_dest is not None:
+                if rename_step is not None and not aborted_err and post_rename_plan is not None:
                     step_outcomes.append(StepOutcome(
                         rename_step.step_id, rename_step.operation_id, 'dry_run',
-                        f'Would rename to {pf.planned_dest.name}.',
+                        f'Would rename to {post_planned_dest.name}.',
                     ))
-                outcomes.append(DocumentOutcome(
-                    src, pf.planned_dest or src, 'dry_run', False, None, tuple(step_outcomes),
-                    'Dry run complete (no files modified).', val_before_errs, val_after_errs,
-                ))
+                if aborted_err:
+                    outcomes.append(DocumentOutcome(
+                        src, post_planned_dest, 'cancelled' if aborted_cancelled else 'refused',
+                        False, None, tuple(step_outcomes), aborted_err, val_before_errs, val_after_errs,
+                    ))
+                else:
+                    outcomes.append(DocumentOutcome(
+                        src, post_planned_dest, 'dry_run', False, None, tuple(step_outcomes),
+                        'Dry run complete (no files modified).', val_before_errs, val_after_errs,
+                    ))
                 continue
 
             if aborted_err:
-                st_label = 'cancelled' if aborted_err == 'Cancelled.' else 'refused'
+                st_label = 'cancelled' if aborted_cancelled else 'refused'
                 outcomes.append(DocumentOutcome(
                     src, src, st_label, False, None, tuple(step_outcomes), aborted_err,
                     val_before_errs, val_after_errs,
+                ))
+                continue
+
+            # D05: Final cancellation check before backup & atomic publication
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled_all = True
+                outcomes.append(DocumentOutcome(
+                    src, src, 'cancelled', False, None, tuple(step_outcomes),
+                    'Cancelled before publication.', val_before_errs, val_after_errs,
                 ))
                 continue
 
@@ -657,6 +876,7 @@ def execute_batch_profile(
             saved_bak = None
             committed = False
             final_path = src
+            final_post_digest_hex = ''
             if cand_mutated:
                 # Verify candidate bytes actually differ from original before publishing or creating a backup
                 if tx.Snapshot.read(cand_path).digest == snap.digest:
@@ -669,52 +889,80 @@ def execute_batch_profile(
                         shutil.copyfile(cand_path, stage_tmp)
                         tx._sync(stage_tmp)
                         stage_snap = tx.Snapshot.read(stage_tmp)
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_all = True
+                            outcomes.append(DocumentOutcome(
+                                src, src, 'cancelled', False, None, tuple(step_outcomes),
+                                'Cancelled before backup and publication.', val_before_errs, val_after_errs,
+                            ))
+                            continue
                         saved_bak = tx.publish_backup(snap, src) if profile.policy.backup else None
                         stage_snap.verify()
                         snap.verify()
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_all = True
+                            outcomes.append(DocumentOutcome(
+                                src, src, 'cancelled', False, saved_bak, tuple(step_outcomes),
+                                'Cancelled before publication.', val_before_errs, val_after_errs,
+                            ))
+                            continue
                         os.replace(stage_tmp, src)
                         committed = True
+                        final_post_digest_hex = stage_snap.digest.hex()
                     try:
                         tx._sync_dir(src.parent)
                     except OSError:
                         pass
+                if committed and final_post_digest_hex and pending_journals:
+                    try:
+                        import appearance_service as appsvc
+                        for j in pending_journals:
+                            appsvc.register_session_journal(final_post_digest_hex, j)
+                    except Exception:
+                        pass
 
             # Optional final atomic no-replace rename step using updated metadata
             if rename_step is not None:
-                try:
-                    updated_doc = documents.open_document(src)
-                    rp = renamer.preview_renames(
-                        [updated_doc],
-                        str(rename_step.params.get('template') or '{author} - {title}'),
-                        collision_policy='skip',
-                        space_mode=str(rename_step.params.get('space_mode') or 'keep'),
-                    )[0]
-                    if rp.status == 'rename':
-                        _close_open_preview(src)
-                        renamed, skipped, failed = renamer.execute_renames([rp])
-                        if renamed:
-                            final_path = rp.new_path
-                            committed = True
-                            step_outcomes.append(StepOutcome(
-                                rename_step.step_id, rename_step.operation_id, 'applied',
-                                f'Renamed to {final_path.name}.',
-                            ))
-                        elif skipped:
-                            step_outcomes.append(StepOutcome(
-                                rename_step.step_id, rename_step.operation_id, 'skipped', skipped[0][1],
-                            ))
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_all = True
+                    step_outcomes.append(StepOutcome(
+                        rename_step.step_id, rename_step.operation_id, 'cancelled', 'Cancelled before rename.',
+                    ))
+                else:
+                    try:
+                        updated_doc = documents.open_document(src)
+                        rp = renamer.preview_renames(
+                            [updated_doc],
+                            str(rename_step.params.get('template') or '{author} - {title}'),
+                            collision_policy='skip',
+                            space_mode=str(rename_step.params.get('space_mode') or 'keep'),
+                        )[0]
+                        if rp.status == 'rename':
+                            _close_open_preview(src)
+                            renamed, skipped, failed = renamer.execute_renames([rp])
+                            if renamed:
+                                final_path = rp.new_path
+                                committed = True
+                                step_outcomes.append(StepOutcome(
+                                    rename_step.step_id, rename_step.operation_id, 'applied',
+                                    f'Renamed to {final_path.name}.',
+                                ))
+                            elif skipped:
+                                step_outcomes.append(StepOutcome(
+                                    rename_step.step_id, rename_step.operation_id, 'skipped', skipped[0][1],
+                                ))
+                            else:
+                                step_outcomes.append(StepOutcome(
+                                    rename_step.step_id, rename_step.operation_id, 'refused',
+                                    failed[0][1] if failed else 'Rename failed.',
+                                ))
                         else:
                             step_outcomes.append(StepOutcome(
-                                rename_step.step_id, rename_step.operation_id, 'refused',
-                                failed[0][1] if failed else 'Rename failed.',
+                                rename_step.step_id, rename_step.operation_id, 'noop',
+                                rp.reason or 'Filename unchanged.',
                             ))
-                    else:
-                        step_outcomes.append(StepOutcome(
-                            rename_step.step_id, rename_step.operation_id, 'noop',
-                            rp.reason or 'Filename unchanged.',
-                        ))
-                except Exception as exc:
-                    step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'error', str(exc)))
+                    except Exception as exc:
+                        step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'error', str(exc)))
 
             outcomes.append(DocumentOutcome(
                 src, final_path, 'committed' if committed else 'noop', committed, saved_bak,

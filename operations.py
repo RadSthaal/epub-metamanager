@@ -746,7 +746,10 @@ class AppearanceOperation(DocumentOperation):
             controls=params.get('controls'),
             typography=params.get('typography'),
         )
-        planned = appsvc.plan_appearance(path, cfg, cancel=ctx.is_cancelled) if str(cfg.mode) != 'preview' else None
+        planned = (
+            appsvc.plan_appearance(path, cfg, journal_dir=params.get('journal_dir'), cancel=ctx.is_cancelled)
+            if str(cfg.mode) != 'preview' else None
+        )
         proposals = tuple(planned.plan.proposals) if planned else ()
         available_ids = [c.id for c in proposals]
         chosen, chosen_explicit = _resolve_approved_ids(
@@ -814,7 +817,11 @@ class AppearanceOperation(DocumentOperation):
                 f'Applied appearance to {len(res.changed_paths)} resource(s).',
                 backup_path=res.backup_path,
                 warnings=((res.warning,) if res.warning else ()),
-                data={'changed_paths': list(res.changed_paths), 'journal_saved': res.journal_saved},
+                data={
+                    'changed_paths': list(res.changed_paths),
+                    'journal_saved': res.journal_saved,
+                    'journal': res.journal,
+                },
             )
         except Exception as exc:
             return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
@@ -937,7 +944,7 @@ class ContentCleanupOperation(DocumentOperation):
         findings = cc.scan_epub_content(book, domains, options)
         chosen, chosen_explicit = _resolve_approved_ids(
             params, 'approved_ids', [f.finding_id for f in findings],
-            reject_unknown=False, label='cleanup finding',
+            reject_unknown=True, label='cleanup finding',
         )
         chosen_set = set(chosen)
         changes = tuple(
