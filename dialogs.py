@@ -3984,6 +3984,27 @@ def open_convert_archive_dialog(app, initial_books=None, save_as_mode=False):
                     dst_p = out_dir / f'{b.path.stem}_converted.{tgt}'
                 items.append((b.path, dst_p))
 
+        do_overwrite = bool(overwrite_var.get())
+        do_backup = bool(backup_var.get())
+        do_add = bool(add_loaded_var.get())
+        try:
+            plan = archive_service.plan_archive_batch(items, tgt, overwrite=do_overwrite)
+        except Exception as exc:
+            messagebox.showwarning('Convert Archive', str(exc), parent=d)
+            return
+        if plan.conflicts:
+            detail = '\n'.join(f'• {c}' for c in plan.conflicts[:8])
+            if len(plan.conflicts) > 8:
+                detail += f'\n…and {len(plan.conflicts) - 8} more conflict(s).'
+            messagebox.showwarning(
+                'Conversion Plan Conflict',
+                'No files were written because the conversion plan contains conflicting paths:\n\n'
+                f'{detail}\n\n'
+                'Choose a different output folder or adjust the selected files and try again.',
+                parent=d,
+            )
+            return
+
         state['run_id'] += 1
         rid = state['run_id']
         ev = threading.Event()
@@ -3994,9 +4015,6 @@ def open_convert_archive_dialog(app, initial_books=None, save_as_mode=False):
         tv.delete(*tv.get_children())
         pb.configure(maximum=len(items), value=0)
         status_var.set(f'Converting {len(items)} archive(s) to {tgt.upper()}…')
-        do_overwrite = bool(overwrite_var.get())
-        do_backup = bool(backup_var.get())
-        do_add = bool(add_loaded_var.get())
 
         def _worker():
             def _prog(cur, tot, name):
@@ -4011,6 +4029,7 @@ def open_convert_archive_dialog(app, initial_books=None, save_as_mode=False):
                 tgt,
                 overwrite=do_overwrite,
                 backup=do_backup,
+                plan=plan,
                 cancel=ev.is_set,
                 progress=_prog,
             )
@@ -4024,23 +4043,31 @@ def open_convert_archive_dialog(app, initial_books=None, save_as_mode=False):
                 pb.configure(value=len(items))
                 converted_paths = []
                 counts = {'converted': 0, 'refused': 0, 'failed': 0, 'cancelled': 0}
+                warn_count = 0
                 for r in results:
                     counts[r.status] = counts.get(r.status, 0) + 1
+                    label = r.status.upper()
+                    if r.committed and r.warning:
+                        label = 'CONVERTED (WARNING)'
+                        warn_count += 1
                     tv.insert(
                         '', 'end',
                         values=(
                             r.source.name,
-                            r.status.upper(),
+                            label,
                             r.entry_count if r.status == 'converted' else '—',
                             r.message,
                         ),
                     )
                     if r.status == 'converted' and r.destination is not None:
                         converted_paths.append(str(r.destination))
-                status_var.set(
+                summary_txt = (
                     f'Done: {counts["converted"]} converted, {counts["refused"]} refused, '
                     f'{counts["failed"]} failed, {counts["cancelled"]} cancelled.'
                 )
+                if warn_count:
+                    summary_txt += f' ({warn_count} with post-commit warning.)'
+                status_var.set(summary_txt)
                 if do_add and converted_paths:
                     app.load_paths(converted_paths)
 

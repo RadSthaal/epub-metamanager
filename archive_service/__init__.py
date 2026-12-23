@@ -7,11 +7,14 @@ lossless comic archive conversion with independent ordered digest verification.
 
 from .backends import open_archive, probe_optional_archive_backend
 from .converter import (
+    BatchConversionItem,
+    BatchConversionPlan,
     ConversionResult,
     NON_PRESERVED_CONTAINER_NOTES,
     SUPPORTED_CONVERSION_TARGETS,
     convert_archive,
     convert_archive_batch,
+    plan_archive_batch,
 )
 from .model import (
     ArchiveCapabilities,
@@ -53,6 +56,8 @@ __all__ = [
     'ArchiveLimits',
     'ArchiveSecurityError',
     'ArchiveUnsupportedError',
+    'BatchConversionItem',
+    'BatchConversionPlan',
     'ConversionResult',
     'DEFAULT_CACHE',
     'DEFAULT_LIMITS',
@@ -66,6 +71,7 @@ __all__ = [
     'detect_rar_flags',
     'hash_stream_bounded',
     'open_archive',
+    'plan_archive_batch',
     'probe_optional_archive_backend',
     'read_compressed_stream_bounded',
     'read_stream_bounded',
