@@ -11,6 +11,8 @@ cryptography==51.0.1
 lxml==6.2.1
 pillow==13.0.0
 pypdf==7.3.1
+tinycss2==1.5.1
+webencodings==0.6.1
 
 # Direct development, audit, and packaging dependencies
 pip-audit==2.10.1

@@ -31,6 +31,8 @@ RUNTIME_PACKAGES = {
     "pillow": ("MIT-CMU", "direct-runtime"),
     "cryptography": ("Apache-2.0 OR BSD-3-Clause", "direct-runtime"),
     "pypdf": ("BSD-3-Clause", "direct-runtime"),
+    "tinycss2": ("BSD-3-Clause", "direct-runtime"),
+    "webencodings": ("BSD-3-Clause", "transitive-runtime"),
     "cffi": ("MIT", "transitive-runtime"),
     "pycparser": ("BSD-3-Clause", "transitive-runtime"),
 }

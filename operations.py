@@ -693,6 +693,87 @@ class ContentSearchOperation(DocumentOperation):
         )
 
 
+class AppearanceOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='epub.appearance',
+        label='EPUB Appearance',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Apply reversible EPUB reading appearance (Preview/Reader/Adaptive/Forced/Restore).',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import appearance_service as appsvc
+        path = _doc_path(doc_or_path)
+        cfg = appsvc.build_config(
+            mode=params.get('mode', 'preview'),
+            theme=params.get('theme', 'light'),
+            dark=params.get('dark', 'dark'),
+            profile=params.get('profile', 'universal'),
+            controls=params.get('controls'),
+            typography=params.get('typography'),
+        )
+        planned = appsvc.plan_appearance(path, cfg, cancel=ctx.is_cancelled) if str(cfg.mode) != 'preview' else None
+        changes = tuple(
+            ChangeItem(target=p.path, summary=p.explanation, old_value=p.before, new_value=p.after, kind='update')
+            for p in (planned.plan.proposals if planned else ())
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=(planned.source_snapshot if planned else _snapshot_for(doc_or_path)),
+            changes=changes,
+            payload={
+                'config': cfg,
+                'planned': planned,
+                'chosen_ids': list(params.get('chosen_ids') or [c.id for c in (planned.plan.proposals if planned else ())]),
+                'journal_dir': params.get('journal_dir'),
+                'validate_native': bool(params.get('validate_native', True)),
+            },
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import appearance_service as appsvc
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cfg = plan.payload['config']
+        if str(cfg.mode) == 'preview':
+            prev = appsvc.preview_appearance(path, cfg, cancel=ctx.is_cancelled)
+            return OperationResult(self.capability.operation_id, path, 'applied', False, 'Generated read-only preview.', data={'preview': prev})
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No appearance proposals.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(
+                self.capability.operation_id, path, 'dry_run', False,
+                f'Would apply {len(plan.payload["chosen_ids"])} appearance proposal(s).',
+            )
+        try:
+            res = appsvc.apply_appearance(
+                plan.payload['planned'],
+                plan.payload['chosen_ids'],
+                backup=ctx.backup,
+                validate_native=plan.payload.get('validate_native', True),
+                journal_dir=plan.payload.get('journal_dir'),
+                cancel=ctx.is_cancelled,
+            )
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', res.committed,
+                f'Applied appearance to {len(res.changed_paths)} resource(s).',
+                backup_path=res.backup_path,
+                warnings=((res.warning,) if res.warning else ()),
+                data={'changed_paths': list(res.changed_paths), 'journal_saved': res.journal_saved},
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
 DEFAULT_OPERATION_REGISTRY = OperationRegistry()
 for _op in (
     MetadataEditOperation(),
@@ -701,6 +782,7 @@ for _op in (
     ProtectionAnalysisOperation(),
     NativeValidationOperation(),
     ContentSearchOperation(),
+    AppearanceOperation(),
     ArchiveConvertOperation(),
 ):
     DEFAULT_OPERATION_REGISTRY.register(_op)

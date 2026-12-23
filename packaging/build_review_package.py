@@ -12,7 +12,7 @@ EXCLUDED_DIRS = {
     '.vscode', '.idea', 'data', '.tools', '.ruff_cache', '.epubcheck_reports',
     '.vt_reports',
 }
-REQUIRED_PACKAGES = ('archive_service', 'document_audit', 'epub_audit', 'metadata_normalizer')
+REQUIRED_PACKAGES = ('archive_service', 'document_audit', 'epub_appearance', 'epub_audit', 'metadata_normalizer')
 REQUIRED_NOTICES = (
     'LICENSE',
     'PRIVACY.md',
@@ -20,6 +20,8 @@ REQUIRED_NOTICES = (
     'LICENSES/MIT-EPUB-MetaManager.txt',
     'LICENSES/BSD-2-Clause-FictionBook.txt',
     'LICENSES/MIT-Anansi-ComicInfo.txt',
+    'LICENSES/LICENSE-tinycss2.txt',
+    'LICENSES/LICENSE-webencodings.txt',
 )
 EXCLUDED_FILES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',
@@ -40,6 +42,7 @@ def allowed_review_path(rel):
     allowed = {
         'archive_service': {'.py'},
         'document_audit': {'.py'},
+        'epub_appearance': {'.py'},
         'epub_audit': {'.py'},
         'metadata_normalizer': {'.py'},
         'LICENSES': {'.txt'},

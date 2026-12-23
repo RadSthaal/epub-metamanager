@@ -20,6 +20,8 @@ Zero GPL, AGPL, LGPL, or custom-restricted runtime dependencies are included.
 | **cffi** *(transitive of `cryptography`)* | 2.1.1 | https://github.com/python-cffi/cffi | `MIT-0` | Armin Rigo, Maciej Fijalkowski | Permissive C foreign function interface (no attribution required under MIT-0; recorded for transparency). |
 | **pycparser** *(transitive of `cffi`)* | 3.12 | https://github.com/eliben/pycparser | `BSD-3-Clause` | Eli Bendersky | Retain BSD-3-Clause copyright notice. |
 | **pypdf** | 7.3.1 | https://github.com/py-pdf/pypdf | `BSD-3-Clause` | Mathieu Fenniak & pypdf contributors | Pure-Python PDF metadata (Document Info + XMP) reading/writing; retain BSD-3-Clause notice. |
+| **tinycss2** | 1.5.1 | https://github.com/Kozea/tinycss2 | `BSD-3-Clause` | Simon Sapin & Kozea contributors | Pure-Python CSS tokenizer used by `epub_appearance`; retain `LICENSES/LICENSE-tinycss2.txt`. |
+| **webencodings** *(transitive of `tinycss2`)* | 0.6.1 | https://github.com/gsnedders/python-webencodings | `BSD-3-Clause` | Simon Sapin & Geoffrey Snedders | Pure-Python WHATWG encoding labels used by `tinycss2`; retain `LICENSES/LICENSE-webencodings.txt`. |
 
 ## 2. Vendored / Derived Schema & Vocabulary Data (Distributed in Source & Packages)
 

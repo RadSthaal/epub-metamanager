@@ -1368,6 +1368,7 @@ class App(tk.Tk):
         m_tools.add_command(label='Convert Archive (CBZ / CBT)…', command=lambda: dialogs.open_convert_archive_dialog(self))
         m_tools.add_separator()
         m_tools.add_command(label='Document Preview…', command=lambda: __import__('preview_widget').open_document_preview(self, self.cur) if self.cur else None)
+        m_tools.add_command(label='Appearance Editor (EPUB)…', command=lambda: __import__('appearance_dialog').open_appearance_editor(self, self.cur) if self.cur else None)
         m_tools.add_command(label='Content Cleanup (EPUB)…', command=lambda: dialogs.open_content_cleanup(self))
         m_tools.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
         m_tools.add_separator()
