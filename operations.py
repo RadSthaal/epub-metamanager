@@ -639,6 +639,60 @@ class OperationRegistry:
         return tuple(self._ops.keys())
 
 
+class ContentSearchOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='content.search',
+        label='Content Search',
+        supported_formats=frozenset({'epub', 'fb2', 'cbz', 'cbt', 'cb7', 'cbr'}),
+        mutates_document=False,
+        supports_dry_run=True,
+        allow_read_only_format=True,
+        description='Search document text with exact Unicode NFC/casefold source-span mapping.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        path = _doc_path(doc_or_path)
+        query = str(params.get('query') or '')
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=_snapshot_for(doc_or_path),
+            changes=(ChangeItem(target=str(path), summary=f'Search for {query!r}', kind='info'),),
+            payload={
+                'query': query,
+                'case_sensitive': bool(params.get('case_sensitive', False)),
+                'whole_word': bool(params.get('whole_word', False)),
+                'regex': bool(params.get('regex', False)),
+            },
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import content_search as csearch
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would run content search.')
+        opts = csearch.SearchOptions(
+            case_sensitive=plan.payload['case_sensitive'],
+            whole_word=plan.payload['whole_word'],
+            regex=plan.payload['regex'],
+        )
+        rep = csearch.search_document(doc_or_path, plan.payload['query'], opts, cancel=ctx.is_cancelled)
+        if rep.cancelled:
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.', data={'report': rep.to_dict()})
+        if rep.error:
+            return OperationResult(self.capability.operation_id, path, 'error', False, rep.error, data={'report': rep.to_dict()})
+        return OperationResult(
+            self.capability.operation_id,
+            path,
+            'applied',
+            False,
+            f'Found {len(rep.matches)} match(es) across {rep.searched_entries} section(s).',
+            data={'report': rep.to_dict()},
+        )
+
+
 DEFAULT_OPERATION_REGISTRY = OperationRegistry()
 for _op in (
     MetadataEditOperation(),
@@ -646,6 +700,7 @@ for _op in (
     TitleSortOperation(),
     ProtectionAnalysisOperation(),
     NativeValidationOperation(),
+    ContentSearchOperation(),
     ArchiveConvertOperation(),
 ):
     DEFAULT_OPERATION_REGISTRY.register(_op)
