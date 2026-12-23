@@ -104,9 +104,11 @@ def test_search_exact_unicode_nfc_casefold_and_spans(tmp_path):
 
 
 def test_search_against_m2_oracle_if_present():
-    m2_zip = Path(__file__).resolve().parent.parent / '.epubcheck_reports' / 'GPT 6.3 Astra' / 'Road to 1.0' / 'MetaManager-v1-complete-verification.zip'
-    if not m2_zip.is_file():
-        pytest.skip('External M2 verification archive absent')
+    import os
+    raw = (os.environ.get('METAMANAGER_M2_ZIP') or '').strip()
+    m2_zip = Path(raw) if raw else None
+    if m2_zip is None or not m2_zip.is_file():
+        pytest.skip('External M2 verification archive not supplied (set METAMANAGER_M2_ZIP)')
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)

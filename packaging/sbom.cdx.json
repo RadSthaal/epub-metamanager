@@ -4,7 +4,7 @@
   "serialNumber": "urn:uuid:3ded94bf-da14-5b1e-83a3-dafc4f8f74ec",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-23T12:03:02Z",
+    "timestamp": "2026-12-23T12:29:24Z",
     "component": {
       "type": "application",
       "bom-ref": "app:EPUB-MetaManager@1.0.0-dev.2",

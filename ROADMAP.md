@@ -13,6 +13,16 @@ This document outlines completed quality milestones, the next planned developmen
 
 ---
 
+## In Progress (`v1.0.0-dev.2` — Integrated Document Workspace, Target `v1.0.0-rc.1`)
+
+- **Shared Document Foundation (Stage A):** Revision-pinned `ArchiveSession` (avoiding repeated full-archive SHA-256 hashing on warm page reads while preserving strong identity/change-stamp verification), read-only `document_protection.py` (distinguishing `none`, `drm`, `unknown_encryption`, `font_obfuscation`, `password_pdf`, `signed_pdf`, `encrypted_archive`, and `inconclusive`), and GUI-independent `operations.py` registry.
+- **Shared Document Preview & Content Search (Stages B–C):** Offline, non-executing `document_preview.py` (`EPUB`, `CBZ`/`CBT`/`CB7`/`CBR`, `FB2`, `PDF` Book Card/notice), `DocumentPreviewDialog` with "Find Selected" integration, and `content_search.py` (exact Unicode NFC/casefold/whitespace-collapse source-span mapping).
+- **EPUB Appearance Editor (Stage D):** Integrated MIT-licensed `epub_appearance` (`tinycss2==1.5.1`, `webencodings==0.6.1`, BSD-3-Clause) with `Preview Only`, `Reader Controlled`, `Adaptive Theme`, and `Forced Theme` modes, reversible host-side recovery journals, and `appearance_dialog.py`.
+- **Advanced Content Editing (Stage E):** Structured XML Find & Replace (`content_editor.py`), repeated-content detection, safe paragraph/section removal, configurable editorial protection, and mandatory technical integrity checks alongside existing URL/domain cleanup.
+- **Repair, Modernization & Optimization (Stage F):** Conservative diagnostic-driven EPUB repair (`epub_repair.py`), reference-safe image optimization (`image_optimizer.py`: Lossless, Reader Compatible, Modern/WebP, Custom), and semantic EPUB 2 → EPUB 3 modernization (`epub_modernizer.py`) retaining `toc.ncx`.
+- **Batch Processing Profiles (Stage G):** Declarative ordered multi-step workflows (`batch_profiles.py`, `batch_profile_dialog.py`) supporting save/duplicate/import/export, dry runs, preflight collision/dirty/protection checks, combined single-candidate transactions per document, validation regression gating, and structured reports.
+- **Optional `libarchive` distribution assessment:** Documented in [docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md](docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md) (`libarchive` remains optional; no third-party GPL/LGPL binaries bundled).
+
 ## Next Planned Development Version (`v1.0.0-beta.6`)
 
 The next planned development version is **`v1.0.0-beta.6`**, focusing on **shared archive infrastructure**:
