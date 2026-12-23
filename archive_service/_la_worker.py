@@ -122,6 +122,9 @@ def _bind(lib) -> None:
     lib.archive_format_name.restype = c_cp
     lib.archive_format_name.argtypes = [c_vp]
 
+    if hasattr(lib, 'archive_entry_pathname_w'):
+        lib.archive_entry_pathname_w.restype = ctypes.c_wchar_p
+        lib.archive_entry_pathname_w.argtypes = [c_vp]
     lib.archive_entry_pathname_utf8.restype = c_cp
     lib.archive_entry_pathname_utf8.argtypes = [c_vp]
     lib.archive_entry_pathname.restype = c_cp
@@ -137,12 +140,18 @@ def _bind(lib) -> None:
     if hasattr(lib, 'archive_entry_is_encrypted'):
         lib.archive_entry_is_encrypted.restype = c_int
         lib.archive_entry_is_encrypted.argtypes = [c_vp]
+    if hasattr(lib, 'archive_entry_hardlink_w'):
+        lib.archive_entry_hardlink_w.restype = ctypes.c_wchar_p
+        lib.archive_entry_hardlink_w.argtypes = [c_vp]
     if hasattr(lib, 'archive_entry_hardlink_utf8'):
         lib.archive_entry_hardlink_utf8.restype = c_cp
         lib.archive_entry_hardlink_utf8.argtypes = [c_vp]
     if hasattr(lib, 'archive_entry_hardlink'):
         lib.archive_entry_hardlink.restype = c_cp
         lib.archive_entry_hardlink.argtypes = [c_vp]
+    if hasattr(lib, 'archive_entry_symlink_w'):
+        lib.archive_entry_symlink_w.restype = ctypes.c_wchar_p
+        lib.archive_entry_symlink_w.argtypes = [c_vp]
     if hasattr(lib, 'archive_entry_symlink_utf8'):
         lib.archive_entry_symlink_utf8.restype = c_cp
         lib.archive_entry_symlink_utf8.argtypes = [c_vp]
@@ -159,6 +168,12 @@ def _err_text(lib, arc) -> str:
 
 
 def _entry_name(lib, entry) -> str:
+    # On Windows and macOS, prefer libarchive's wide-character pathname API to avoid
+    # lossy ANSI codepage transcoding (Windows) and UTF-8-MAC NFD decomposition (macOS).
+    if sys.platform in ('win32', 'darwin') and hasattr(lib, 'archive_entry_pathname_w'):
+        wname = lib.archive_entry_pathname_w(entry)
+        if wname:
+            return wname
     raw = lib.archive_entry_pathname_utf8(entry)
     if not raw:
         raw = lib.archive_entry_pathname(entry)
@@ -168,10 +183,14 @@ def _entry_name(lib, entry) -> str:
 
 
 def _entry_kind(lib, entry) -> str:
+    if hasattr(lib, 'archive_entry_hardlink_w') and lib.archive_entry_hardlink_w(entry):
+        return 'hardlink'
     if hasattr(lib, 'archive_entry_hardlink_utf8') and lib.archive_entry_hardlink_utf8(entry):
         return 'hardlink'
     if hasattr(lib, 'archive_entry_hardlink') and lib.archive_entry_hardlink(entry):
         return 'hardlink'
+    if hasattr(lib, 'archive_entry_symlink_w') and lib.archive_entry_symlink_w(entry):
+        return 'symlink'
     if hasattr(lib, 'archive_entry_symlink_utf8') and lib.archive_entry_symlink_utf8(entry):
         return 'symlink'
     if hasattr(lib, 'archive_entry_symlink') and lib.archive_entry_symlink(entry):
