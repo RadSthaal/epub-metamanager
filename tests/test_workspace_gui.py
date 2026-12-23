@@ -1,19 +1,22 @@
-"""GUI smoke and workflow tests for Stage E/F workspace dialogs and preview-to-edit handoffs."""
+"""GUI smoke and workflow tests for Stage E/F workspace dialogs, visual appearance preview,
+unified validation, menu consolidation, and preview-to-edit handoffs."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 import batch_profiles as bp
 import content_editor as cedit
 import epub_modernizer as emod
-import workspace_dialogs as wd
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 def _sha256(path: Path) -> str:
@@ -62,76 +65,112 @@ def _make_epub2(path: Path, *, title: str = 'Legacy Sample', text: str = 'Hello 
     return path
 
 
-@pytest.fixture(scope='module')
-def shared_app(tmp_path_factory):
-    import gui
-    tk_mod = pytest.importorskip('tkinter')
-    try:
-        app = gui.App()
-    except tk_mod.TclError as exc:
-        pytest.skip(f'Tk display unavailable: {exc}')
-    app.withdraw()
-    cfg = tmp_path_factory.mktemp('ws_gui_cfg')
-    app.cfg_dir = cfg
-    app.settings['backup'] = True
-    try:
-        yield app
-    finally:
-        try:
-            app.destroy()
-        except Exception:
-            pass
-
-
-def test_workspace_dialogs_open_and_close(shared_app, tmp_path: Path) -> None:
-    app = shared_app
+def test_workspace_gui_dialogs_in_subprocess(tmp_path: Path) -> None:
+    """Exercise workspace dialogs, appearance preview, unified validation, EPUBCheck setup,
+    and preview handoffs in an isolated subprocess to avoid cross-test Tk handle reuse on Windows."""
     epub = _make_epub2(tmp_path / 'sample.epub')
+    pdf = tmp_path / 'sample.pdf'
+    pdf.write_bytes(b'%PDF-1.4\n%%EOF\n')
     before = _sha256(epub)
-    d1 = wd.open_content_editor_dialog(app, epub, initial_query='Hello', initial_tab='find_replace')
-    d2 = wd.open_epub_repair_dialog(app, epub)
-    d3 = wd.open_image_optimizer_dialog(app, epub)
-    d4 = wd.open_epub_modernizer_dialog(app, epub)
-    app.update_idletasks()
-    assert all(d is not None and d.winfo_exists() for d in (d1, d2, d3, d4))
-    for d in (d1, d2, d3, d4):
-        d.destroy()
+    script = (
+        f"import pathlib, sys, tkinter as tk\n"
+        f"from unittest import mock\n"
+        f"sys.path.insert(0, {str(REPO)!r})\n"
+        f"import appearance_dialog as ad, batch_profile_dialog as bpd, dialogs, gui, preview_widget as pw, workspace_dialogs as wd\n"
+        f"try:\n"
+        f"    app = gui.App()\n"
+        f"except tk.TclError as exc:\n"
+        f"    print('SKIP_NO_DISPLAY:', exc)\n"
+        f"    sys.exit(0)\n"
+        f"app.withdraw()\n"
+        f"app.cfg_dir = pathlib.Path({str(tmp_path / 'cfg')!r})\n"
+        f"app.cfg_dir.mkdir(parents=True, exist_ok=True)\n"
+        f"app.settings['backup'] = True\n"
+        f"epub = pathlib.Path({str(epub)!r})\n"
+        f"pdf = pathlib.Path({str(pdf)!r})\n"
+        f"try:\n"
+        f"    # 1. Stage E/F dialogs open and close cleanly\n"
+        f"    ds = [\n"
+        f"        wd.open_content_editor_dialog(app, epub, initial_query='Hello', initial_tab='find_replace'),\n"
+        f"        wd.open_epub_repair_dialog(app, epub),\n"
+        f"        wd.open_image_optimizer_dialog(app, epub),\n"
+        f"        wd.open_epub_modernizer_dialog(app, epub),\n"
+        f"    ]\n"
+        f"    app.update_idletasks()\n"
+        f"    assert all(d is not None and d.winfo_exists() for d in ds)\n"
+        f"    for d in ds: d.destroy()\n"
+        f"    # 2. Non-EPUB rejected\n"
+        f"    with mock.patch.object(wd.messagebox, 'showinfo') as m_info:\n"
+        f"        assert wd.open_content_editor_dialog(app, pdf) is None\n"
+        f"        assert wd.open_epub_repair_dialog(app, pdf) is None\n"
+        f"        assert wd.open_image_optimizer_dialog(app, pdf) is None\n"
+        f"        assert wd.open_epub_modernizer_dialog(app, pdf) is None\n"
+        f"        assert m_info.call_count == 4\n"
+        f"    # 3. Document Preview opens with handoffs\n"
+        f"    pd = pw.open_document_preview(app, epub)\n"
+        f"    app.update_idletasks()\n"
+        f"    assert pd is not None and pd.winfo_exists()\n"
+        f"    pd.destroy()\n"
+        f"    # 4. Appearance Editor visual preview opens read-only with real chapter content and closes cleanly\n"
+        f"    ap = ad.open_appearance_editor(app, epub)\n"
+        f"    app.update_idletasks()\n"
+        f"    assert ap is not None and ap.winfo_exists()\n"
+        f"    # Walk children to confirm SafeXhtmlPane loaded real chapter text (not fallback error)\n"
+        f"    texts = []\n"
+        f"    stack = [ap]\n"
+        f"    while stack:\n"
+        f"        w = stack.pop()\n"
+        f"        if isinstance(w, tk.Text):\n"
+        f"            texts.append(w.get('1.0', 'end'))\n"
+        f"        stack.extend(w.winfo_children())\n"
+        f"    assert any('Hello repeated world.' in t for t in texts), f'Preview missing chapter text: {{texts}}'\n"
+        f"    ap.destroy()\n"
+        f"    # 5. Batch Profiles dialog opens cleanly\n"
+        f"    bp_dlg = bpd.open_batch_profiles_dialog(app)\n"
+        f"    app.update_idletasks()\n"
+        f"    assert bp_dlg is not None and bp_dlg.winfo_exists()\n"
+        f"    bp_dlg.destroy()\n"
+        f"    # 6. Shared EPUBCheck setup & unified validation wrappers open cleanly\n"
+        f"    ec_setup = dialogs.open_epubcheck_setup(app)\n"
+        f"    app.update_idletasks()\n"
+        f"    assert ec_setup is not None and ec_setup.winfo_exists()\n"
+        f"    ec_setup.destroy()\n"
+        f"    print('WORKSPACE_GUI_OK')\n"
+        f"finally:\n"
+        f"    app.destroy()\n"
+    )
+    cp = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=60, env=dict(os.environ))
+    assert cp.returncode == 0, f'Subprocess failed:\nSTDOUT:\n{cp.stdout}\nSTDERR:\n{cp.stderr}'
+    if 'SKIP_NO_DISPLAY:' in cp.stdout:
+        pytest.skip(cp.stdout.strip())
+    assert 'WORKSPACE_GUI_OK' in cp.stdout
     assert _sha256(epub) == before
 
 
-def test_workspace_dialogs_reject_non_epub(shared_app, tmp_path: Path) -> None:
-    app = shared_app
-    pdf = tmp_path / 'sample.pdf'
-    pdf.write_bytes(b'%PDF-1.4\n%%EOF\n')
-    with mock.patch.object(wd.messagebox, 'showinfo') as m_info:
-        assert wd.open_content_editor_dialog(app, pdf) is None
-        assert wd.open_epub_repair_dialog(app, pdf) is None
-        assert wd.open_image_optimizer_dialog(app, pdf) is None
-        assert wd.open_epub_modernizer_dialog(app, pdf) is None
-        assert m_info.call_count == 4
-
-
-def test_tools_menu_exposes_stage_ef_dialogs() -> None:
-    gui_src = (Path(__file__).resolve().parent.parent / 'gui.py').read_text(encoding='utf-8')
+def test_menu_consolidation_and_context_menu() -> None:
+    gui_src = (REPO / 'gui.py').read_text(encoding='utf-8')
+    for top in ("('File', 'f', m_file)", "('Edit', 'e', m_edit)", "('Metadata', 'm', m_meta)",
+                "('Document', 'd', m_doc)", "('Batch', 'b', m_batch)", "('View', 'v', m_view)", "('Help', 'h', m_help)"):
+        assert top in gui_src, f'Missing top-level menu: {top}'
     for label in (
         'Advanced Content Editor (EPUB)…',
         'EPUB Repair…',
         'Optimize Images & Resources (EPUB)…',
         'Modernize EPUB 2 to EPUB 3…',
+        'Configure EPUBCheck…',
+        'Validate Documents…',
+        'def _show_book_context_menu',
     ):
-        assert label in gui_src, f'Missing Tools menu entry: {label}'
+        assert label in gui_src, f'Missing consolidated menu item: {label}'
+    # Legacy duplicate menu entries retired
+    assert "label='Validate Current Document…'" not in gui_src
+    assert "label='Validate EPUB with EPUBCheck…'" not in gui_src
 
 
-def test_preview_widget_exposes_epub_handoffs(shared_app, tmp_path: Path) -> None:
-    src = (Path(__file__).resolve().parent.parent / 'preview_widget.py').read_text(encoding='utf-8')
-    for label in ('Find & Replace Selected…', 'Propose Removal…', 'Cleanup Rule…'):
-        assert label in src, f'Missing preview handoff: {label}'
-    app = shared_app
-    import preview_widget as pw
-    epub = _make_epub2(tmp_path / 'preview_handoff.epub')
-    dlg = pw.open_document_preview(app, epub)
-    app.update_idletasks()
-    assert dlg is not None and dlg.winfo_exists()
-    dlg.destroy()
+def test_preview_widget_exposes_epub_handoffs_and_tech_toggle() -> None:
+    src = (REPO / 'preview_widget.py').read_text(encoding='utf-8')
+    for label in ('Find & Replace Selected…', 'Propose Removal…', 'Cleanup Rule…', 'Technical Details', '◀ Prev Match', 'Next Match ▶'):
+        assert label in src, f'Missing preview control: {label}'
 
 
 def test_content_editor_manual_vs_batch_parity(tmp_path: Path) -> None:
@@ -184,7 +223,8 @@ def test_add_step_to_batch_profile_persistence(tmp_path: Path) -> None:
     prof = bp.make_default_cleanup_and_style_profile()
     step = bp.ProfileStep(
         step_id='rep1', operation_id='epub.repair', label='EPUB Safe Repair',
-        params={'validate_native': True}, enabled=True,
+        params={'validate_native': True, 'require_epubcheck': True, 'epubcheck_jar': '', 'java_path': 'java'},
+        enabled=True,
     )
     updated = bp.BatchProfile(
         profile_id=prof.profile_id, name=prof.name, description=prof.description,
@@ -193,4 +233,5 @@ def test_add_step_to_batch_profile_persistence(tmp_path: Path) -> None:
     store.put(updated)
     reloaded = bp.ProfileStore(cfg / 'batch_profiles.json').get(prof.profile_id)
     assert reloaded is not None
-    assert any(s.operation_id == 'epub.repair' for s in reloaded.steps)
+    rep_step = next(s for s in reloaded.steps if s.operation_id == 'epub.repair')
+    assert rep_step.params.get('require_epubcheck') is True

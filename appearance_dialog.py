@@ -126,7 +126,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
         sess = state.get('session')
         if sess is None or getattr(sess, 'is_closed', True):
             try:
-                sess = dprev.open_preview_session(target_path)
+                sess = dprev.DocumentPreviewSession(target_path)
                 state['session'] = sess
                 dprev.DEFAULT_PREVIEW_MANAGER.register(sess)
             except Exception:

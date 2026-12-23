@@ -459,3 +459,103 @@ def test_modernize_epubcheck_gate(tmp_path, monkeypatch, case):
             )
         assert _sha256(ep) == before
 
+
+@pytest.mark.parametrize('dry', [True, False])
+def test_d10_cleanup_publisher_converging_rename_preflight(tmp_path, dry):
+    a = _make_epub(tmp_path / 'pub_a.epub', title='Title 0')
+    b = _make_epub(tmp_path / 'pub_b.epub', title='Title 1')
+    for idx, p in enumerate((a, b)):
+        d = _members(p)
+        pub = f'<dc:publisher>Press https://example.invalid/{idx}</dc:publisher>'.encode('utf-8')
+        d['OEBPS/book.opf'] = d['OEBPS/book.opf'].replace(b'</metadata>', pub + b'</metadata>')
+        _write_zip(p, d)
+    before = {p.name: _sha256(p) for p in (a, b)}
+    prof = _profile(
+        ('content.cleanup', {'domains': ['example.invalid'], 'options': {'clean_metadata': True}}),
+        ('file.rename', {'template': '{publisher}'}),
+    )
+    pfs = bp.preflight_batch_profile(prof, [a, b])
+    assert all(not pf.allowed and 'Duplicate rename destination' in pf.reason for pf in pfs)
+    rep = bp.execute_batch_profile(prof, [a, b], dry_run=dry)
+    assert all(doc.status == 'refused' and not doc.committed for doc in rep.documents)
+    assert {p.name: _sha256(p) for p in tmp_path.glob('*.epub')} == before
+
+
+def test_d10_multiple_enabled_rename_steps_rejected(tmp_path):
+    a = _make_epub(tmp_path / 'r1.epub', title='Alpha')
+    b = _make_epub(tmp_path / 'r2.epub', title='Beta')
+    prof = _profile(
+        ('file.rename', {'template': '{title}'}),
+        ('file.rename', {'template': '{year}'}),
+    )
+    with pytest.raises(ValueError, match='more than one enabled file.rename'):
+        bp.validate_profile_dict(prof.to_dict())
+    pfs = bp.preflight_batch_profile(prof, [a, b])
+    assert all(not pf.allowed and 'multiple enabled file.rename' in pf.reason for pf in pfs)
+
+
+@pytest.mark.parametrize('op_id', ['content.find_replace', 'epub.repair', 'epub.modernize'])
+def test_require_epubcheck_preserved_and_enforced_in_operations(tmp_path, op_id):
+    if op_id == 'epub.modernize':
+        ep = _make_epub(tmp_path / 'req_ec.epub', version='2.0', with_guide=True)
+        params = {'validate_native': True, 'require_epubcheck': True, 'epubcheck_jar': '', 'reject_new_errors': True}
+    elif op_id == 'epub.repair':
+        ep = _make_epub(tmp_path / 'req_ec.epub', extra={'OEBPS/cover.png': b'\x89PNG\r\n\x1a\n'})
+        d = _members(ep)
+        d['OEBPS/book.opf'] = d['OEBPS/book.opf'].replace(
+            b'</manifest>',
+            b'<item id="cov" href="cover.png" media-type="image/jpeg"/></manifest>',
+        )
+        _write_zip(ep, d)
+        params = {'validate_native': True, 'require_epubcheck': True, 'epubcheck_jar': ''}
+    else:
+        ep = _make_epub(tmp_path / 'req_ec.epub')
+        params = {'query': 'FIRST', 'replacement': 'SECOND', 'validate_native': True, 'require_epubcheck': True, 'epubcheck_jar': ''}
+    before = _sha256(ep)
+    op = ops.DEFAULT_OPERATION_REGISTRY.get(op_id)
+    ctx = ops.OperationContext(dry_run=False, backup=False, settings={})
+    pl = op.plan(ep, params, ctx)
+    res = op.apply(ep, pl, ctx)
+    assert not res.committed and res.status in ('error', 'refused', 'unavailable')
+    assert 'epubcheck' in res.summary.lower()
+    assert _sha256(ep) == before
+
+
+def test_document_preview_chapter_title_fallbacks(tmp_path):
+    import document_preview as dprev
+
+    # EPUB 2 with NCX label fallback
+    v2 = _make_epub(tmp_path / 'ncx_titles.epub', version='2.0', nested_ncx=True)
+    sess2 = dprev.DocumentPreviewSession(v2)
+    try:
+        assert sess2.sections[0].title == 'Ch 1'
+        assert sess2.sections[0].resource_path == 'OEBPS/one.xhtml'
+        assert sess2.sections[1].title == 'Ch 2'
+    finally:
+        sess2.close()
+
+    # EPUB 3 without nav labels: falls back to XHTML heading / <title>
+    v3 = _make_epub(
+        tmp_path / 'heading_titles.epub',
+        version='3.0',
+        body_one='<h1>Opening Chapter</h1><p>Text.</p>',
+    )
+    d = _members(v3)
+    d.pop('OEBPS/toc.ncx', None)
+    d['OEBPS/book.opf'] = d['OEBPS/book.opf'].replace(
+        b'<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>', b'',
+    )
+    d['OEBPS/nav.xhtml'] = (
+        b'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+        b'<head><title>Nav</title></head><body><nav epub:type="toc"><ol></ol></nav></body></html>'
+    )
+    _write_zip(v3, d)
+    sess3 = dprev.DocumentPreviewSession(v3)
+    try:
+        assert sess3.sections[0].title == 'Opening Chapter'
+        assert sess3.sections[0].resource_path == 'OEBPS/one.xhtml'
+        assert sess3.sections[1].title == 'Two'
+    finally:
+        sess3.close()
+
+
