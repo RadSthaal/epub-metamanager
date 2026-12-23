@@ -531,3 +531,103 @@ def test_bsdtar_index_preserves_true_archive_order_over_sorted_mtree(tmp_path):
     assert [e.path for e in h.entries()] == ['a.jpg', 'B.jpg']
     assert [e.index for e in h.entries()] == [0, 1]
 
+
+# ---------------------------------------------------------------------------
+# Destination namespace binding & verified candidate publication invariants
+# ---------------------------------------------------------------------------
+
+def test_redirected_dangling_symlink_refused_after_plan(tmp_path):
+    src = _make_cbz(tmp_path / 'source.cbz', [('page.jpg', b'original')])
+    dst = tmp_path / 'dest.cbz'
+    other = tmp_path / 'unapproved.cbz'
+    src_bytes = src.read_bytes()
+
+    items = [(src, dst)]
+    plan = arc.plan_archive_batch(items, 'cbz')
+
+    def _inject_symlink(*_args):
+        try:
+            dst.symlink_to(other)
+        except OSError as exc:
+            pytest.skip(f'Symlink creation unavailable on this platform: {exc}')
+
+    results = arc.convert_archive_batch(items, 'cbz', plan=plan, progress=_inject_symlink)
+    assert len(results) == 1
+    assert results[0].status == 'refused'
+    assert results[0].committed is False
+    assert src.read_bytes() == src_bytes
+    assert dst.is_symlink()
+    assert not other.exists()
+
+
+def test_live_symlink_destination_refused_even_with_overwrite(tmp_path):
+    src = _make_cbz(tmp_path / 'source.cbz', [('page.jpg', b'original')])
+    real = tmp_path / 'real_target.cbz'
+    _make_cbz(real, [('page.jpg', b'keep-me')])
+    real_before = real.read_bytes()
+    link = tmp_path / 'dest.cbz'
+    try:
+        link.symlink_to(real)
+    except OSError as exc:
+        pytest.skip(f'Symlink creation unavailable on this platform: {exc}')
+
+    with pytest.raises(arc.ArchiveSecurityError):
+        arc.convert_archive(src, link, 'cbz', overwrite=True)
+    assert real.read_bytes() == real_before
+    assert link.is_symlink()
+
+
+def test_parent_directory_substitution_refused(tmp_path):
+    src = _make_cbz(tmp_path / 'source.cbz', [('page.jpg', b'original')])
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    dst = out_dir / 'dest.cbz'
+
+    with pytest.raises(tx.ExternalChange, match='parent directory'):
+        arc.convert_archive(src, dst, 'cbz', approved_dest_parent_id=(0, 0))
+    assert not dst.exists()
+
+
+def test_changed_temp_during_backup_refused_before_replace(tmp_path):
+    src = _make_cbz(tmp_path / 'source.cbz', [('page.jpg', b'original')])
+    dst = tmp_path / 'dest.cbz'
+    _make_cbz(dst, [('page.jpg', b'previous')])
+    src_before = src.read_bytes()
+    dst_before = dst.read_bytes()
+    orig_backup = tx.publish_backup
+
+    def _tamper(*args, **kw):
+        res = orig_backup(*args, **kw)
+        cands = [p for p in tmp_path.iterdir() if 'convert' in p.name and p.is_file()]
+        assert len(cands) == 1
+        _make_cbz(cands[0], [('page.jpg', b'changed!')])
+        return res
+
+    with patch.object(tx, 'publish_backup', _tamper):
+        with pytest.raises(tx.ExternalChange):
+            arc.convert_archive(src, dst, 'cbz', overwrite=True)
+
+    assert src.read_bytes() == src_before
+    assert dst.read_bytes() == dst_before
+    assert not [p for p in tmp_path.iterdir() if 'convert' in p.name]
+
+
+def test_changed_temp_before_no_replace_refused(tmp_path):
+    src = _make_cbz(tmp_path / 'source.cbz', [('page.jpg', b'original')])
+    dst = tmp_path / 'new.cbz'
+    src_before = src.read_bytes()
+    orig_verify = converter._verify_output_independent
+
+    def _verify_then_tamper(tmp_p, *args, **kw):
+        orig_verify(tmp_p, *args, **kw)
+        _make_cbz(tmp_p, [('page.jpg', b'changed!')])
+
+    with patch.object(converter, '_verify_output_independent', _verify_then_tamper):
+        with pytest.raises(tx.ExternalChange):
+            arc.convert_archive(src, dst, 'cbz', overwrite=False)
+
+    assert src.read_bytes() == src_before
+    assert not dst.exists()
+    assert not [p for p in tmp_path.iterdir() if 'convert' in p.name]
+
+

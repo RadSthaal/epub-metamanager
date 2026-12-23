@@ -10,13 +10,16 @@ Explicitly refused:
 
 Publication boundary:
   Cooperative directory locking serializes cooperating writers only; it does not
-  prevent arbitrary external processes from modifying paths. Immediately before
-  the irreversible atomic replacement / no-replace link (the cancellation point
-  of no return), source revision, destination revision or approved absence, and
-  cancellation are all rechecked under the directory lock. Once the atomic link
-  or replacement succeeds, the output is treated as committed: subsequent
-  synchronization or post-publish check faults are reported as committed outcomes
-  with warnings rather than safe-to-retry failures.
+  prevent arbitrary external or same-user privileged processes from modifying
+  paths. Destination approvals bind the intended destination namespace (never
+  following a symlink or reparse point on the destination leaf) and the parent
+  directory identity. Verified candidate archives are bound to a snapshot before
+  and after independent verification, revalidated after backup publication and
+  directly before the irreversible atomic replacement / no-replace link (the
+  cancellation point of no return). Once the atomic link or replacement
+  succeeds, the output is treated as committed: subsequent synchronization or
+  post-publish check faults are reported as committed outcomes with warnings
+  rather than safe-to-retry failures.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import stat
 import tarfile
 import time
 import unicodedata
@@ -39,6 +43,7 @@ from .policy import (
     ArchiveError,
     ArchiveLimitError,
     ArchiveLimits,
+    ArchiveSecurityError,
     ArchiveUnsupportedError,
     DEFAULT_LIMITS,
     check_cancel,
@@ -85,6 +90,7 @@ class BatchConversionItem:
     require_absent_dest: bool
     overwrite: bool
     error: str = ''
+    dest_parent_id: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +102,87 @@ class BatchConversionPlan:
     @property
     def ok(self) -> bool:
         return not self.conflicts
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """Return True if path is a symbolic link (including dangling) or Windows reparse point."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode):
+        return True
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+    attrs = getattr(lst, 'st_file_attributes', 0)
+    return bool(reparse_flag and (attrs & reparse_flag))
+
+
+def _dir_identity(path: Path) -> tuple[int, int] | None:
+    """Return (st_dev, st_ino) for a real directory (never following a symlink/reparse point)."""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(lst.st_mode) or _is_link_or_reparse(path):
+        return None
+    return (int(lst.st_dev), int(lst.st_ino))
+
+
+def _bind_destination_path(raw_dst: Path | str) -> tuple[Path, tuple[int, int] | None]:
+    """Bind a destination to its intended namespace without following a leaf symlink.
+
+    Resolves only the parent directory so a dangling or live symlink at the
+    destination leaf can never redirect checks or publication to another path.
+    """
+    p = Path(os.path.abspath(os.fspath(raw_dst)))
+    if not p.name or p.name in ('.', '..'):
+        raise ArchiveSecurityError(f'Unsafe destination path: {raw_dst!r}')
+    if _is_link_or_reparse(p):
+        raise ArchiveSecurityError(
+            f'Destination path is a symbolic link or reparse point; refusing redirection: {p.name!r}'
+        )
+    if os.path.lexists(p.parent) and _is_link_or_reparse(p.parent):
+        raise ArchiveSecurityError(
+            f'Destination parent directory is a symbolic link or reparse point: {p.parent}'
+        )
+    parent = p.parent.resolve(strict=False)
+    if os.path.lexists(parent) and _is_link_or_reparse(parent):
+        raise ArchiveSecurityError(
+            f'Destination parent directory is a symbolic link or reparse point: {parent}'
+        )
+    bound_dst = parent / p.name
+    if _is_link_or_reparse(bound_dst):
+        raise ArchiveSecurityError(
+            f'Destination path is a symbolic link or reparse point; refusing redirection: {bound_dst.name!r}'
+        )
+    return bound_dst, _dir_identity(parent)
+
+
+def _verify_destination_namespace(dst: Path, expected_parent_id: tuple[int, int] | None) -> None:
+    """Reject newly introduced links, reparse points, or parent-directory substitution."""
+    if _is_link_or_reparse(dst):
+        raise ArchiveSecurityError(
+            f'Destination path became a symbolic link or reparse point: {dst.name!r}'
+        )
+    parent = dst.parent
+    if _is_link_or_reparse(parent):
+        raise ArchiveSecurityError(
+            f'Destination parent directory became a symbolic link or reparse point: {parent}'
+        )
+    try:
+        resolved_parent = parent.resolve(strict=True)
+    except OSError as exc:
+        raise tx.ExternalChange(f'Destination parent directory is no longer accessible: {exc}') from exc
+    if os.path.normcase(str(resolved_parent)) != os.path.normcase(str(parent)):
+        raise ArchiveSecurityError(
+            f'Destination parent directory path changed or contains a symlink: {parent}'
+        )
+    if expected_parent_id is not None:
+        cur_id = _dir_identity(parent)
+        if cur_id != expected_parent_id:
+            raise tx.ExternalChange(
+                f'Destination parent directory was substituted ({parent}); refusing publication.'
+            )
 
 
 def _norm_path_key(path: Path) -> str:
@@ -130,6 +217,19 @@ def _verify_snapshot_scope(snap: tx.Snapshot, target: Path, label: str) -> None:
     """Reject approval snapshots whose recorded path does not correspond to target."""
     if not isinstance(snap, tx.Snapshot):
         raise ArchiveError(f'Invalid {label} approval snapshot.')
+    if label == 'destination':
+        if _is_link_or_reparse(target) or _is_link_or_reparse(snap.path):
+            raise ArchiveSecurityError(
+                f'Destination approval snapshot or target is a symbolic link or reparse point: {target.name!r}'
+            )
+        snap_parent = os.path.normcase(str(snap.path.parent.resolve(strict=False)))
+        tgt_parent = os.path.normcase(str(target.parent.resolve(strict=False)))
+        if snap_parent != tgt_parent or os.path.normcase(snap.path.name) != os.path.normcase(target.name):
+            raise ArchiveError(
+                f'Destination approval snapshot path mismatch: '
+                f'approved {snap.path.name!r} does not match {target.name!r}.'
+            )
+        return
     snap_norm = os.path.normcase(str(snap.path.resolve(strict=False)))
     tgt_norm = os.path.normcase(str(target.resolve(strict=False)))
     if snap_norm != tgt_norm:
@@ -217,19 +317,57 @@ def _verify_output_independent(
 def _publish_no_replace(tmp_path: Path, dst_path: Path) -> None:
     """Atomically publish tmp_path to dst_path only if dst_path does not exist.
 
-    Directory synchronization intentionally runs AFTER the caller marks the
-    publication as committed so a post-commit sync error is reported as a
-    committed outcome with a warning rather than a failed write.
+    On POSIX, links directly within the opened parent directory fd (O_NOFOLLOW)
+    to prevent leaf/parent symlink redirection. Directory synchronization
+    intentionally runs AFTER the caller marks publication as committed so a
+    post-commit sync error is reported as a committed warning rather than a
+    safe-to-retry failure.
     """
+    if _is_link_or_reparse(dst_path):
+        raise ArchiveSecurityError(
+            f'Destination path is a symbolic link or reparse point: {dst_path.name!r}'
+        )
     if os.name == 'nt':
         # Windows os.rename fails atomically when destination already exists.
         os.rename(tmp_path, dst_path)
     else:
-        os.link(tmp_path, dst_path, follow_symlinks=False)
+        dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+        dir_fd = os.open(dst_path.parent, dir_flags)
         try:
-            tmp_path.unlink()
-        except OSError:
-            pass
+            os.link(
+                tmp_path.name,
+                dst_path.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+                follow_symlinks=False,
+            )
+            try:
+                os.unlink(tmp_path.name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        finally:
+            os.close(dir_fd)
+
+
+def _replace_in_bound_dir(tmp_path: Path, dst_path: Path, expected_parent_id: tuple[int, int] | None) -> None:
+    """Atomically replace dst_path with tmp_path while verifying bound parent directory identity."""
+    if os.name == 'nt':
+        if _is_link_or_reparse(dst_path) or _is_link_or_reparse(tmp_path):
+            raise ArchiveSecurityError('Symbolic link or reparse point detected at publication boundary.')
+        os.replace(tmp_path, dst_path)
+        return
+    dir_flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    dir_fd = os.open(dst_path.parent, dir_flags)
+    try:
+        if expected_parent_id is not None:
+            fst = os.fstat(dir_fd)
+            if (int(fst.st_dev), int(fst.st_ino)) != expected_parent_id:
+                raise tx.ExternalChange(
+                    f'Destination parent directory was substituted ({dst_path.parent}); refusing replacement.'
+                )
+        os.replace(tmp_path.name, dst_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 class _BoundedTempWriter:
@@ -305,6 +443,7 @@ def convert_archive(
     backup: bool = True,
     approved_source_snapshot: tx.Snapshot | None = None,
     approved_dest_snapshot: tx.Snapshot | None = None,
+    approved_dest_parent_id: tuple[int, int] | None = None,
     require_absent_dest: bool = False,
     limits: ArchiveLimits = DEFAULT_LIMITS,
     cancel: Callable[[], bool] | None = None,
@@ -319,12 +458,16 @@ def convert_archive(
 
     Cancellation point of no return: the atomic ``os.replace`` /
     ``_publish_no_replace`` call under ``tx.directory_lock(dst.parent)``.
-    Source revision, destination revision (or absence), and cancellation are
+    Source revision, destination namespace/parent identity, destination revision
+    (or absence), verified candidate snapshot, and cancellation are all
     rechecked immediately after backup publication and directly before that call.
     """
     t0 = time.perf_counter()
     src = Path(src_path).resolve()
-    dst = Path(dst_path).resolve()
+    dst, initial_parent_id = _bind_destination_path(dst_path)
+    expected_parent_id = (
+        approved_dest_parent_id if approved_dest_parent_id is not None else initial_parent_id
+    )
     tgt = _validate_target_format(target_format)
 
     if _path_alias_keys(src) & _path_alias_keys(dst):
@@ -338,6 +481,9 @@ def convert_archive(
         src_snapshot.verify()
     else:
         src_snapshot = tx.Snapshot.read(src)
+
+    if os.path.lexists(dst.parent):
+        _verify_destination_namespace(dst, expected_parent_id)
 
     if approved_dest_snapshot is not None:
         if require_absent_dest:
@@ -359,7 +505,7 @@ def convert_archive(
         expected_dst_snap = None
         enforce_absent = True
     elif overwrite:
-        if os.path.lexists(dst) and dst.is_file():
+        if os.path.lexists(dst) and not _is_link_or_reparse(dst) and dst.is_file():
             expected_dst_snap = tx.Snapshot.read(dst)
             enforce_absent = False
         elif os.path.lexists(dst):
@@ -377,6 +523,9 @@ def convert_archive(
 
     check_cancel(cancel)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if expected_parent_id is None:
+        expected_parent_id = _dir_identity(dst.parent)
+    _verify_destination_namespace(dst, expected_parent_id)
 
     published = False
     backup_path: Path | None = None
@@ -395,6 +544,11 @@ def convert_archive(
             raise ArchiveError('Source archive contains no regular files to convert.')
 
         with tx.sibling(dst, 'convert', suffix=f'.{tgt}') as tmp:
+            if os.name != 'nt':
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
             file_iter = iter(handle.iter_entries_bytes(cancel=cancel, progress=progress))
             if tgt == 'cbz':
                 with _BoundedTempWriter(tmp, limits.max_temp_bytes) as bounded_out:
@@ -503,23 +657,35 @@ def convert_archive(
 
             tx._sync(tmp)
             check_cancel(cancel)
+            candidate_snap = tx.Snapshot.read(tmp)
             _verify_output_independent(tmp, tgt, manifest, limits)
+            candidate_snap.verify()
             src_snapshot.verify()
+
+            def _verify_candidate_unchanged() -> None:
+                if _is_link_or_reparse(tmp):
+                    raise ArchiveSecurityError('Temporary candidate archive became a symbolic link or reparse point.')
+                candidate_snap.verify()
 
             # Cooperative directory lock coordinates cooperating writers only.
             with tx.directory_lock(dst.parent):
                 check_cancel(cancel)
+                _verify_destination_namespace(dst, expected_parent_id)
                 src_snapshot.verify()
+                _verify_candidate_unchanged()
                 if expected_dst_snap is not None:
                     expected_dst_snap.verify()
                     if backup and dst.is_file():
                         backup_path = tx.publish_backup(expected_dst_snap, dst, '.bak')
-                    # Recheck source, destination, and cancellation immediately after backup
-                    # and directly before the irreversible atomic replacement (point of no return).
+                    # Recheck source, destination namespace/revision, verified candidate
+                    # identity+bytes, and cancellation immediately after backup and directly
+                    # before the irreversible atomic replacement (point of no return).
                     check_cancel(cancel)
+                    _verify_destination_namespace(dst, expected_parent_id)
                     src_snapshot.verify()
                     expected_dst_snap.verify()
-                    os.replace(tmp, dst)
+                    _verify_candidate_unchanged()
+                    _replace_in_bound_dir(tmp, dst, expected_parent_id)
                     published = True
                 else:
                     if enforce_absent and os.path.lexists(dst):
@@ -527,7 +693,9 @@ def convert_archive(
                             f'Destination appeared concurrently ({dst.name}); refusing to overwrite.'
                         )
                     check_cancel(cancel)
+                    _verify_destination_namespace(dst, expected_parent_id)
                     src_snapshot.verify()
+                    _verify_candidate_unchanged()
                     if os.path.lexists(dst):
                         raise ArchiveError(
                             f'Destination appeared concurrently ({dst.name}); refusing to overwrite.'
@@ -602,9 +770,28 @@ def plan_archive_batch(
         approved snapshot (if existing and overwrite=True) or explicit absence.
     """
     tgt = _validate_target_format(target_format)
-    resolved_pairs: list[tuple[Path, Path]] = [
-        (Path(s).resolve(), Path(d).resolve()) for s, d in items
-    ]
+    conflicts: list[str] = []
+    seen_conflicts: set[str] = set()
+
+    def _add_conflict(msg: str) -> None:
+        if msg not in seen_conflicts:
+            seen_conflicts.add(msg)
+            conflicts.append(msg)
+
+    resolved_pairs: list[tuple[Path, Path]] = []
+    dest_parent_ids: list[tuple[int, int] | None] = []
+    for idx, (s, d) in enumerate(items):
+        src_p = Path(s).resolve()
+        try:
+            dst_p, p_id = _bind_destination_path(d)
+        except ArchiveError as exc:
+            _add_conflict(f'Job {idx + 1} destination refused: {exc}')
+            p_raw = Path(os.path.abspath(os.fspath(d)))
+            dst_p = p_raw.parent / p_raw.name
+            p_id = None
+        resolved_pairs.append((src_p, dst_p))
+        dest_parent_ids.append(p_id)
+
     src_alias_map: dict[tuple[str, object], list[tuple[int, Path]]] = {}
     dst_alias_map: dict[tuple[str, object], list[tuple[int, Path]]] = {}
 
@@ -613,14 +800,6 @@ def plan_archive_batch(
             src_alias_map.setdefault(key, []).append((idx, src))
         for key in _path_alias_keys(dst):
             dst_alias_map.setdefault(key, []).append((idx, dst))
-
-    conflicts: list[str] = []
-    seen_conflicts: set[str] = set()
-
-    def _add_conflict(msg: str) -> None:
-        if msg not in seen_conflicts:
-            seen_conflicts.add(msg)
-            conflicts.append(msg)
 
     for idx, (_src, dst) in enumerate(resolved_pairs):
         for key in _path_alias_keys(dst):
@@ -695,6 +874,7 @@ def plan_archive_batch(
                 require_absent_dest=req_absent,
                 overwrite=overwrite,
                 error=err,
+                dest_parent_id=dest_parent_ids[idx],
             )
         )
 
@@ -723,7 +903,11 @@ def convert_archive_batch(
     if plan is None:
         plan = plan_archive_batch(items, tgt, overwrite=overwrite)
     else:
-        expected_pairs = [(Path(s).resolve(), Path(d).resolve()) for s, d in items]
+        def _dst_pair(d: Path | str) -> Path:
+            raw_d = Path(os.path.abspath(os.fspath(d)))
+            return raw_d.parent.resolve(strict=False) / raw_d.name
+
+        expected_pairs = [(Path(s).resolve(), _dst_pair(d)) for s, d in items]
         plan_pairs = [(it.source, it.destination) for it in plan.items]
         if expected_pairs != plan_pairs or plan.target_format != _validate_target_format(tgt):
             raise ArchiveError('Batch conversion plan does not match the requested items or target format.')
@@ -780,6 +964,7 @@ def convert_archive_batch(
                 backup=backup,
                 approved_source_snapshot=item.source_snapshot,
                 approved_dest_snapshot=item.dest_snapshot,
+                approved_dest_parent_id=item.dest_parent_id,
                 require_absent_dest=item.require_absent_dest,
                 limits=limits,
                 cancel=cancel,
