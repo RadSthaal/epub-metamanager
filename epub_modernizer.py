@@ -260,6 +260,47 @@ def modernize_epub2_to_epub3(
                     m_el.set('property', 'dcterms:modified')
                     m_el.text = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
+                # Migrate legacy OPF 2 opf:role and opf:file-as attributes on creator/contributor to EPUB 3 refines
+                all_ids = {
+                    (el.get('id') or '').strip()
+                    for el in opf.iter()
+                    if isinstance(el.tag, str) and (el.get('id') or '').strip()
+                }
+                existing_refines = {
+                    ((m.get('refines') or '').strip(), (m.get('property') or '').strip())
+                    for m in meta.xpath('./*[local-name()="meta" and @refines and @property]')
+                }
+                person_seq = 1
+                opf_role_attr = f'{{{OPF_NS}}}role'
+                opf_file_as_attr = f'{{{OPF_NS}}}file-as'
+                for p_el in meta.xpath('./*[local-name()="creator" or local-name()="contributor"]'):
+                    role_val = p_el.attrib.pop(opf_role_attr, None)
+                    file_as_val = p_el.attrib.pop(opf_file_as_attr, None)
+                    if role_val is None and file_as_val is None:
+                        continue
+                    pid = (p_el.get('id') or '').strip()
+                    if not pid:
+                        while f'person-{person_seq}' in all_ids:
+                            person_seq += 1
+                        pid = f'person-{person_seq}'
+                        person_seq += 1
+                        p_el.set('id', pid)
+                        all_ids.add(pid)
+                    ref_target = f'#{pid}'
+                    if role_val and role_val.strip() and (ref_target, 'role') not in existing_refines:
+                        rm = etree.SubElement(meta, f'{{{OPF_NS}}}meta')
+                        rm.set('refines', ref_target)
+                        rm.set('property', 'role')
+                        rm.set('scheme', 'marc:relators')
+                        rm.text = role_val.strip()
+                        existing_refines.add((ref_target, 'role'))
+                    if file_as_val and file_as_val.strip() and (ref_target, 'file-as') not in existing_refines:
+                        fm = etree.SubElement(meta, f'{{{OPF_NS}}}meta')
+                        fm.set('refines', ref_target)
+                        fm.set('property', 'file-as')
+                        fm.text = file_as_val.strip()
+                        existing_refines.add((ref_target, 'file-as'))
+
                 # Migrate cover meta -> properties="cover-image"
                 cov_meta = meta.xpath('./*[local-name()="meta" and @name="cover"]')
                 if cov_meta:
