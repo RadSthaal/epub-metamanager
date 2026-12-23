@@ -282,7 +282,7 @@ def test_d09_d10_d12_d13_profile_schema_rename_cleanup_and_idempotence(tmp_path)
         _profile(('metadata.edit', {'rules': [{'field': 'title', 'op': 'set', 'a': 'Updated'}]}), ('file.rename', {'template': '{title}'})),
         [ep], dry_run=True,
     ).documents[0]
-    assert dry.final_path.name == 'Updated.epub' and dry.status == 'refused'
+    assert dry.status == 'refused' and not dry.committed and 'Updated.epub' in dry.summary
     live = bp.execute_batch_profile(
         _profile(('metadata.edit', {'rules': [{'field': 'title', 'op': 'set', 'a': 'Updated'}]}), ('file.rename', {'template': '{title}'})),
         [ep], dry_run=False,
@@ -330,3 +330,132 @@ def test_d14_d15_d17_nested_ncx_landmarks_and_sbom(tmp_path):
     assert by_name['epub_appearance']['licenses'][0]['license']['id'] == 'MIT'
     we_role = {p['name']: p['value'] for p in by_name['webencodings']['properties']}['epub-metamanager:role']
     assert we_role == 'direct-runtime'
+
+
+def test_d12_multi_occurrence_shift_and_intervening_mutation_refusal(tmp_path):
+    link = '<a href="https://example.invalid/promo">Buy now</a>'
+    ep = _make_epub(
+        tmp_path / 'shift.epub',
+        body_one=f'<p id="ad">A {link} B {link} C {link}</p>',
+        body_two='<p id="keep">Keep me.</p>',
+    )
+    before = _sha256(ep)
+    params = {'domains': ['example.invalid'], 'options': {'keep_link_text': False}}
+    op = ops.DEFAULT_OPERATION_REGISTRY.get('content.cleanup')
+    pl = op.plan(ep, params, ops.OperationContext(dry_run=True))
+    ids = [fid for fid in pl.payload['approved_ids'] if fid.startswith('hyperlink:')]
+    assert len(ids) == 3
+
+    # Coalesced same-config steps remove A and B while keeping C intact
+    prof_same = _profile(
+        ('content.cleanup', dict(params, approved_ids=[ids[0]])),
+        ('content.cleanup', dict(params, approved_ids=[ids[1]])),
+    )
+    r_same = bp.execute_batch_profile(prof_same, [ep]).documents[0]
+    assert r_same.committed
+    ad = etree.fromstring(_members(ep)['OEBPS/one.xhtml']).xpath('//*[@id="ad"]')[0]
+    assert len(ad) == 1 and ad[0].text == 'Buy now' and (ad.text or '').rstrip().endswith('C')
+
+    # Intervening structural mutation (different-config cleanup or find/replace) refuses second explicit-ID cleanup
+    ep2 = _make_epub(
+        tmp_path / 'shift_refuse.epub',
+        body_one=f'<p id="p1">Intro phrase.</p><p id="ad">A {link} B {link} C {link}</p>',
+        body_two='<p id="keep">Keep me.</p>',
+    )
+    before2 = _sha256(ep2)
+    pl2 = op.plan(ep2, params, ops.OperationContext(dry_run=True))
+    ids2 = [fid for fid in pl2.payload['approved_ids'] if fid.startswith('hyperlink:')]
+    prof_intervening = _profile(
+        ('content.find_replace', {'query': 'Intro phrase.', 'replacement': 'Changed intro.'}),
+        ('content.cleanup', dict(params, approved_ids=[ids2[1]])),
+    )
+    r_ref = bp.execute_batch_profile(prof_intervening, [ep2]).documents[0]
+    assert r_ref.status == 'refused' and not r_ref.committed
+    assert _sha256(ep2) == before2
+
+
+@pytest.mark.parametrize('dry', [True, False])
+def test_d10_cross_batch_post_edit_rename_collision(tmp_path, dry):
+    a = _make_epub(tmp_path / 'book_a.epub', title='First Title')
+    b = _make_epub(tmp_path / 'book_b.epub', title='Second Title')
+    before = {p.name: _sha256(p) for p in (a, b)}
+    prof = _profile(
+        ('metadata.edit', {'rules': [{'field': 'title', 'op': 'set', 'a': 'Updated'}]}),
+        ('file.rename', {'template': '{title}'}),
+    )
+    pfs = bp.preflight_batch_profile(prof, [a, b])
+    assert all(not pf.allowed and 'Duplicate rename destination' in pf.reason for pf in pfs)
+    rep = bp.execute_batch_profile(prof, [a, b], dry_run=dry)
+    assert all(d.status == 'refused' and not d.committed for d in rep.documents)
+    assert {p.name: _sha256(p) for p in tmp_path.glob('*.epub')} == before
+
+
+@pytest.mark.parametrize('engine', ['epubcheck', 'both'])
+def test_d04_registry_reports_unavailable_epubcheck(tmp_path, engine):
+    ep = _make_epub(tmp_path / 'val.epub')
+    before = _sha256(ep)
+    op = ops.DEFAULT_OPERATION_REGISTRY.get('validation.native')
+    ctx = ops.OperationContext(dry_run=False)
+    pl = op.plan(ep, {'engine': engine, 'epubcheck_jar': str(tmp_path / 'missing.jar')}, ctx)
+    res = op.apply(ep, pl, ctx)
+    assert not res.committed and _sha256(ep) == before
+    assert res.status in ('unavailable', 'refused', 'error')
+    assert 'epubcheck' in res.summary.lower()
+
+
+def test_d16_missing_font_obfuscation_resource_inconclusive(tmp_path):
+    enc = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+        'xmlns:enc="http://www.w3.org/2001/04/xmlenc#">'
+        '<enc:EncryptedData>'
+        '<enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+        '<enc:CipherData><enc:CipherReference URI="OEBPS/absent.bin"/></enc:CipherData>'
+        '</enc:EncryptedData></encryption>'
+    ).encode('utf-8')
+    ep = _make_epub(tmp_path / 'missing_font.epub', extra={'META-INF/encryption.xml': enc})
+    before = _sha256(ep)
+    r = dp.analyze_protection(ep)
+    assert _sha256(ep) == before
+    assert r.status == dp.PROTECTION_FONT_OBFUSCATION
+    assert r.confidence == 'inconclusive' and r.editable
+    assert 'absent.bin' in ' '.join(r.notes)
+
+
+@pytest.mark.parametrize('case', ['new', 'failed', 'cancelled', 'same'])
+def test_modernize_epubcheck_gate(tmp_path, monkeypatch, case):
+    import dialogs
+    ep = _make_epub(tmp_path / 'mod_v2.epub', version='2.0', with_guide=True, nested_ncx=True)
+    before = _sha256(ep)
+    fake_jar = tmp_path / 'fake.jar'
+    fake_jar.write_bytes(b'jar')
+
+    def fake_cli(path, jar, **kw):
+        v = etree.fromstring(_members(Path(path))['OEBPS/book.opf']).get('version')
+        if v.startswith('3') and case in ('failed', 'cancelled'):
+            return {'ok': False, 'cancelled': (case == 'cancelled'), 'error': 'synthetic error'}
+        count = 1 if (case == 'same' or v.startswith('3')) else 0
+        return {
+            'ok': True,
+            'tool_version': 'SIMULATED',
+            'counts': {'ERROR': count},
+            'diagnostics': [{'code': 'HTM-004', 'path': 'OEBPS/one.xhtml', 'severity': 'ERROR', 'message': 'DOCTYPE'}] * count,
+        }
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', fake_cli)
+    mplan = emod.evaluate_epub2_modernization(ep)
+    assert mplan.eligible
+    if case == 'same':
+        res = emod.modernize_epub2_to_epub3(
+            mplan, backup=True, validate_native=True,
+            epubcheck_jar=str(fake_jar), reject_new_errors=True,
+        )
+        assert res.committed and res.backup_path is not None
+    else:
+        with pytest.raises(Exception):
+            emod.modernize_epub2_to_epub3(
+                mplan, backup=True, validate_native=True,
+                epubcheck_jar=str(fake_jar), reject_new_errors=True,
+            )
+        assert _sha256(ep) == before
+

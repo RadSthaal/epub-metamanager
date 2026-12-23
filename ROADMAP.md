@@ -13,44 +13,36 @@ This document outlines completed quality milestones, the next planned developmen
 
 ---
 
-## In Progress (`v1.0.0-dev.2` — Integrated Document Workspace, Target `v1.0.0-rc.1`)
+## In Progress (`1.0.0-dev.2` — Integrated Document Workspace, Target `v1.0.0-rc.1`)
 
 - **Shared Document Foundation (Stage A):** Revision-pinned `ArchiveSession` (avoiding repeated full-archive SHA-256 hashing on warm page reads while preserving strong identity/change-stamp verification), read-only `document_protection.py` (distinguishing `none`, `drm`, `unknown_encryption`, `font_obfuscation`, `password_pdf`, `signed_pdf`, `encrypted_archive`, and `inconclusive`), and GUI-independent `operations.py` registry.
-- **Shared Document Preview & Content Search (Stages B–C):** Offline, non-executing `document_preview.py` (`EPUB`, `CBZ`/`CBT`/`CB7`/`CBR`, `FB2`, `PDF` Book Card/notice), `DocumentPreviewDialog` with "Find Selected" integration, and `content_search.py` (exact Unicode NFC/casefold/whitespace-collapse source-span mapping).
+- **Shared Document Preview & Content Search (Stages B–C):** Offline, non-executing `document_preview.py` (`EPUB`, `CBZ`/`CBT`/`CB7`/`CBR`, `FB2`, `PDF` Book Card/notice), `DocumentPreviewDialog` with "Find Selected" and Preview-to-Edit handoffs (`Find & Replace Selected…`, `Propose Removal…`, `Cleanup Rule…`), and `content_search.py` (exact Unicode NFC/casefold/whitespace-collapse source-span mapping).
 - **EPUB Appearance Editor (Stage D):** Integrated MIT-licensed `epub_appearance` (`tinycss2==1.5.1`, `webencodings==0.6.1`, BSD-3-Clause) with `Preview Only`, `Reader Controlled`, `Adaptive Theme`, and `Forced Theme` modes, reversible host-side recovery journals, and `appearance_dialog.py`.
-- **Advanced Content Editing (Stage E):** Structured XML Find & Replace (`content_editor.py`), repeated-content detection, safe paragraph/section removal, configurable editorial protection, and mandatory technical integrity checks alongside existing URL/domain cleanup.
-- **Repair, Modernization & Optimization (Stage F):** Conservative diagnostic-driven EPUB repair (`epub_repair.py`), reference-safe image optimization (`image_optimizer.py`: Lossless, Reader Compatible, Modern/WebP, Custom), and semantic EPUB 2 → EPUB 3 modernization (`epub_modernizer.py`) retaining `toc.ncx`.
-- **Batch Processing Profiles (Stage G):** Declarative ordered multi-step workflows (`batch_profiles.py`, `batch_profile_dialog.py`) supporting save/duplicate/import/export, dry runs, preflight collision/dirty/protection checks, combined single-candidate transactions per document, validation regression gating, and structured reports.
-- **Optional `libarchive` distribution assessment:** Documented in [docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md](docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md) (`libarchive` remains optional; no third-party GPL/LGPL binaries bundled).
+- **Advanced Content Editing (Stage E):** Structured XML Find & Replace (`content_editor.py`), repeated-content detection, safe paragraph/section removal, configurable editorial protection, and mandatory technical integrity checks alongside existing URL/domain cleanup, exposed interactively via `workspace_dialogs.py` (**Tools → Advanced Content Editor (EPUB)…**).
+- **Repair, Modernization & Optimization (Stage F):** Conservative diagnostic-driven EPUB repair (`epub_repair.py`), reference-safe image optimization (`image_optimizer.py`: Lossless, Reader Compatible, Modern/WebP, Custom), and semantic EPUB 2 → EPUB 3 modernization (`epub_modernizer.py`) retaining `toc.ncx` with optional official EPUBCheck validation gating, exposed interactively via `workspace_dialogs.py` (**Tools → EPUB Repair…**, **Tools → Optimize Images & Resources (EPUB)…**, **Tools → Modernize EPUB 2 to EPUB 3…**).
+- **Batch Processing Profiles (Stage G):** Declarative ordered multi-step workflows (`batch_profiles.py`, `batch_profile_dialog.py`) supporting save/duplicate/import/export, dry runs, post-edit rename collision preflight, compatible explicit-ID cleanup coalescing, combined single-candidate transactions per document, validation regression gating, and structured reports, plus "Add to Batch Profile…" handoffs from interactive dialogs.
+- **Shared Archive Service (Milestone 1, completed on `integration/v1.0`):** Consolidated resource budgets, archive path-safety rules, signature validation, and lossless CBZ/CBT conversion (`archive_service/`), plus read-only optional `libarchive` support for CB7/CBR (documented in [docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md](docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md); no third-party GPL/LGPL binaries bundled).
 
-## Next Planned Development Version (`v1.0.0-beta.6`)
-
-The next planned development version is **`v1.0.0-beta.6`**, focusing on **shared archive infrastructure**:
-
-- **Shared Archive Service:** Consolidate shared resource budgets, archive path-safety rules, signature validation, and common read/write container abstractions across supported archive-backed formats without weakening the independent validation boundary between document editors and `document_audit`/`epub_audit` (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
-- **Common security policies & reporting:** Standardize archive and XML resource-limit policies, container error classification, and diagnostic reporting across modules.
-- **Foundation for future archive formats:** Prepare clean, reusable container boundaries so future archive formats (`CB7`, `CBR`, `FB2.BZ2`, `FB2.XZ`) can be evaluated and integrated cleanly without duplicating archive-safety logic, while preserving the existing EPUB ZIP implementation unless a demonstrated need justifies changing it.
+*(Historical planning note: Earlier plans for separate `v1.0.0-beta.6`–`v1.0.0-beta.10` releases were superseded by the consolidated `integration/v1.0` programme targeting `v1.0.0-rc.1`.)*
 
 ---
 
-## Potential Future Directions (Post-`beta.6`, Not Yet Implemented)
+## Potential Future Directions (Post-`v1.0.0-rc.1`, Not Yet Implemented)
 
-### 1. Shared Preview & Change Plans
-- **Shared document preview & consistent cross-module change plans:** Align Batch Edit, Normalization, Content Cleanup, and future repair/appearance proposals under a shared reviewable plan and preview model.
+### 1. EPUB Authoring & Navigation
+- **EPUB Pack / Unpack tooling:** Safe directory-based pack/unpack workflow built on reviewable transactions.
+- **Interactive TOC editor:** Visual editing of EPUB navigation documents (`nav.xhtml` and `toc.ncx`).
 
-### 2. Extended Archive Formats
-- **Comic archive expansion:** Investigate safe reading/writing for `CB7` (7z), reading and lossless conversion for `CBR` (RAR), and lossless comic archive conversion (`CBR` → `CBZ`/`CBT`).
-- **Additional FictionBook wrappers:** Evaluate `FB2.BZ2` and `FB2.XZ` support and pluggable archive backends where permissive, safe dependencies exist.
+### 2. Additional Formats & Validation
+- **Full PDF preview & structural validation:** In-app PDF page preview and opt-in or native PDF structural validation (currently deferred; Book Card/notice preview is supported).
+- **MOBI / AZW3 (KF8):** Evaluation only, strictly where reliable open-source handling without proprietary tooling is practical. See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md).
+- **KEPUB export:** Optional Kobo EPUB export under evaluation.
 
-### 3. Preview and Appearance
-- **Document Preview Engine:** Rich offline preview with chapter navigation, comic page preview, PDF preview, and Book Card Preview.
-- **Appearance Engine (deferred reference module):** Future optional EPUB reading appearance workflow supporting **Preview Only**, **Reader Controlled**, **Adaptive Theme**, and **Forced Theme** modes, predefined/custom themes, contrast/typography/CSS analysis, E-Ink simulation, revision-aware restoration planning, and physical e-reader compatibility profiles.
+### 3. Optional Collection Functionality & Interoperability
+- **Optional collection indexing & watched folders:** Opt-in, non-mandatory library indexing, watched folders, saved searches, and expanded collection-wide consistency workflows.
+- **External tool interoperability:** Optional integration points with external reader/validation workflows without introducing mandatory external dependencies.
 
-### 4. Repair and Conversion
-- **EPUB Repair & Optimization:** Internal reference repair, navigation (`nav`/`ncx`) editing, resource optimization, EPUB 2 to EPUB 3 conversion, and EPUB Pack/Unpack tooling built strictly on reviewable transactions.
-- **Additional ebook formats & conversion (evaluation only):** Evaluate `MOBI` and `AZW3` feasibility and safe document conversion only where reliable open-source handling without proprietary tooling is practical. See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md).
-- **Native PDF validation:** Investigate feasible native or opt-in PDF structural validation (currently deferred).
-
-### 5. Optional Collection Functionality & Cross-Platform Distribution
-- **Optional collection workflows:** Watched folders, optional ephemeral/opt-in library indexing (never mandatory), saved searches, and expanded collection-wide consistency workflows.
-- **Cross-platform desktop verification & code signing:** Native bare-metal Linux (Ubuntu 22.04 / Debian / Fedora) and macOS (`arm64` / `x64`) interactive desktop verification, Windows Authenticode signing via SignPath Foundation, macOS code signing/notarization, and optional AppImage/DMG packages.
+### 4. Cross-Platform Distribution & Signing
+- **Code signing & notarization:** Windows Authenticode signing (e.g. via SignPath Foundation) and macOS code signing/notarization.
+- **Additional packaging formats:** AppImage and DMG distribution packages, plus native bare-metal Linux (Ubuntu 22.04 / Debian / Fedora) and macOS (`arm64` / `x64`) interactive desktop verification.
+- **Optional bundled `libarchive`:** Re-evaluate optional distribution packaging only if licensing, provenance, and maintenance trade-offs warrant it (currently optional OS-provided only).
