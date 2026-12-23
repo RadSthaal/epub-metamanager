@@ -276,6 +276,12 @@ class ArchiveHandle(ABC):
     def close(self) -> None:
         """Release any open underlying handles."""
 
+    def open_session(self, *, verify_mode: str = 'pinned'):
+        """Return a revision-pinned ArchiveSession wrapping this handle (caller owns handle lifecycle)."""
+        from .session import ArchiveSession
+
+        return ArchiveSession(self, owns_handle=False, verify_mode=verify_mode)
+
     def __enter__(self) -> ArchiveHandle:
         return self
 

@@ -1,0 +1,646 @@
+"""GUI-independent shared document operation interfaces and registry.
+
+Designed so individual editing workflows, preview/search/appearance modules, and
+future Batch Processing Profiles share one declarative, revision-bound, capability-
+and protection-aware operation contract with zero Tkinter dependencies.
+"""
+
+from __future__ import annotations
+
+import copy
+import threading
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import archive_service
+import batch
+import document_protection as dp
+import native_validation
+import persistence as tx
+
+MUTATING_BLOCKED_STATUSES = frozenset({
+    dp.PROTECTION_DRM,
+    dp.PROTECTION_UNKNOWN_ENCRYPTION,
+    dp.PROTECTION_PASSWORD_PDF,
+    dp.PROTECTION_ENCRYPTED_ARCHIVE,
+    dp.PROTECTION_INCONCLUSIVE,
+})
+
+
+@dataclass(frozen=True)
+class OperationCapability:
+    operation_id: str
+    label: str
+    supported_formats: frozenset[str]
+    mutates_document: bool = True
+    requires_optional_backend: bool = False
+    supports_dry_run: bool = True
+    allow_read_only_format: bool = False
+    description: str = ''
+
+
+@dataclass(frozen=True)
+class CapabilityCheck:
+    allowed: bool
+    reason: str = ''
+    requires_confirmation: bool = False
+    protection: dp.ProtectionReport | None = None
+
+
+@dataclass
+class OperationContext:
+    dry_run: bool = False
+    backup: bool = True
+    allow_signed_pdf: bool = False
+    cancel_event: threading.Event | None = None
+    progress_cb: Callable[[int, int, str], None] | None = None
+    settings: dict[str, Any] = field(default_factory=dict)
+
+    def is_cancelled(self) -> bool:
+        return bool(self.cancel_event is not None and self.cancel_event.is_set())
+
+
+@dataclass(frozen=True)
+class ChangeItem:
+    target: str
+    summary: str
+    old_value: Any = None
+    new_value: Any = None
+    kind: str = 'update'  # 'update' | 'remove' | 'add' | 'convert' | 'info'
+
+
+@dataclass(frozen=True)
+class OperationPlan:
+    operation_id: str
+    document_path: Path
+    source_snapshot: tx.Snapshot | None
+    changes: tuple[ChangeItem, ...]
+    notes: tuple[str, ...] = ()
+    requires_confirmation: bool = False
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_noop(self) -> bool:
+        return not self.changes
+
+
+@dataclass(frozen=True)
+class OperationResult:
+    operation_id: str
+    document_path: Path
+    status: str  # 'applied' | 'dry_run' | 'noop' | 'skipped' | 'refused' | 'cancelled' | 'error'
+    committed: bool
+    summary: str
+    backup_path: Path | None = None
+    output_path: Path | None = None
+    warnings: tuple[str, ...] = ()
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+def _doc_path(doc_or_path: Any) -> Path:
+    return Path(doc_or_path.path) if hasattr(doc_or_path, 'path') else Path(doc_or_path)
+
+
+def _doc_format_id(doc_or_path: Any) -> str:
+    caps = getattr(doc_or_path, 'capabilities', None)
+    if caps is not None and getattr(caps, 'format_id', None):
+        return str(caps.format_id).lower()
+    p = _doc_path(doc_or_path)
+    low = p.name.lower()
+    for compound in ('.fb2.zip', '.fb2.gz', '.fb2.bz2', '.fb2.xz'):
+        if low.endswith(compound):
+            return 'fb2'
+    ext = p.suffix.lower()
+    return {
+        '.epub': 'epub',
+        '.pdf': 'pdf',
+        '.fb2': 'fb2',
+        '.fbz': 'fb2',
+        '.cbz': 'cbz',
+        '.cbt': 'cbt',
+        '.cb7': 'cb7',
+        '.cbr': 'cbr',
+    }.get(ext, ext.lstrip('.') or 'unknown')
+
+
+def check_document_capability(
+    doc_or_path: Any,
+    capability: OperationCapability,
+    *,
+    protection: dp.ProtectionReport | None = None,
+    allow_signed_pdf: bool = False,
+) -> CapabilityCheck:
+    """Check whether an operation is supported and safe on a document or path."""
+    fmt_id = _doc_format_id(doc_or_path)
+    caps = getattr(doc_or_path, 'capabilities', None)
+    if capability.supported_formats and fmt_id not in capability.supported_formats:
+        return CapabilityCheck(False, f'{capability.label} is not supported for {fmt_id.upper()} documents.')
+
+    if capability.mutates_document and not capability.allow_read_only_format:
+        if caps is not None and getattr(caps, 'is_read_only', False):
+            return CapabilityCheck(False, f'{fmt_id.upper()} is read-only; convert before modifying.')
+        if fmt_id in ('cb7', 'cbr'):
+            return CapabilityCheck(False, f'{fmt_id.upper()} is read-only; convert to CBZ or CBT first.')
+
+    needs_backend = capability.requires_optional_backend or (
+        fmt_id in ('cb7', 'cbr') and (caps is None or getattr(caps, 'requires_optional_backend', True))
+    )
+    if needs_backend:
+        probe = archive_service.probe_optional_archive_backend()
+        if probe.get('available') != '1':
+            return CapabilityCheck(
+                False,
+                probe.get('note') or f'Optional libarchive backend unavailable for {fmt_id.upper()}.',
+            )
+
+    prot = protection if protection is not None else getattr(doc_or_path, 'protection', None)
+    if prot is None:
+        prot = dp.analyze_protection(doc_or_path)
+
+    if capability.mutates_document:
+        if prot.status in MUTATING_BLOCKED_STATUSES:
+            return CapabilityCheck(False, prot.summary, protection=prot)
+        if prot.status == dp.PROTECTION_SIGNED_PDF:
+            if not allow_signed_pdf:
+                return CapabilityCheck(
+                    False,
+                    'Digitally signed PDF requires explicit confirmation before modification.',
+                    requires_confirmation=True,
+                    protection=prot,
+                )
+            return CapabilityCheck(True, '', requires_confirmation=True, protection=prot)
+
+    return CapabilityCheck(True, '', requires_confirmation=False, protection=prot)
+
+
+class DocumentOperation(ABC):
+    """Reusable, GUI-independent operation contract."""
+
+    capability: OperationCapability
+
+    def check_capability(
+        self,
+        doc_or_path: Any,
+        *,
+        protection: dp.ProtectionReport | None = None,
+        allow_signed_pdf: bool = False,
+    ) -> CapabilityCheck:
+        return check_document_capability(
+            doc_or_path,
+            self.capability,
+            protection=protection,
+            allow_signed_pdf=allow_signed_pdf,
+        )
+
+    @abstractmethod
+    def plan(
+        self,
+        doc_or_path: Any,
+        params: dict[str, Any],
+        ctx: OperationContext,
+    ) -> OperationPlan:
+        """Compute a revision-bound, side-effect-free OperationPlan."""
+
+    @abstractmethod
+    def apply(
+        self,
+        doc_or_path: Any,
+        plan: OperationPlan,
+        ctx: OperationContext,
+    ) -> OperationResult:
+        """Execute a previously planned operation, respecting dry_run, cancel, and snapshots."""
+
+
+def _snapshot_for(doc_or_path: Any) -> tx.Snapshot | None:
+    snap = getattr(doc_or_path, 'snapshot', None)
+    if isinstance(snap, tx.Snapshot):
+        return snap
+    p = _doc_path(doc_or_path)
+    if p.is_file():
+        return tx.Snapshot.read(p)
+    return None
+
+
+def _verify_plan_snapshot(plan: OperationPlan) -> str | None:
+    if plan.source_snapshot is None:
+        return None
+    try:
+        plan.source_snapshot.verify()
+        return None
+    except tx.ExternalChange as exc:
+        return str(exc)
+
+
+class MetadataEditOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='metadata.edit',
+        label='Metadata Edit',
+        supported_formats=frozenset({'epub', 'pdf', 'fb2', 'cbz', 'cbt'}),
+        mutates_document=True,
+        description='Apply declarative metadata rules to supported document fields.',
+    )
+
+    def plan(self, doc: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        path = _doc_path(doc)
+        if ctx.is_cancelled():
+            return OperationPlan(self.capability.operation_id, path, _snapshot_for(doc), (), ('Cancelled.',))
+        rules = list(params.get('rules') or [])
+        caps = getattr(doc, 'capabilities', None)
+        writable = set(getattr(caps, 'writable_fields', doc.fields.keys()))
+        proposed = copy.deepcopy(doc.fields)
+        notes: list[str] = []
+        for rule in rules:
+            field_name = rule.get('field')
+            op_name = rule.get('op')
+            target_field = 'author_sort' if op_name in ('swap_sort', 'gen_sort') else field_name
+            if target_field not in writable:
+                notes.append(f'Skipped unsupported field for this format: {target_field}')
+                continue
+            batch.apply_rule(proposed, rule, notes)
+        changes = tuple(
+            ChangeItem(
+                target=k,
+                summary=f'Update {k}',
+                old_value=doc.fields.get(k),
+                new_value=proposed.get(k),
+                kind='update',
+            )
+            for k in proposed
+            if proposed.get(k) != doc.fields.get(k)
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=_snapshot_for(doc),
+            changes=changes,
+            notes=tuple(notes),
+            requires_confirmation=bool(getattr(doc, 'is_signed', False)),
+            payload={'proposed_fields': proposed, 'commit': bool(params.get('commit', False))},
+        )
+
+    def apply(self, doc: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        path = _doc_path(doc)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No metadata changes proposed.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(
+                self.capability.operation_id,
+                path,
+                'dry_run',
+                False,
+                f'Would update {len(plan.changes)} field(s).',
+                warnings=plan.notes,
+            )
+        proposed = plan.payload.get('proposed_fields')
+        if not isinstance(proposed, dict):
+            return OperationResult(self.capability.operation_id, path, 'error', False, 'Missing proposed fields.')
+        for item in plan.changes:
+            doc.fields[item.target] = copy.deepcopy(proposed[item.target])
+        if plan.payload.get('commit', False):
+            try:
+                if getattr(doc, 'is_signed', False):
+                    doc.save(backup=ctx.backup, allow_signed=ctx.allow_signed_pdf)
+                else:
+                    doc.save(backup=ctx.backup)
+                last = getattr(doc, 'last_commit', None)
+                return OperationResult(
+                    self.capability.operation_id,
+                    path,
+                    'applied',
+                    True,
+                    f'Saved {len(plan.changes)} metadata field(s).',
+                    backup_path=(last.backup if last else None),
+                    warnings=plan.notes,
+                )
+            except Exception as exc:
+                return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+        return OperationResult(
+            self.capability.operation_id,
+            path,
+            'applied',
+            False,
+            f'Staged {len(plan.changes)} metadata field(s).',
+            warnings=plan.notes,
+        )
+
+
+class AuthorSortOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='metadata.author_sort',
+        label='Generate Author Sort',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Generate author_sort from authors using the requested name format.',
+    )
+
+    def plan(self, doc: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        path = _doc_path(doc)
+        fmt = str(params.get('format') or 'Lastname, Firstname')
+        authors = list(doc.fields.get('authors') or [])
+        val, flagged = batch.generate_sort(authors, fmt)
+        notes = tuple(f'Ambiguous author name skipped: {n}' for n in flagged)
+        changes: tuple[ChangeItem, ...] = ()
+        if val is not None and val != doc.fields.get('author_sort', ''):
+            changes = (
+                ChangeItem(
+                    target='author_sort',
+                    summary=f'Set author_sort ({fmt})',
+                    old_value=doc.fields.get('author_sort', ''),
+                    new_value=val,
+                    kind='update',
+                ),
+            )
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=_snapshot_for(doc),
+            changes=changes,
+            notes=notes,
+            payload={'author_sort': val, 'commit': bool(params.get('commit', False))},
+        )
+
+    def apply(self, doc: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        path = _doc_path(doc)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'Author sort unchanged.', warnings=plan.notes)
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would update author_sort.', warnings=plan.notes)
+        doc.fields['author_sort'] = plan.payload['author_sort']
+        if plan.payload.get('commit', False):
+            doc.save(backup=ctx.backup)
+            last = getattr(doc, 'last_commit', None)
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', True, 'Updated and saved author_sort.',
+                backup_path=(last.backup if last else None), warnings=plan.notes,
+            )
+        return OperationResult(self.capability.operation_id, path, 'applied', False, 'Staged author_sort.', warnings=plan.notes)
+
+
+class TitleSortOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='metadata.title_sort',
+        label='Generate Title Sort',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Generate language-aware title_sort from title.',
+    )
+
+    def plan(self, doc: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        path = _doc_path(doc)
+        articles_map = params.get('articles_map') or ctx.settings.get('title_sort_articles')
+        val = batch.generate_title_sort(
+            doc.fields.get('title', ''),
+            doc.fields.get('language', ''),
+            articles_map=articles_map,
+        )
+        changes: tuple[ChangeItem, ...] = ()
+        if val != doc.fields.get('title_sort', ''):
+            changes = (
+                ChangeItem(
+                    target='title_sort',
+                    summary='Update title_sort',
+                    old_value=doc.fields.get('title_sort', ''),
+                    new_value=val,
+                    kind='update',
+                ),
+            )
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=_snapshot_for(doc),
+            changes=changes,
+            payload={'title_sort': val, 'commit': bool(params.get('commit', False))},
+        )
+
+    def apply(self, doc: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        path = _doc_path(doc)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'Title sort unchanged.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would update title_sort.')
+        doc.fields['title_sort'] = plan.payload['title_sort']
+        if plan.payload.get('commit', False):
+            doc.save(backup=ctx.backup)
+            last = getattr(doc, 'last_commit', None)
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', True, 'Updated and saved title_sort.',
+                backup_path=(last.backup if last else None),
+            )
+        return OperationResult(self.capability.operation_id, path, 'applied', False, 'Staged title_sort.')
+
+
+class ProtectionAnalysisOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='analysis.protection',
+        label='Document Protection Analysis',
+        supported_formats=frozenset(),  # all formats
+        mutates_document=False,
+        supports_dry_run=True,
+        allow_read_only_format=True,
+        description='Inspect document protection status read-only.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        path = _doc_path(doc_or_path)
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=_snapshot_for(doc_or_path),
+            changes=(ChangeItem(target=str(path), summary='Inspect protection status', kind='info'),),
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        report = dp.analyze_protection(doc_or_path)
+        return OperationResult(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            status=('dry_run' if ctx.dry_run else 'applied'),
+            committed=False,
+            summary=report.summary,
+            data={'protection': report.to_dict()},
+        )
+
+
+class NativeValidationOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='validation.native',
+        label='Native Document Audit',
+        supported_formats=frozenset({'epub', 'fb2', 'cbz', 'cbt', 'cb7', 'cbr'}),
+        mutates_document=False,
+        supports_dry_run=True,
+        allow_read_only_format=True,
+        description='Run read-only native document validation.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        path = _doc_path(doc_or_path)
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=_snapshot_for(doc_or_path),
+            changes=(ChangeItem(target=str(path), summary='Run Native Document Audit', kind='info'),),
+            payload={'engine': str(params.get('engine') or 'native'), 'epubcheck_jar': str(params.get('epubcheck_jar') or '')},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would run Native Document Audit.')
+        report = native_validation.validate_documents(
+            [doc_or_path],
+            engine=plan.payload.get('engine', 'native'),
+            epubcheck_jar=plan.payload.get('epubcheck_jar', ''),
+            cancel_event=ctx.cancel_event,
+        )
+        return OperationResult(
+            self.capability.operation_id,
+            path,
+            status=('cancelled' if report.cancelled else 'applied'),
+            committed=False,
+            summary=f'Validation complete: {report.totals()["errors"]} error(s), {report.totals()["warnings"]} warning(s).',
+            data={'report': report.to_dict()},
+        )
+
+
+class ArchiveConvertOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='archive.convert',
+        label='Convert Archive',
+        supported_formats=frozenset({'cbz', 'cbt', 'cb7', 'cbr'}),
+        mutates_document=True,
+        allow_read_only_format=True,
+        description='Losslessly convert comic archive to CBZ or CBT with verified output.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        src = _doc_path(doc_or_path)
+        target_format = str(params.get('target_format') or 'cbz').lower().lstrip('.')
+        dst = Path(params['destination']) if params.get('destination') else src.with_suffix(f'.{target_format}')
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=src,
+            source_snapshot=_snapshot_for(doc_or_path),
+            changes=(
+                ChangeItem(
+                    target=str(dst),
+                    summary=f'Convert {src.name} -> {dst.name} ({target_format.upper()})',
+                    old_value=str(src),
+                    new_value=str(dst),
+                    kind='convert',
+                ),
+            ),
+            payload={
+                'destination': dst,
+                'target_format': target_format,
+                'overwrite': bool(params.get('overwrite', False)),
+            },
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        src = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, src, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, src, 'refused', False, cap.reason)
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, src, 'refused', False, stale)
+        dst: Path = plan.payload['destination']
+        target_format: str = plan.payload['target_format']
+        overwrite: bool = plan.payload['overwrite']
+        if ctx.dry_run:
+            return OperationResult(
+                self.capability.operation_id,
+                src,
+                'dry_run',
+                False,
+                f'Would convert {src.name} to {dst.name}.',
+                output_path=dst,
+            )
+        try:
+            res = archive_service.convert_archive(
+                src,
+                dst,
+                target_format,
+                overwrite=overwrite,
+                backup=ctx.backup,
+                cancel=(ctx.cancel_event.is_set if ctx.cancel_event is not None else None),
+            )
+            return OperationResult(
+                self.capability.operation_id,
+                src,
+                'applied',
+                res.committed,
+                f'Converted {src.name} -> {res.destination.name}.',
+                backup_path=res.backup_path,
+                output_path=res.destination,
+                warnings=((res.warning,) if res.warning else ()),
+                data={'entry_count': res.entry_count, 'target_format': res.target_format},
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, src, 'error', False, str(exc))
+
+
+class OperationRegistry:
+    """Registry of GUI-independent DocumentOperation instances."""
+
+    def __init__(self) -> None:
+        self._ops: dict[str, DocumentOperation] = {}
+
+    def register(self, op: DocumentOperation) -> None:
+        self._ops[op.capability.operation_id] = op
+
+    def get(self, operation_id: str) -> DocumentOperation:
+        if operation_id not in self._ops:
+            raise KeyError(f'Unknown operation: {operation_id!r}')
+        return self._ops[operation_id]
+
+    def list_operations(self) -> tuple[OperationCapability, ...]:
+        return tuple(op.capability for op in self._ops.values())
+
+    def ids(self) -> tuple[str, ...]:
+        return tuple(self._ops.keys())
+
+
+DEFAULT_OPERATION_REGISTRY = OperationRegistry()
+for _op in (
+    MetadataEditOperation(),
+    AuthorSortOperation(),
+    TitleSortOperation(),
+    ProtectionAnalysisOperation(),
+    NativeValidationOperation(),
+    ArchiveConvertOperation(),
+):
+    DEFAULT_OPERATION_REGISTRY.register(_op)

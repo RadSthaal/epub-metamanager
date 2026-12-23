@@ -126,6 +126,7 @@ class DocumentValidationOutcome:
     limitations: tuple[str, ...]
     diagnostics: tuple[ValidationDiagnostic, ...]
     summary: str
+    protection: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -199,6 +200,11 @@ class ValidationBatchReport:
                 f"[{o.status.upper()}] {o.document_name} ({o.format_label}) — "
                 f"{o.validator} {o.validator_version} ({o.elapsed_ms:.1f} ms): {o.summary}"
             )
+            if o.protection:
+                lines.append(
+                    f"  Protection: {o.protection.get('summary', '')} "
+                    f"[{o.protection.get('status', 'inconclusive')}/{o.protection.get('confidence', 'inconclusive')}]"
+                )
             for d in o.diagnostics:
                 loc = d.resource or "(archive)"
                 if d.line:
@@ -209,6 +215,14 @@ class ValidationBatchReport:
                 if d.suggestion:
                     lines.append(f"    Suggestion: {d.suggestion}")
         return "\n".join(lines)
+
+
+def _protection_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        import document_protection
+        return document_protection.analyze_protection(path).to_dict()
+    except Exception:
+        return None
 
 
 def _run_native_one(
@@ -265,6 +279,7 @@ def _run_native_one(
             limitations=(reason,),
             diagnostics=(),
             summary=reason,
+            protection=_protection_dict(path),
         )
 
     try:
@@ -313,6 +328,7 @@ def _run_native_one(
                 ),
             ),
             summary=f"Internal validator error: {exc}",
+            protection=_protection_dict(path),
         )
 
     diags = tuple(
@@ -381,6 +397,7 @@ def _run_native_one(
         limitations=tuple(res.limitations),
         diagnostics=diags,
         summary=summary,
+        protection=_protection_dict(path),
     )
 
 
@@ -434,6 +451,7 @@ def _run_epubcheck_one(
             limitations=(msg,),
             diagnostics=(),
             summary=msg,
+            protection=_protection_dict(path),
         )
 
     jar = str(epubcheck_jar or "").strip()
@@ -456,6 +474,7 @@ def _run_epubcheck_one(
             limitations=(msg,),
             diagnostics=(),
             summary=msg,
+            protection=_protection_dict(path),
         )
 
     if epubcheck_runner is None:
@@ -523,6 +542,7 @@ def _run_epubcheck_one(
                 ),
             ),
             summary=err_msg,
+            protection=_protection_dict(path),
         )
 
     def _parse_int(val):
@@ -606,6 +626,7 @@ def _run_epubcheck_one(
         limitations=("Official W3C EPUBCheck external CLI validation.",),
         diagnostics=diags_t,
         summary=summary,
+        protection=_protection_dict(path),
     )
 
 

@@ -30,5 +30,15 @@ During `v1.0.0-beta.5` integration, infrastructure overlap across the codebase w
 The shared archive service (`archive_service/`) consolidates untrusted-container handling for comic archives (`CBZ`, `CBT`, `CB7`, `CBR`) and bounded single-stream decompression (`gzip`, `bzip2`, `xz`) while retaining the proven EPUB ZIP writer (`epub_metadata.py`) and independent `document_audit`/`epub_audit` validation readers.
 
 Future shared-service work planned for later milestones (see [ROADMAP.md](../ROADMAP.md)):
-1. **Shared Document Preview & Appearance Engine (Milestone 2):** Reusable chapter/section/comic preview and EPUB reading-appearance workflows built on detached read-only snapshots and `archive_service`.
-2. **Advanced Content Editing, Repair & Optimization (Milestone 3):** Shared content search, structured editing, conservative EPUB repair, and lossless optimization routed through `mutations.py` and `persistence.py`.
+1. **Shared Document Preview & Appearance Engine (Stage B–D):** Reusable chapter/section/comic preview, shared content search, and EPUB reading-appearance workflows built on detached read-only snapshots and `archive_service.session`.
+2. **Advanced Content Editing, Repair, Optimization & Batch Processing Profiles (Stage E–H):** Shared structured editing, conservative EPUB repair, lossless/approved image optimization, and declarative multi-step processing profiles routed through `operations.py`, `mutations.py`, and `persistence.py`.
+
+## 4. Stage A Shared Document Foundation (`v1.0.0-dev.2`)
+
+Stage A adds three GUI-independent foundation modules reused by preview, search, appearance, editing, validation, and future batch processing profiles:
+
+- **`archive_service/session.py` (`ArchiveSession`, `open_archive_session`):** Revision-pinned read-only resource sessions backed by a one-time full SHA-256 `persistence.Snapshot` plus a kernel change-stamp (`os.fstat(fd).st_ctime_ns` on POSIX and Windows NTFS, paired with `lstat()` identity verification). Keeps ZIP/uncompressed-TAR handles open for fast cold/warm page access and sliding-window preloading without re-hashing the full archive on every warm page read, while immediately invalidating caches and raising `ExternalChange` on unlink, replacement, or in-place same-size overwrites (even with restored `mtime`). Supports `verify_mode='strict'` and explicit `verify_full()` before write/publication boundaries.
+- **`document_protection.py` (`ProtectionReport`, `analyze_protection`):** Shared, read-only protection analysis distinguishing `none`, `drm`, `unknown_encryption`, `font_obfuscation` (IDPF/Adobe standard EPUB font obfuscation), `password_pdf`, `signed_pdf`, `encrypted_archive`, and `inconclusive`. Exposed on open document models, inside `native_validation.DocumentValidationOutcome`, in GUI document details, and in operation capability checks. Never modifies files or circumvents protection.
+- **`operations.py` (`DocumentOperation`, `OperationRegistry`, `DEFAULT_OPERATION_REGISTRY`):** GUI-independent operation interface enforcing format- and protection-aware capability checks, revision-bound plans, `dry_run`, cooperative cancellation, and `persistence.Snapshot` verification prior to mutation.
+
+See [LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md](LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md) for the optional `libarchive` native runtime evaluation.

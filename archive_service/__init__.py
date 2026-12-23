@@ -42,6 +42,7 @@ from .policy import (
     read_stream_bounded,
     validate_entry_path,
 )
+from .session import ArchiveSession, SessionStats, open_archive_session
 
 __all__ = [
     'ArchiveBackendUnavailableError',
@@ -55,6 +56,7 @@ __all__ = [
     'ArchiveLimitError',
     'ArchiveLimits',
     'ArchiveSecurityError',
+    'ArchiveSession',
     'ArchiveUnsupportedError',
     'BatchConversionItem',
     'BatchConversionPlan',
@@ -64,6 +66,7 @@ __all__ = [
     'NON_PRESERVED_CONTAINER_NOTES',
     'RevisionBoundedCache',
     'SUPPORTED_CONVERSION_TARGETS',
+    'SessionStats',
     'canonical_collision_key',
     'convert_archive',
     'convert_archive_batch',
@@ -71,6 +74,7 @@ __all__ = [
     'detect_rar_flags',
     'hash_stream_bounded',
     'open_archive',
+    'open_archive_session',
     'plan_archive_batch',
     'probe_optional_archive_backend',
     'read_compressed_stream_bounded',

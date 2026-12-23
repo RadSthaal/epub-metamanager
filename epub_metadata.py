@@ -785,6 +785,11 @@ class Book:
         self.unknown = [(lab, rem) for _, lab, rem in opf.unknown]
         self.orig = copy.deepcopy(self.fields)
         self.cover_new, self.strip = None, False
+        try:
+            import document_protection
+            self.protection = document_protection.analyze_protection(self.path)
+        except Exception:
+            self.protection = None
 
     @property
     def dirty(self):

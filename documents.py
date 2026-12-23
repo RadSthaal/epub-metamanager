@@ -309,6 +309,15 @@ def _read_tar_member_bounded(tf, member, max_bytes):
             chunks.append(buf)
     return b''.join(chunks)
 
+def get_document_protection(doc_or_path):
+    """Return a read-only ProtectionReport for a document adapter or filesystem path."""
+    try:
+        import document_protection
+        return document_protection.analyze_protection(doc_or_path)
+    except Exception:
+        return None
+
+
 # Attach format metadata onto existing EPUB Book class without rewriting it
 Book.format_id = 'epub'
 Book.format_label = 'EPUB'
@@ -732,6 +741,7 @@ class PdfBook:
         self.unknown = [(f'{k}: {str(v)[:60]}', False) for k, v in meta.items() if k not in known_pdf and v]
         self.fields = fields
         self.orig = copy.deepcopy(fields)
+        self.protection = get_document_protection(self.path)
 
     @property
     def dirty(self):
@@ -1609,6 +1619,7 @@ class Fb2Book:
         self.has_cover = self._cover_raw is not None
         self.cover_new = None
         self.strip = False
+        self.protection = get_document_protection(self.path)
 
     @property
     def dirty(self):
@@ -2072,6 +2083,7 @@ class _ComicBookBase:
         self.has_cover = bool(self._pages)
         self.cover_new = None
         self.strip = False
+        self.protection = get_document_protection(self.path)
 
     @property
     def dirty(self):

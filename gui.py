@@ -1835,6 +1835,9 @@ class App(tk.Tk):
             ttk.Label(inf, text=name + ':').grid(row=rr, column=cc, sticky='w', padx=(4, 2), pady=1)
             self.info[name] = ttk.Label(inf, text='—', wraplength=210)
             self.info[name].grid(row=rr, column=cc + 1, sticky='w', padx=(0, 8), pady=1)
+        ttk.Label(inf, text='Protection:').grid(row=2, column=0, sticky='w', padx=(4, 2), pady=1)
+        self.info['Protection'] = ttk.Label(inf, text='—', wraplength=440)
+        self.info['Protection'].grid(row=2, column=1, columnspan=3, sticky='w', padx=(0, 8), pady=1)
         self.fmt_banner = ttk.Label(right, text='', style='Warn.TLabel', wraplength=680)
         self.change_legend = ttk.Label(
             right, style='Muted.TLabel', font=('TkDefaultFont', 8),
@@ -2451,6 +2454,12 @@ class App(tk.Tk):
             notes.append(f'{fmt_lbl} mode (Read-only): convert losslessly to CBZ or CBT via Tools -> Convert Archive (or File -> Save As) to edit ComicInfo.xml.')
         if getattr(b, 'is_signed', False):
             notes.append('⚠ Digitally signed PDF: saving metadata changes will invalidate existing digital signatures.')
+        else:
+            prot = getattr(b, 'protection', None)
+            if prot is not None and getattr(prot, 'status', '') == 'font_obfuscation':
+                notes.append('Standard EPUB font obfuscation detected (not DRM); obfuscated fonts are preserved unchanged.')
+            elif prot is not None and getattr(prot, 'status', '') == 'inconclusive':
+                notes.append(prot.summary)
         if notes:
             self.fmt_banner.config(text='  '.join(notes))
             if not self.fmt_banner.winfo_ismapped():
@@ -2482,8 +2491,12 @@ class App(tk.Tk):
         self._update_change_indicators(b)
         fmt_lbl = getattr(b, 'format_label', 'EPUB')
         ver_str = f'{fmt_lbl} {b.version}' + (' (Signed)' if getattr(b, 'is_signed', False) else '')
-        for n, v in zip(self.info, (ver_str, b.info['modified'], b.info['primary'], b.info['uuid'])):
+        for n, v in zip(('Format / Version', 'Modified', 'Primary identifier', 'UUID'),
+                        (ver_str, b.info['modified'], b.info['primary'], b.info['uuid'])):
             self.info[n].config(text=v or '—')
+        prot = getattr(b, 'protection', None)
+        if 'Protection' in self.info:
+            self.info['Protection'].config(text=(prot.summary if prot is not None else '—'))
         lines = [('• ' if rem else '• [protected] ') + lab for lab, rem in b.unknown] or ['(none)']
         if b.strip:
             lines.insert(0, '>> Removal of unrecognized metadata is staged for the next save <<')
