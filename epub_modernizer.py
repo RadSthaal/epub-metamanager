@@ -63,11 +63,87 @@ class ModernizationResult:
     warning: str = ''
 
 
-def _build_nav_xhtml(title: str, toc_items: list[tuple[str, str]]) -> bytes:
-    lis = '\n'.join(
-        f'      <li><a href="{html.escape(href, quote=True)}">{html.escape(label)}</a></li>'
-        for label, href in toc_items
-    )
+_GUIDE_TO_LANDMARK = {
+    'cover': 'cover',
+    'title-page': 'titlepage',
+    'toc': 'toc',
+    'index': 'index',
+    'glossary': 'glossary',
+    'acknowledgements': 'acknowledgments',
+    'bibliography': 'bibliography',
+    'colophon': 'colophon',
+    'copyright-page': 'copyright-page',
+    'dedication': 'dedication',
+    'epigraph': 'epigraph',
+    'foreword': 'foreword',
+    'loi': 'loi',
+    'lot': 'lot',
+    'notes': 'endnotes',
+    'preface': 'preface',
+    'text': 'bodymatter',
+}
+
+
+def _relativize_href(raw_src: str, base_dir: str, nav_dir: str) -> str:
+    s = (raw_src or '').strip()
+    if not s or ':' in s.split('/', 1)[0] or s.startswith('/'):
+        return s
+    path_part, sep, frag = s.partition('#')
+    unquoted = urllib.parse.unquote(path_part)
+    joined = posixpath.normpath(posixpath.join(base_dir, unquoted)) if base_dir else posixpath.normpath(unquoted)
+    rel = posixpath.relpath(joined, nav_dir or '.')
+    return rel + (sep + frag if sep else '')
+
+
+def _extract_ncx_tree(parent_el: Any, ncx_dir: str, nav_dir: str) -> list[tuple[str, str, list[Any]]]:
+    nodes: list[tuple[str, str, list[Any]]] = []
+    for np in parent_el.xpath('./*[local-name()="navPoint"]'):
+        lab = ''.join(np.xpath('./*[local-name()="navLabel"]/*[local-name()="text"]/text()')).strip()
+        src = ''.join(np.xpath('./*[local-name()="content"]/@src')).strip()
+        children = _extract_ncx_tree(np, ncx_dir, nav_dir)
+        if lab and src:
+            nodes.append((lab, _relativize_href(src, ncx_dir, nav_dir), children))
+        elif children:
+            nodes.extend(children)
+    return nodes
+
+
+def _render_toc_ol(items: list[tuple[str, str, list[Any]]], indent: str = '      ') -> str:
+    lines: list[str] = [f'{indent}<ol>']
+    inner = indent + '  '
+    for label, href, children in items:
+        link = f'<a href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+        if children:
+            lines.append(f'{inner}<li>{link}')
+            lines.append(_render_toc_ol(children, inner + '  '))
+            lines.append(f'{inner}</li>')
+        else:
+            lines.append(f'{inner}<li>{link}</li>')
+    lines.append(f'{indent}</ol>')
+    return '\n'.join(lines)
+
+
+def _build_nav_xhtml(
+    title: str,
+    toc_items: list[tuple[str, str, list[Any]]],
+    landmarks: list[tuple[str, str, str]] | None = None,
+) -> bytes:
+    toc_ol = _render_toc_ol(toc_items, '      ')
+    lm_block = ''
+    if landmarks:
+        lm_lis = '\n'.join(
+            f'        <li><a epub:type="{html.escape(ltype, quote=True)}" '
+            f'href="{html.escape(href, quote=True)}">{html.escape(label)}</a></li>'
+            for ltype, href, label in landmarks
+        )
+        lm_block = (
+            '    <nav epub:type="landmarks" id="landmarks">\n'
+            '      <h2>Landmarks</h2>\n'
+            '      <ol>\n'
+            f'{lm_lis}\n'
+            '      </ol>\n'
+            '    </nav>\n'
+        )
     doc = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">\n'
@@ -75,10 +151,9 @@ def _build_nav_xhtml(title: str, toc_items: list[tuple[str, str]]) -> bytes:
         '  <body>\n'
         '    <nav epub:type="toc" id="toc">\n'
         f'      <h1>{html.escape(title)}</h1>\n'
-        '      <ol>\n'
-        f'{lis}\n'
-        '      </ol>\n'
+        f'{toc_ol}\n'
         '    </nav>\n'
+        f'{lm_block}'
         '  </body>\n'
         '</html>\n'
     )
@@ -115,6 +190,24 @@ def evaluate_epub2_modernization(epub_path: Path | str) -> ModernizationPlan:
                 nav_name = posixpath.join(opf_dir, 'epub3-nav.xhtml') if opf_dir else 'epub3-nav.xhtml'
                 if nav_name in names:
                     return ModernizationPlan(p, snap, False, 'Navigation document filename conflict.')
+            # Pre-validate NCX if referenced so malformed/broken hierarchies refuse before writing
+            spine = opf.xpath('./*[local-name()="spine"]')
+            manifest = opf.xpath('./*[local-name()="manifest"]')
+            if spine and manifest:
+                ncx_id = (spine[0].get('toc') or '').strip()
+                if ncx_id:
+                    found_ncx = manifest[0].xpath(f'./*[local-name()="item" and @id={ncx_id!r}]')
+                    if found_ncx:
+                        ncx_href = urllib.parse.unquote(found_ncx[0].get('href') or '')
+                        ncx_full = posixpath.normpath(posixpath.join(opf_dir, ncx_href)) if (ncx_href and opf_dir) else ncx_href
+                        if ncx_full in names:
+                            try:
+                                ncx_root = etree.fromstring(zf.read(ncx_full), parser=_safe_xml_parser())
+                                nm_els = ncx_root.xpath('//*[local-name()="navMap"]')
+                                if not nm_els:
+                                    return ModernizationPlan(p, snap, False, 'NCX navigation file is missing <navMap>.')
+                            except Exception as exc:
+                                return ModernizationPlan(p, snap, False, f'Unable to parse NCX navigation document: {exc}')
             return ModernizationPlan(
                 p, snap, True, 'Eligible for conservative EPUB 2 -> EPUB 3 modernization.',
                 changes=tuple(changes), nav_entry=nav_name,
@@ -178,8 +271,9 @@ def modernize_epub2_to_epub3(
                                 props.append('cover-image')
                                 it.set('properties', ' '.join(props))
 
-                # Build TOC entries from NCX or spine
-                toc_items: list[tuple[str, str]] = []
+                # Build nested TOC hierarchy from NCX (preserving parent/child navPoints and relative links)
+                nav_dir = posixpath.dirname(plan.nav_entry)
+                toc_items: list[tuple[str, str, list[Any]]] = []
                 ncx_id = (spine.get('toc') or '').strip()
                 ncx_href = ''
                 if ncx_id:
@@ -188,15 +282,12 @@ def modernize_epub2_to_epub3(
                         ncx_href = urllib.parse.unquote(found_ncx[0].get('href') or '')
                 ncx_full = posixpath.normpath(posixpath.join(opf_dir, ncx_href)) if (ncx_href and opf_dir) else ncx_href
                 if ncx_full and ncx_full in names:
-                    try:
-                        ncx_root = etree.fromstring(zin.read(ncx_full), parser=_safe_xml_parser())
-                        for np in ncx_root.xpath('//*[local-name()="navMap"]/*[local-name()="navPoint"]'):
-                            lab = ''.join(np.xpath('./*[local-name()="navLabel"]/*[local-name()="text"]/text()')).strip()
-                            src = ''.join(np.xpath('./*[local-name()="content"]/@src')).strip()
-                            if lab and src:
-                                toc_items.append((lab, src))
-                    except Exception:
-                        pass
+                    ncx_dir = posixpath.dirname(ncx_full)
+                    ncx_root = etree.fromstring(zin.read(ncx_full), parser=_safe_xml_parser())
+                    nav_maps = ncx_root.xpath('//*[local-name()="navMap"]')
+                    if not nav_maps:
+                        raise tx.IntegrityError('NCX navigation document missing <navMap>.')
+                    toc_items = _extract_ncx_tree(nav_maps[0], ncx_dir, nav_dir)
                 if not toc_items:
                     id_to_href = {
                         (it.get('id') or '').strip(): (it.get('href') or '').strip()
@@ -205,10 +296,21 @@ def modernize_epub2_to_epub3(
                     for i, ir in enumerate(spine.xpath('./*[local-name()="itemref"]'), 1):
                         href = id_to_href.get((ir.get('idref') or '').strip(), '')
                         if href:
-                            toc_items.append((f'Section {i}', href))
+                            toc_items.append((f'Section {i}', _relativize_href(href, opf_dir, nav_dir), []))
+
+                # Map standard EPUB 2 <guide><reference> elements to EPUB 3 landmarks
+                landmarks: list[tuple[str, str, str]] = []
+                for ref in opf.xpath('./*[local-name()="guide"]/*[local-name()="reference"]'):
+                    gtype = (ref.get('type') or '').strip().lower()
+                    ghref = (ref.get('href') or '').strip()
+                    gtitle = (ref.get('title') or '').strip()
+                    ltype = _GUIDE_TO_LANDMARK.get(gtype)
+                    if ltype and ghref:
+                        label = gtitle or gtype.replace('-', ' ').title()
+                        landmarks.append((ltype, _relativize_href(ghref, opf_dir, nav_dir), label))
 
                 nav_rel = posixpath.relpath(plan.nav_entry, opf_dir or '.')
-                nav_bytes = _build_nav_xhtml(book_title, toc_items)
+                nav_bytes = _build_nav_xhtml(book_title, toc_items, landmarks=landmarks)
                 nav_id = 'epub3-nav'
                 existing_ids = {it.get('id') for it in manifest.xpath('./*[local-name()="item"]')}
                 while nav_id in existing_ids:

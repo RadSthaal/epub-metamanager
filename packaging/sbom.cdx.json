@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:3ded94bf-da14-5b1e-83a3-dafc4f8f74ec",
+  "serialNumber": "urn:uuid:66fd4da0-563d-57ff-b372-017ccd0c9f29",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-23T12:29:24Z",
+    "timestamp": "2026-12-23T18:51:46Z",
     "component": {
       "type": "application",
       "bom-ref": "app:EPUB-MetaManager@1.0.0-dev.2",
@@ -21,7 +21,7 @@
       "properties": [
         {
           "name": "epub-metamanager:target-platform",
-          "value": "Windows-x64"
+          "value": "Windows-AMD64"
         },
         {
           "name": "epub-metamanager:qa-only-requirements",
@@ -100,6 +100,27 @@
       "name": "metadata_normalizer",
       "version": "0.2.1",
       "description": "Offline metadata normalization & collection analysis",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "embedded-module"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "embedded:epub_appearance",
+      "name": "epub_appearance",
+      "version": "0.1.0",
+      "description": "EPUB reading appearance planning, contrast evaluation & reversible overlay engine",
       "scope": "required",
       "licenses": [
         {
@@ -277,7 +298,7 @@
       "properties": [
         {
           "name": "epub-metamanager:role",
-          "value": "transitive-runtime"
+          "value": "direct-runtime"
         }
       ]
     },

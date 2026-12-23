@@ -32,7 +32,7 @@ RUNTIME_PACKAGES = {
     "cryptography": ("Apache-2.0 OR BSD-3-Clause", "direct-runtime"),
     "pypdf": ("BSD-3-Clause", "direct-runtime"),
     "tinycss2": ("BSD-3-Clause", "direct-runtime"),
-    "webencodings": ("BSD-3-Clause", "transitive-runtime"),
+    "webencodings": ("BSD-3-Clause", "direct-runtime"),
     "cffi": ("MIT", "transitive-runtime"),
     "pycparser": ("BSD-3-Clause", "transitive-runtime"),
 }
@@ -87,6 +87,7 @@ def generate_sbom(
         ("epub_audit", document_audit.VERSION, "MIT", "embedded-module", "Native EPUB 2/3 read-only validator"),
         ("document_audit", document_audit.VERSION, "MIT", "embedded-module", "Native FB2/CBZ/CBT read-only validator"),
         ("metadata_normalizer", getattr(metadata_normalizer, "__version__", getattr(metadata_normalizer, "VERSION", "0.2.1")), "MIT", "embedded-module", "Offline metadata normalization & collection analysis"),
+        ("epub_appearance", "0.1.0", "MIT", "embedded-module", "EPUB reading appearance planning, contrast evaluation & reversible overlay engine"),
         ("FictionBookGenres.xsd vocabulary", "2.0 (gribuser/fb2@4d3740e3)", "BSD-2-Clause", "bundled-vocabulary", "186 FictionBook 2.0 genre codes (Copyright 2004 Dmitry Gribov)"),
         ("Anansi ComicInfo schema vocabulary", "2.0 (anansi-project/comicinfo@99e1453a)", "MIT", "bundled-vocabulary", "ComicInfo v2.0 XML field mappings"),
     ]
