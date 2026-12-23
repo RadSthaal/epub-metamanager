@@ -283,10 +283,19 @@ def test_protection_analysis_epub_states(tmp_path):
         '<enc:CipherData><enc:CipherReference URI="OEBPS/font.otf"/></enc:CipherData></enc:EncryptedData>'
         '</encryption>'
     ).encode('utf-8')
-    obf = _make_epub(tmp_path / 'font_obf.epub', extra_files={'META-INF/encryption.xml': obf_xml})
+    obf = _make_epub(
+        tmp_path / 'font_obf.epub',
+        extra_files={'META-INF/encryption.xml': obf_xml, 'OEBPS/font.otf': b'obfuscated-font-bytes'},
+    )
     r_obf = dp.analyze_protection(obf)
     assert (r_obf.status, r_obf.confidence, r_obf.editable) == (dp.PROTECTION_FONT_OBFUSCATION, 'confirmed', True)
     assert not r_obf.is_protected
+    obf_missing = _make_epub(tmp_path / 'font_obf_missing.epub', extra_files={'META-INF/encryption.xml': obf_xml})
+    r_obf_missing = dp.analyze_protection(obf_missing)
+    assert (r_obf_missing.status, r_obf_missing.confidence, r_obf_missing.editable) == (
+        dp.PROTECTION_FONT_OBFUSCATION, 'inconclusive', True,
+    )
+    assert 'OEBPS/font.otf' in ' '.join(r_obf_missing.notes)
 
     for marker_name in ('META-INF/sinf.xml', 'META-INF/license.lcpl'):
         drm = _make_epub(tmp_path / (marker_name.split('/')[-1] + '.epub'), extra_files={marker_name: b'<r/>'})

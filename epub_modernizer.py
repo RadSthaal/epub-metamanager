@@ -222,6 +222,9 @@ def modernize_epub2_to_epub3(
     *,
     backup: bool = True,
     validate_native: bool = True,
+    epubcheck_jar: str = '',
+    java_path: str = 'java',
+    reject_new_errors: bool = True,
     cancel: Callable[[], bool] | None = None,
 ) -> ModernizationResult:
     """Apply conservative EPUB 2 -> EPUB 3 modernization atomically with verified backup."""
@@ -378,25 +381,53 @@ def modernize_epub2_to_epub3(
 
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
-            if validate_native:
-                base = native_validation.validate_single_document(plan.path, engine='native')
-                base_errs: Counter[tuple[str, str, str, str]] = Counter()
-                for o in base:
-                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                        raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
-                    for d in o.diagnostics:
-                        if d.severity in ('fatal', 'error'):
-                            base_errs[(o.engine, d.id, d.resource, d.message)] += 1
-                cand = native_validation.validate_single_document(tmp, engine='native')
-                cand_errs: Counter[tuple[str, str, str, str]] = Counter()
-                for o in cand:
-                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
-                    for d in o.diagnostics:
-                        if d.severity in ('fatal', 'error'):
-                            cand_errs[(o.engine, d.id, d.resource, d.message)] += 1
-                if cand_errs - base_errs:
-                    raise tx.IntegrityError('Modernization refused: introduced new native validation errors.')
+            jar_str = str(epubcheck_jar or '').strip()
+            java_str = str(java_path or 'java').strip()
+            if validate_native or jar_str:
+                eng = 'both' if (validate_native and jar_str) else ('epubcheck' if jar_str else 'native')
+                expected_engs = {'native', 'epubcheck'} if eng == 'both' else {eng}
+
+                class _CancelShim:
+                    def is_set(self) -> bool:
+                        return bool(cancel and cancel())
+
+                cancel_ev = _CancelShim() if cancel is not None else None
+
+                def _run_gate(target_path: Path, label: str) -> Counter[tuple[str, str, str, str]]:
+                    outcomes = native_validation.validate_single_document(
+                        target_path,
+                        engine=eng,
+                        epubcheck_jar=jar_str,
+                        java_path=java_str,
+                        cancel_event=cancel_ev,
+                    )
+                    seen_engs: set[str] = set()
+                    errs: Counter[tuple[str, str, str, str]] = Counter()
+                    for o in outcomes:
+                        seen_engs.add(o.engine)
+                        if o.cancelled:
+                            raise tx.IntegrityError(f'{label} validation cancelled ({o.engine}).')
+                        if not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                            raise tx.IntegrityError(f'{label} validation failed ({o.engine}: {o.status} - {o.summary}).')
+                        for d in o.diagnostics:
+                            if d.severity in ('fatal', 'error'):
+                                errs[(o.engine, d.id, d.resource, d.message)] += 1
+                    missing_engs = sorted(expected_engs - seen_engs)
+                    if missing_engs:
+                        raise tx.IntegrityError(
+                            f'{label} validation did not execute requested engine(s): {", ".join(missing_engs)}.'
+                        )
+                    return errs
+
+                base_errs = _run_gate(plan.path, 'Baseline')
+                cand_errs = _run_gate(tmp, 'Candidate')
+                new_errs = cand_errs - base_errs
+                if reject_new_errors and new_errs:
+                    sample = sorted(new_errs.keys())[0]
+                    raise tx.IntegrityError(
+                        f'Modernization refused: introduced new validation error(s) '
+                        f'({sample[0]}: {sample[1]} in {sample[2]} - {sample[3]}).'
+                    )
 
             if cancel and cancel():
                 raise tx.IntegrityError('Cancelled before publishing modernization.')

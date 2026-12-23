@@ -541,7 +541,11 @@ class NativeValidationOperation(DocumentOperation):
             document_path=path,
             source_snapshot=_snapshot_for(doc_or_path),
             changes=(ChangeItem(target=str(path), summary='Run Native Document Audit', kind='info'),),
-            payload={'engine': str(params.get('engine') or 'native'), 'epubcheck_jar': str(params.get('epubcheck_jar') or '')},
+            payload={
+                'engine': str(params.get('engine') or 'native').strip().lower(),
+                'epubcheck_jar': str(params.get('epubcheck_jar') or ''),
+                'java_path': str(params.get('java_path') or 'java'),
+            },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
@@ -550,18 +554,64 @@ class NativeValidationOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
         if ctx.dry_run:
             return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would run Native Document Audit.')
+        engine = str(plan.payload.get('engine') or 'native').strip().lower()
+        if engine not in ('native', 'epubcheck', 'both'):
+            return OperationResult(
+                self.capability.operation_id, path, 'refused', False,
+                f'Unknown validation engine: {engine!r}.',
+            )
         report = native_validation.validate_documents(
             [doc_or_path],
-            engine=plan.payload.get('engine', 'native'),
+            engine=engine,
             epubcheck_jar=plan.payload.get('epubcheck_jar', ''),
+            java_path=plan.payload.get('java_path', 'java'),
             cancel_event=ctx.cancel_event,
         )
+        expected = {'native', 'epubcheck'} if engine == 'both' else {engine}
+        seen_engines = {o.engine for o in report.outcomes}
+        issues: list[str] = []
+        status = 'applied'
+        if report.cancelled:
+            status = 'cancelled'
+        else:
+            for o in report.outcomes:
+                if o.cancelled:
+                    status = 'cancelled'
+                    issues.append(f'{o.engine}: cancelled')
+                    break
+                if o.status == 'unavailable':
+                    issues.append(f'{o.engine}: unavailable')
+                    if status == 'applied':
+                        status = 'unavailable'
+                elif o.status == 'unsupported':
+                    issues.append(f'{o.engine}: unsupported')
+                    if status == 'applied':
+                        status = 'refused'
+                elif not o.complete or o.status not in ('completed', 'completed_with_findings'):
+                    issues.append(f'{o.engine}: {o.status}')
+                    if status in ('applied', 'unavailable', 'refused'):
+                        status = 'error'
+            missing = sorted(expected - seen_engines)
+            if missing and status != 'cancelled':
+                issues.extend(f'{m}: not executed' for m in missing)
+                if status == 'applied':
+                    status = 'unavailable'
+        totals = report.totals()
+        if status == 'applied':
+            summary = f'Validation complete: {totals["errors"]} error(s), {totals["warnings"]} warning(s).'
+        elif status == 'cancelled':
+            summary = f'Validation cancelled ({", ".join(issues) or engine}).'
+        else:
+            summary = (
+                f'Validation did not complete ({", ".join(issues)}): '
+                f'{totals["errors"]} error(s), {totals["warnings"]} warning(s).'
+            )
         return OperationResult(
             self.capability.operation_id,
             path,
-            status=('cancelled' if report.cancelled else 'applied'),
+            status=status,
             committed=False,
-            summary=f'Validation complete: {report.totals()["errors"]} error(s), {report.totals()["warnings"]} warning(s).',
+            summary=summary,
             data={'report': report.to_dict()},
         )
 
@@ -1149,7 +1199,13 @@ class EpubModernizeOperation(DocumentOperation):
         return OperationPlan(
             operation_id=self.capability.operation_id, document_path=path,
             source_snapshot=mplan.source_snapshot, changes=changes, notes=mplan.warnings,
-            payload={'mod_plan': mplan},
+            payload={
+                'mod_plan': mplan,
+                'validate_native': bool(params.get('validate_native', True)),
+                'epubcheck_jar': str(params.get('epubcheck_jar') or ''),
+                'java_path': str(params.get('java_path') or 'java'),
+                'reject_new_errors': bool(params.get('reject_new_errors', True)),
+            },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
@@ -1169,7 +1225,15 @@ class EpubModernizeOperation(DocumentOperation):
         if ctx.dry_run:
             return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would modernize EPUB 2 to EPUB 3.')
         try:
-            res = emod.modernize_epub2_to_epub3(mplan, backup=ctx.backup, cancel=ctx.is_cancelled)
+            res = emod.modernize_epub2_to_epub3(
+                mplan,
+                backup=ctx.backup,
+                validate_native=bool(plan.payload.get('validate_native', True)),
+                epubcheck_jar=str(plan.payload.get('epubcheck_jar') or ''),
+                java_path=str(plan.payload.get('java_path') or 'java'),
+                reject_new_errors=bool(plan.payload.get('reject_new_errors', True)),
+                cancel=ctx.is_cancelled,
+            )
             return OperationResult(
                 self.capability.operation_id, path, 'applied', res.committed,
                 f'Modernized to EPUB 3 (added {res.nav_entry}).',

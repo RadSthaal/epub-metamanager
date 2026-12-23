@@ -163,12 +163,16 @@ def _read_zip_entry_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int) -> b
     return data
 
 
-def _extract_encrypted_entries_from_xml(root: etree._Element, max_resources: int) -> tuple[list[str], list[str], bool, bool]:
-    """Return (algorithms, resource_uris, has_drm_alg, has_unknown_alg) from encryption.xml."""
+def _extract_encrypted_entries_from_xml(
+    root: etree._Element, max_resources: int
+) -> tuple[list[str], list[str], list[str], bool, bool]:
+    """Return (algorithms, resource_uris, obf_font_uris, has_drm_alg, has_unknown_alg) from encryption.xml."""
     algs: list[str] = []
     seen_algs: set[str] = set()
     resources: list[str] = []
     seen_res: set[str] = set()
+    obf_resources: list[str] = []
+    seen_obf: set[str] = set()
     has_drm = False
     has_unknown = False
 
@@ -188,10 +192,16 @@ def _extract_encrypted_entries_from_xml(root: etree._Element, max_resources: int
                 has_drm = True
             else:
                 has_unknown = True
-        if not row_is_obf:
-            for uri in enc_data.xpath('.//*[local-name()="CipherReference"]/@URI'):
-                u = str(uri).strip()
-                if u and u not in seen_res and len(resources) < max_resources:
+        for uri in enc_data.xpath('.//*[local-name()="CipherReference"]/@URI'):
+            u = str(uri).strip()
+            if not u:
+                continue
+            if row_is_obf:
+                if u not in seen_obf and len(obf_resources) < max_resources:
+                    seen_obf.add(u)
+                    obf_resources.append(u)
+            else:
+                if u not in seen_res and len(resources) < max_resources:
                     seen_res.add(u)
                     resources.append(u)
 
@@ -210,7 +220,7 @@ def _extract_encrypted_entries_from_xml(root: etree._Element, max_resources: int
         else:
             has_unknown = True
 
-    return algs, resources, has_drm, has_unknown
+    return algs, resources, obf_resources, has_drm, has_unknown
 
 
 def _analyze_epub(path: Path, max_resources: int) -> ProtectionReport:
@@ -280,7 +290,7 @@ def _analyze_epub(path: Path, max_resources: int) -> ProtectionReport:
                         mechanisms=('encryption.xml',),
                         notes=(f'Inspection failed safely: {exc}',),
                     )
-                algs, resources, has_drm, has_unknown = _extract_encrypted_entries_from_xml(root, max_resources)
+                algs, resources, obf_resources, has_drm, has_unknown = _extract_encrypted_entries_from_xml(root, max_resources)
                 missing_res = [r for r in resources if r not in names]
                 res_conf = 'inconclusive' if missing_res else 'confirmed'
                 missing_note = (
@@ -319,18 +329,24 @@ def _analyze_epub(path: Path, max_resources: int) -> ProtectionReport:
                         labels.append('IDPF font obfuscation')
                     if 'http://ns.adobe.com/pdf/enc#RC' in algs:
                         labels.append('Adobe font obfuscation')
+                    missing_fonts = [r for r in obf_resources if r not in names]
+                    font_conf = 'inconclusive' if missing_fonts else 'confirmed'
+                    font_notes = (
+                        'Obfuscated embedded fonts are preserved unchanged during metadata edits.',
+                    ) + (
+                        (f'Referenced obfuscated font resource(s) absent from archive: {", ".join(missing_fonts[:5])}.',)
+                        if missing_fonts else ()
+                    )
                     return ProtectionReport(
                         path=str(path),
                         format_label='EPUB',
                         status=PROTECTION_FONT_OBFUSCATION,
-                        confidence='confirmed',
+                        confidence=font_conf,
                         editable=True,
                         requires_confirmation=False,
                         summary='Standard EPUB font obfuscation only (not DRM).',
                         mechanisms=tuple(labels) or tuple(algs),
-                        notes=(
-                            'Obfuscated embedded fonts are preserved unchanged during metadata edits.',
-                        ),
+                        notes=font_notes,
                     )
 
             return ProtectionReport(
