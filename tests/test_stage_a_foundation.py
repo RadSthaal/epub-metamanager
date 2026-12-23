@@ -288,12 +288,25 @@ def test_protection_analysis_epub_states(tmp_path):
     assert (r_obf.status, r_obf.confidence, r_obf.editable) == (dp.PROTECTION_FONT_OBFUSCATION, 'confirmed', True)
     assert not r_obf.is_protected
 
-    for marker_name in ('META-INF/rights.xml', 'META-INF/sinf.xml', 'META-INF/license.lcpl'):
+    for marker_name in ('META-INF/sinf.xml', 'META-INF/license.lcpl'):
         drm = _make_epub(tmp_path / (marker_name.split('/')[-1] + '.epub'), extra_files={marker_name: b'<r/>'})
         before = _sha256(drm)
         rd = dp.analyze_protection(drm)
         assert (rd.status, rd.confidence, rd.editable) == (dp.PROTECTION_DRM, 'confirmed', False)
         assert _sha256(drm) == before
+
+    # Generic rights.xml without ADEPT namespace is an inconclusive indicator (still read-only/refused)
+    gen_rights = _make_epub(tmp_path / 'rights_generic.epub', extra_files={'META-INF/rights.xml': b'<rights/>'})
+    rg = dp.analyze_protection(gen_rights)
+    assert (rg.status, rg.confidence, rg.editable) == (dp.PROTECTION_UNKNOWN_ENCRYPTION, 'inconclusive', False)
+
+    # Adobe ADEPT rights.xml is confirmed DRM
+    adept_rights = _make_epub(
+        tmp_path / 'rights_adept.epub',
+        extra_files={'META-INF/rights.xml': b'<rights xmlns="http://ns.adobe.com/adept"><licenseToken/></rights>'},
+    )
+    ra_drm = dp.analyze_protection(adept_rights)
+    assert (ra_drm.status, ra_drm.confidence, ra_drm.editable) == (dp.PROTECTION_DRM, 'confirmed', False)
 
     aes_xml = (
         '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '

@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
+import document_protection as dp
 import epub_appearance as ea
 import native_validation
 import persistence as tx
@@ -298,6 +299,9 @@ def plan_appearance(
 ) -> AppearancePlanResult:
     """Compute a revision-bound appearance change plan without modifying disk."""
     p = Path(path).resolve()
+    prot = dp.analyze_protection(p)
+    if not prot.editable:
+        raise tx.IntegrityError(prot.summary)
     snap = tx.Snapshot.read(p)
     book = ea.read(p, revision=snap.digest.hex(), cancel=cancel)
     review = ea.plan(book, config, cancel=cancel)
@@ -341,6 +345,9 @@ def _commit_bundle(
     changed_paths = tuple(r.path for r in bundle.replacements)
     with tx.directory_lock(path.parent):
         source_snapshot.verify()
+        prot = dp.analyze_protection(path)
+        if not prot.editable:
+            raise tx.IntegrityError(prot.summary)
         if cancel and cancel():
             raise ea.Cancelled('Cancelled before writing candidate.')
 

@@ -107,7 +107,7 @@ def plan_epub_repairs(epub_path: Path | str) -> RepairPlan:
     """Scan an EPUB read-only and propose conservative, unambiguous structural repairs."""
     p = Path(epub_path).resolve()
     prot = dp.analyze_protection(p)
-    if prot.status in (dp.PROTECTION_DRM, dp.PROTECTION_UNKNOWN_ENCRYPTION, dp.PROTECTION_ENCRYPTED_ARCHIVE):
+    if not prot.editable:
         raise tx.IntegrityError(prot.summary)
     snap = tx.Snapshot.read(p)
     proposals: list[RepairProposal] = []
@@ -380,6 +380,9 @@ def apply_epub_repairs(
     _close_open_preview(plan.path)
     with tx.directory_lock(plan.path.parent):
         plan.source_snapshot.verify()
+        prot = dp.analyze_protection(plan.path)
+        if not prot.editable:
+            raise tx.IntegrityError(prot.summary)
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before repair.')
         pre_errs = 0

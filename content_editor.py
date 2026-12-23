@@ -81,6 +81,7 @@ class ContentEditItem:
     technical_block: str = ''
     element_tag: str = ''
     xpath_hint: str = ''
+    span_texts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -207,23 +208,42 @@ def _find_block_by_pid(root: Any, pid: str) -> Any:
     return _walk(root)
 
 
+_SELECTOR_PART_RE = re.compile(r'^([a-z0-9_.:-]+)(?:\[(\d+)\])?$', re.IGNORECASE)
+
+
+def _ensure_editable_epub(path: Path) -> None:
+    prot = dp.analyze_protection(path)
+    if not prot.editable:
+        raise tx.IntegrityError(prot.summary)
+
+
 def _locate_selector_node(block_el: Any, sel: str) -> tuple[Any, bool]:
-    """Return (lxml_element, is_tail) matching a content_search selector."""
+    """Return (lxml_element, is_tail) matching an unambiguous content_search selector."""
     is_tail = sel.endswith(':tail')
     ref = sel[:-5] if is_tail else sel
     if ref == '.':
         return block_el, is_tail
     cur = block_el
     for part in ref.split('/'):
-        target_ln = part.lower()
-        nxt = None
-        for ch in cur:
-            if _localname(ch) == target_ln:
-                nxt = ch
-                break
-        if nxt is None:
-            raise tx.IntegrityError(f'Span selector {sel!r} no longer matches document structure.')
-        cur = nxt
+        m = _SELECTOR_PART_RE.match(part)
+        if not m:
+            raise tx.IntegrityError(f'Invalid span selector segment {part!r} in {sel!r}.')
+        target_ln = m.group(1).lower()
+        idx_str = m.group(2)
+        matches = [ch for ch in cur if _localname(ch) == target_ln]
+        if idx_str is not None:
+            pos = int(idx_str)
+            if pos < 1 or pos > len(matches):
+                raise tx.IntegrityError(
+                    f'Span selector {sel!r} index [{pos}] out of range ({len(matches)} matching sibling(s)).'
+                )
+            cur = matches[pos - 1]
+        else:
+            if len(matches) != 1:
+                raise tx.IntegrityError(
+                    f'Span selector {sel!r} is ambiguous ({len(matches)} matching sibling(s) for {target_ln!r}).'
+                )
+            cur = matches[0]
     return cur, is_tail
 
 
@@ -237,9 +257,7 @@ def plan_find_replace(
 ) -> ContentEditPlan:
     """Plan structured Find & Replace edits using content_search exact source spans."""
     p = Path(epub_path).resolve()
-    prot = dp.analyze_protection(p)
-    if prot.status in (dp.PROTECTION_DRM, dp.PROTECTION_UNKNOWN_ENCRYPTION, dp.PROTECTION_ENCRYPTED_ARCHIVE):
-        raise tx.IntegrityError(prot.summary)
+    _ensure_editable_epub(p)
     pol = policy or EditorialProtectionPolicy()
     snap = tx.Snapshot.read(p)
     rep = cs.search_document(p, query, options)
@@ -259,6 +277,13 @@ def plan_find_replace(
             blk = _find_block_by_pid(root, m.paragraph)
             if blk is None:
                 continue
+            span_texts: list[str] = []
+            for sel, st, en in m.spans:
+                node, is_tail = _locate_selector_node(blk, sel)
+                raw_txt = (node.tail if is_tail else node.text) or ''
+                if st < 0 or en > len(raw_txt) or st > en:
+                    raise tx.IntegrityError(f'Planned span out of range on {m.entry}#{m.paragraph} ({sel}).')
+                span_texts.append(raw_txt[st:en])
             blk_text = ''.join(blk.itertext())
             ed_flags = _classify_editorial_flags(blk_text, blk, pol)
             tech_block = _check_technical_block(blk, ref_map.get(m.entry, set()), 'replace_span')
@@ -277,6 +302,7 @@ def plan_find_replace(
                 editorial_flags=ed_flags,
                 technical_block=tech_block,
                 element_tag=_localname(blk),
+                span_texts=tuple(span_texts),
             ))
     return ContentEditPlan(
         path=p,
@@ -296,6 +322,7 @@ def plan_remove_element(
 ) -> ContentEditPlan:
     """Plan safe removal of one exact paragraph or section element by @id."""
     p = Path(epub_path).resolve()
+    _ensure_editable_epub(p)
     pol = policy or EditorialProtectionPolicy()
     snap = tx.Snapshot.read(p)
     items: list[ContentEditItem] = []
@@ -455,14 +482,20 @@ def _apply_item_to_tree(root: Any, item: ContentEditItem, ref_ids: set[str]) -> 
     # Sort descending per selector so multiple edits on the same text node never shift offsets!
     if not item.spans:
         return
-    replacements_by_span: list[tuple[str, int, int, str]] = []
+    replacements_by_span: list[tuple[str, int, int, str, str | None]] = []
     for idx, (sel, st, en) in enumerate(item.spans):
-        replacements_by_span.append((sel, st, en, item.after if idx == 0 else ''))
-    for sel, st, en, rep_txt in sorted(replacements_by_span, key=lambda x: (x[0], -x[1])):
+        expected = item.span_texts[idx] if idx < len(item.span_texts) else None
+        replacements_by_span.append((sel, st, en, item.after if idx == 0 else '', expected))
+    for sel, st, en, rep_txt, expected in sorted(replacements_by_span, key=lambda x: (x[0], -x[1])):
         node, is_tail = _locate_selector_node(blk, sel)
         raw = (node.tail if is_tail else node.text) or ''
         if st < 0 or en > len(raw) or st > en:
             raise tx.IntegrityError(f'Source span out of range on {item.entry}#{item.paragraph_id} ({sel}).')
+        if expected is not None and raw[st:en] != expected:
+            raise tx.IntegrityError(
+                f'Source slice mismatch on {item.entry}#{item.paragraph_id} ({sel}): '
+                f'expected {expected!r}, found {raw[st:en]!r}.'
+            )
         updated = raw[:st] + rep_txt + raw[en:]
         if is_tail:
             node.tail = updated
@@ -491,6 +524,8 @@ def apply_content_edits_to_zip(
                 items,
                 key=lambda x: (
                     0 if x.kind == 'replace_span' else 1,
+                    x.paragraph_id,
+                    x.spans[0][0] if x.spans else '',
                     -(x.spans[0][1] if x.spans else 0),
                 ),
             )
@@ -568,6 +603,7 @@ def apply_content_edits(
     _close_open_preview(plan.path)
     with tx.directory_lock(plan.path.parent):
         plan.source_snapshot.verify()
+        _ensure_editable_epub(plan.path)
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before applying content edits.')
 

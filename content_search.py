@@ -135,7 +135,12 @@ def _match_id(entry: str, paragraph: str, query: str, spans: list[list[Any]]) ->
 
 
 def _collect_segments(block_el: Any) -> list[tuple[str, str]]:
-    """Collect ordered (selector, raw_text) text/tail segments inside a block element."""
+    """Collect ordered (selector, raw_text) text/tail segments inside a block element.
+
+    Sibling elements sharing the same localname are disambiguated with 1-based indices
+    (e.g. 'em[1]', 'em[2]'). Unique child localnames stay bare ('em') to preserve
+    stable selector paths.
+    """
     segs: list[tuple[str, str]] = []
 
     def _walk(el: Any, path: str, is_root: bool = False) -> None:
@@ -145,14 +150,25 @@ def _collect_segments(block_el: Any) -> list[tuple[str, str]]:
                 return
         if el.text:
             segs.append((path, el.text))
+        totals: dict[str, int] = {}
         for child in el:
             cln = _localname(child)
+            if cln:
+                totals[cln] = totals.get(cln, 0) + 1
+        seen: dict[str, int] = {}
+        for child in el:
+            cln = _localname(child)
+            if cln:
+                seen[cln] = seen.get(cln, 0) + 1
+                step = f'{cln}[{seen[cln]}]' if totals[cln] > 1 else cln
+                cpath = step if path == '.' else f'{path}/{step}'
+            else:
+                cpath = path
             if not cln or cln in _SKIP_TAGS or _is_hidden(child):
                 # Still preserve tail text after a skipped/hidden inline element
                 if child.tail:
-                    segs.append((f'{path}:tail' if path != '.' else '.', child.tail))
+                    segs.append((f'{cpath}:tail' if cpath != '.' else '.', child.tail))
                 continue
-            cpath = cln if path == '.' else f'{path}/{cln}'
             _walk(child, cpath, is_root=False)
             if child.tail:
                 segs.append((f'{cpath}:tail', child.tail))
@@ -237,7 +253,6 @@ def _spans_for_range(
     match_end: int,
 ) -> tuple[tuple[tuple[str, int, int], ...], str]:
     merged: list[list[Any]] = []
-    raw_pieces: list[str] = []
     last_key: tuple[int, int, int] | None = None
     for idx in range(match_start, match_end):
         s_idx, st, en = char_map[idx]
@@ -245,17 +260,13 @@ def _spans_for_range(
             continue
         last_key = (s_idx, st, en)
         sel = segs[s_idx][0]
-        if merged and merged[-1][0] == sel and merged[-1][2] == st:
+        if merged and merged[-1][3] == s_idx and merged[-1][2] == st:
             merged[-1][2] = en
-        elif merged and merged[-1][0] == sel and st < merged[-1][2]:
+        elif merged and merged[-1][3] == s_idx and st < merged[-1][2]:
             merged[-1][2] = max(merged[-1][2], en)
         else:
-            merged.append([sel, st, en])
-    for sel, st, en in merged:
-        for s_sel, s_txt in segs:
-            if s_sel == sel:
-                raw_pieces.append(s_txt[st:en])
-                break
+            merged.append([sel, st, en, s_idx])
+    raw_pieces = [segs[s_idx][1][st:en] for _sel, st, en, s_idx in merged]
     return tuple((m[0], m[1], m[2]) for m in merged), ''.join(raw_pieces)
 
 

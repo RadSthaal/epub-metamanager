@@ -44,10 +44,63 @@ _KNOWN_DRM_ALGORITHMS = frozenset({
 })
 
 _DRM_MARKER_FILES = {
-    'META-INF/rights.xml': 'Adobe ADEPT / EPUB rights.xml DRM marker',
     'META-INF/sinf.xml': 'Apple FairPlay sinf.xml DRM marker',
     'META-INF/license.lcpl': 'Readium LCP license.lcpl DRM marker',
 }
+
+_ADOBE_ADEPT_NS = 'http://ns.adobe.com/adept'
+
+
+def _inspect_rights_xml(zf: zipfile.ZipFile) -> tuple[str, str, str, tuple[str, ...], tuple[str, ...]]:
+    """Inspect META-INF/rights.xml without inferring vendor DRM from filename alone.
+
+    Returns (status, confidence, summary, mechanisms, notes).
+    """
+    try:
+        raw = _read_zip_entry_bounded(zf, 'META-INF/rights.xml', _MAX_ENC_XML_BYTES)
+        root = etree.fromstring(raw, parser=_xml_parser())
+    except Exception as exc:
+        return (
+            PROTECTION_INCONCLUSIVE,
+            'inconclusive',
+            'Unable to inspect META-INF/rights.xml.',
+            ('rights.xml',),
+            (f'Inspection failed safely: {exc}', 'Original file is preserved.'),
+        )
+    ns_vals = {str(v) for v in (root.nsmap or {}).values() if v}
+    tag_ns = etree.QName(root).namespace if isinstance(root.tag, str) and root.tag.startswith('{') else ''
+    local_names = {etree.QName(el).localname.lower() for el in root.iter() if isinstance(el.tag, str)}
+    if (
+        _ADOBE_ADEPT_NS in ns_vals
+        or tag_ns == _ADOBE_ADEPT_NS
+        or 'adept' in (root.tag or '').lower()
+        or ({'licenseToken', 'hmac', 'encryptedKey'} & {etree.QName(el).localname for el in root.iter() if isinstance(el.tag, str)})
+    ):
+        return (
+            PROTECTION_DRM,
+            'confirmed',
+            'Adobe ADEPT DRM rights.xml detected.',
+            ('Adobe ADEPT rights.xml',),
+            ('DRM removal and circumvention are not supported. Original file is preserved.',),
+        )
+    if 'license' in local_names or 'rights' in local_names:
+        return (
+            PROTECTION_UNKNOWN_ENCRYPTION,
+            'inconclusive',
+            'Unrecognized META-INF/rights.xml protection indicator detected.',
+            ('META-INF/rights.xml (unverified indicator)',),
+            (
+                'Filename rights.xml alone does not confirm a specific DRM vendor; '
+                'refusing edits conservatively until protection status is verified.',
+            ),
+        )
+    return (
+        PROTECTION_INCONCLUSIVE,
+        'inconclusive',
+        'Unrecognized META-INF/rights.xml declaration detected.',
+        ('META-INF/rights.xml',),
+        ('Refusing edits conservatively because rights.xml content is unrecognized.',),
+    )
 
 _MAX_ENC_XML_BYTES = 10 * 1024 * 1024
 _MAX_PDF_BYTES = 250 * 1024 * 1024
@@ -196,6 +249,21 @@ def _analyze_epub(path: Path, max_resources: int) -> ProtectionReport:
                     notes=('DRM removal and circumvention are not supported. Original file is preserved.',),
                 )
 
+            if 'META-INF/rights.xml' in names:
+                r_status, r_conf, r_sum, r_mechs, r_notes = _inspect_rights_xml(zf)
+                return ProtectionReport(
+                    path=str(path),
+                    format_label='EPUB',
+                    status=r_status,
+                    confidence=r_conf,
+                    editable=False,
+                    requires_confirmation=False,
+                    summary=r_sum,
+                    mechanisms=r_mechs,
+                    encrypted_resources=('META-INF/rights.xml',),
+                    notes=r_notes,
+                )
+
             if 'META-INF/encryption.xml' in names:
                 try:
                     raw = _read_zip_entry_bounded(zf, 'META-INF/encryption.xml', _MAX_ENC_XML_BYTES)
@@ -213,31 +281,37 @@ def _analyze_epub(path: Path, max_resources: int) -> ProtectionReport:
                         notes=(f'Inspection failed safely: {exc}',),
                     )
                 algs, resources, has_drm, has_unknown = _extract_encrypted_entries_from_xml(root, max_resources)
+                missing_res = [r for r in resources if r not in names]
+                res_conf = 'inconclusive' if missing_res else 'confirmed'
+                missing_note = (
+                    (f'Referenced encrypted resource(s) absent from archive: {", ".join(missing_res[:5])}.',)
+                    if missing_res else ()
+                )
                 if has_drm:
                     return ProtectionReport(
                         path=str(path),
                         format_label='EPUB',
                         status=PROTECTION_DRM,
-                        confidence='confirmed',
+                        confidence=res_conf,
                         editable=False,
                         requires_confirmation=False,
                         summary='DRM / encrypted EPUB content detected.',
                         mechanisms=tuple(algs) or ('encryption.xml',),
                         encrypted_resources=tuple(resources),
-                        notes=('Encrypted EPUB content cannot be edited. Original file is preserved.',),
+                        notes=('Encrypted EPUB content cannot be edited. Original file is preserved.',) + missing_note,
                     )
                 if has_unknown:
                     return ProtectionReport(
                         path=str(path),
                         format_label='EPUB',
                         status=PROTECTION_UNKNOWN_ENCRYPTION,
-                        confidence='confirmed',
+                        confidence=res_conf,
                         editable=False,
                         requires_confirmation=False,
                         summary='Unknown encryption mechanism in META-INF/encryption.xml.',
                         mechanisms=tuple(algs) or ('unknown',),
                         encrypted_resources=tuple(resources),
-                        notes=('Refusing edits because encryption algorithm is unrecognized.',),
+                        notes=('Refusing edits because encryption algorithm is unrecognized.',) + missing_note,
                     )
                 if algs and all(a in FONT_OBFUSCATION_ALGORITHMS for a in algs):
                     labels = []

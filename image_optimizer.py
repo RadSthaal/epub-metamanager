@@ -338,7 +338,7 @@ def optimize_epub_images(
         raise ValueError(f'Unknown optimization mode: {mode!r}')
     p = Path(epub_path).resolve()
     prot = dp.analyze_protection(p)
-    if prot.status in (dp.PROTECTION_DRM, dp.PROTECTION_UNKNOWN_ENCRYPTION, dp.PROTECTION_ENCRYPTED_ARCHIVE):
+    if not prot.editable:
         raise tx.IntegrityError(prot.summary)
 
     lossy_allowed = bool(approve_lossy) and mode in ('reader_compatible', 'modern', 'custom')

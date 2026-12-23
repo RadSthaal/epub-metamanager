@@ -89,7 +89,7 @@ def evaluate_epub2_modernization(epub_path: Path | str) -> ModernizationPlan:
     p = Path(epub_path).resolve()
     prot = dp.analyze_protection(p)
     snap = tx.Snapshot.read(p)
-    if prot.status in (dp.PROTECTION_DRM, dp.PROTECTION_UNKNOWN_ENCRYPTION, dp.PROTECTION_ENCRYPTED_ARCHIVE):
+    if not prot.editable:
         return ModernizationPlan(p, snap, False, prot.summary)
     try:
         with zipfile.ZipFile(p, 'r') as zf:
@@ -137,6 +137,9 @@ def modernize_epub2_to_epub3(
 
     with tx.directory_lock(plan.path.parent):
         plan.source_snapshot.verify()
+        prot = dp.analyze_protection(plan.path)
+        if not prot.editable:
+            raise tx.IntegrityError(prot.summary)
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before modernization.')
 
