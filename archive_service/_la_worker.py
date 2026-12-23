@@ -243,8 +243,8 @@ def _cmd_probe() -> int:
         'version': ver,
         'rar5_api': bool(has_rar5),
     }
-    sys.stdout.write(json.dumps(payload))
-    sys.stdout.flush()
+    sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -289,13 +289,13 @@ def _cmd_list(path: str, max_entries: int) -> int:
                 raise RuntimeError(_err_text(lib, arc))
     finally:
         lib.archive_read_free(arc)
-    sys.stdout.write(json.dumps({
+    sys.stdout.buffer.write(json.dumps({
         'ok': True,
         'format': fmt_name,
         'entries': entries,
         'warnings': warnings,
-    }, ensure_ascii=False))
-    sys.stdout.flush()
+    }, ensure_ascii=False).encode('utf-8'))
+    sys.stdout.buffer.flush()
     return 0
 
 
@@ -408,11 +408,12 @@ def main(argv: list[str] | None = None) -> int:
         if args[0] == 'stream' and len(args) >= 4:
             wanted = args[4] if len(args) >= 5 else ''
             return _cmd_stream(args[1], int(args[2]), int(args[3]), wanted)
-        sys.stderr.write(f'Invalid archive worker arguments: {args!r}\n')
+        sys.stderr.buffer.write(f'Invalid archive worker arguments: {args!r}\n'.encode('utf-8', errors='replace'))
+        sys.stderr.buffer.flush()
         return 2
     except Exception as exc:
-        sys.stderr.write(f'{exc}\n')
-        sys.stderr.flush()
+        sys.stderr.buffer.write(f'{exc}\n'.encode('utf-8', errors='replace'))
+        sys.stderr.buffer.flush()
         return 1
 
 

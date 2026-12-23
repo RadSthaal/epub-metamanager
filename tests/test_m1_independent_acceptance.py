@@ -12,8 +12,10 @@ import io
 import lzma
 import os
 import struct
+import sys
 import tarfile
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 
@@ -466,28 +468,33 @@ def test_solid_7z_unicode_and_t14_cumulative_budget(tmp_path):
     if probe['backend'] == 'libarchive.ctypes':
         with arc.open_archive(s7) as h:
             names = [e.path for e in h.entries()]
-            assert names == ['\u00e5.txt', '\u7d75.txt']
-            assert h.read_bytes('\u00e5.txt') == b'first'
-            assert h.read_bytes('\u7d75.txt') == b'second'
+            if sys.platform == 'darwin':
+                # macOS libarchive.dylib applies UTF-8-MAC NFD decomposition to entry names.
+                assert [unicodedata.normalize('NFC', n) for n in names] == ['\u00e5.txt', '\u7d75.txt']
+            else:
+                assert names == ['\u00e5.txt', '\u7d75.txt']
+            first_name, second_name = names
+            assert h.read_bytes(first_name) == b'first'
+            assert h.read_bytes(second_name) == b'second'
 
-        # Convert solid.7z -> CBZ and CBT preserving exact Unicode filenames & bytes
+        # Convert solid.7z -> CBZ and CBT preserving exact filenames & bytes
         out_cbz = tmp_path / 'from_7z.cbz'
         out_cbt = tmp_path / 'from_7z.cbt'
         assert arc.convert_archive(s7, out_cbz, 'cbz').status == 'converted'
         assert arc.convert_archive(s7, out_cbt, 'cbt').status == 'converted'
         with zipfile.ZipFile(out_cbz) as zf:
-            assert zf.namelist() == ['\u00e5.txt', '\u7d75.txt']
-            assert zf.read('\u00e5.txt') == b'first'
-            assert zf.read('\u7d75.txt') == b'second'
+            assert zf.namelist() == names
+            assert zf.read(first_name) == b'first'
+            assert zf.read(second_name) == b'second'
         with tarfile.open(out_cbt, 'r:') as tf:
-            assert tf.getnames() == ['\u00e5.txt', '\u7d75.txt']
+            assert tf.getnames() == names
 
         # T14: Requesting only the second entry must still charge skipped first entry bytes
         # against max_total_uncompressed (5 + 6 = 11 > 8).
         tight = arc.ArchiveLimits(max_entry_bytes=16, max_total_uncompressed=8)
         with pytest.raises(arc.ArchiveLimitError):
             with arc.open_archive(s7, limits=tight) as h_tight:
-                h_tight.read_bytes('\u7d75.txt')
+                h_tight.read_bytes(second_name)
     else:
         # On Windows System32 bsdtar, non-ACP Unicode 7z entry names can fail/crash the child
         # process; verify the host Python process remains unaffected and receives ArchiveError.
