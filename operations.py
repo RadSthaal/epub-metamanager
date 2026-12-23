@@ -29,6 +29,39 @@ MUTATING_BLOCKED_STATUSES = frozenset({
 })
 
 
+def _resolve_approved_ids(
+    params: dict[str, Any],
+    key: str,
+    available_ids: list[str] | tuple[str, ...],
+    *,
+    reject_unknown: bool = True,
+    label: str = 'proposal',
+) -> tuple[list[str], bool]:
+    """Resolve explicit vs omitted approval IDs without conflating [] with None.
+
+    Returns (deduplicated_ids, is_explicit).
+    """
+    if key not in params or params[key] is None:
+        return list(available_ids), False
+    raw = params[key]
+    if not isinstance(raw, (list, tuple, set)):
+        raise ValueError(f'{key} must be a list of string IDs.')
+    seen: set[str] = set()
+    chosen: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f'{key} entries must be strings.')
+        if item not in seen:
+            seen.add(item)
+            chosen.append(item)
+    if reject_unknown and chosen:
+        avail_set = set(available_ids)
+        unknown = [i for i in chosen if i not in avail_set]
+        if unknown:
+            raise tx.IntegrityError(f'Unknown or stale {label} ID(s): {unknown}')
+    return chosen, True
+
+
 @dataclass(frozen=True)
 class OperationCapability:
     operation_id: str
@@ -714,9 +747,15 @@ class AppearanceOperation(DocumentOperation):
             typography=params.get('typography'),
         )
         planned = appsvc.plan_appearance(path, cfg, cancel=ctx.is_cancelled) if str(cfg.mode) != 'preview' else None
+        proposals = tuple(planned.plan.proposals) if planned else ()
+        available_ids = [c.id for c in proposals]
+        chosen, chosen_explicit = _resolve_approved_ids(
+            params, 'chosen_ids', available_ids, reject_unknown=True, label='appearance proposal',
+        )
+        chosen_set = set(chosen)
         changes = tuple(
             ChangeItem(target=p.path, summary=p.explanation, old_value=p.before, new_value=p.after, kind='update')
-            for p in (planned.plan.proposals if planned else ())
+            for p in proposals if p.id in chosen_set
         )
         return OperationPlan(
             operation_id=self.capability.operation_id,
@@ -726,7 +765,8 @@ class AppearanceOperation(DocumentOperation):
             payload={
                 'config': cfg,
                 'planned': planned,
-                'chosen_ids': list(params.get('chosen_ids') or [c.id for c in (planned.plan.proposals if planned else ())]),
+                'chosen_ids': chosen,
+                'chosen_explicit': chosen_explicit,
                 'journal_dir': params.get('journal_dir'),
                 'validate_native': bool(params.get('validate_native', True)),
             },
@@ -740,12 +780,18 @@ class AppearanceOperation(DocumentOperation):
         cfg = plan.payload['config']
         if str(cfg.mode) == 'preview':
             prev = appsvc.preview_appearance(path, cfg, cancel=ctx.is_cancelled)
-            return OperationResult(self.capability.operation_id, path, 'applied', False, 'Generated read-only preview.', data={'preview': prev})
+            return OperationResult(
+                self.capability.operation_id, path,
+                ('dry_run' if ctx.dry_run else 'noop'), False,
+                'Generated read-only preview (no document changes).',
+                data={'preview': prev, 'read_only': True},
+            )
         cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
         if not cap.allowed:
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
-            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No appearance proposals.')
+            msg = 'No appearance proposals selected.' if plan.payload.get('chosen_explicit') else 'No appearance proposals.'
+            return OperationResult(self.capability.operation_id, path, 'noop', False, msg)
         stale = _verify_plan_snapshot(plan)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
@@ -801,20 +847,23 @@ class FindReplaceOperation(DocumentOperation):
             protect_legal=bool(params.get('protect_legal', True)),
         )
         edit_plan = cedit.plan_find_replace(path, query, replacement, opts, policy=pol)
-        approved = params.get('approved_ids')
-        if approved is None:
-            # Default safe selection: skip technically blocked or unoverridden editorial items
-            override_ed = bool(params.get('override_editorial', False))
-            chosen = [
-                it.edit_id for it in edit_plan.items
-                if not it.technical_block and (override_ed or not it.editorial_flags)
-            ]
+        override_ed = bool(params.get('override_editorial', False))
+        default_ids = [
+            it.edit_id for it in edit_plan.items
+            if not it.technical_block and (override_ed or not it.editorial_flags)
+        ]
+        all_ids = [it.edit_id for it in edit_plan.items]
+        if 'approved_ids' not in params or params['approved_ids'] is None:
+            chosen, chosen_explicit = default_ids, False
         else:
-            chosen = list(approved)
+            chosen, chosen_explicit = _resolve_approved_ids(
+                params, 'approved_ids', all_ids, reject_unknown=True, label='edit',
+            )
+        chosen_set = set(chosen)
         changes = tuple(
             ChangeItem(target=f'{it.entry}#{it.paragraph_id}', summary=f'{it.before!r} -> {it.after!r}',
                        old_value=it.before, new_value=it.after, kind='update')
-            for it in edit_plan.items if it.edit_id in chosen
+            for it in edit_plan.items if it.edit_id in chosen_set
         )
         return OperationPlan(
             operation_id=self.capability.operation_id,
@@ -824,7 +873,8 @@ class FindReplaceOperation(DocumentOperation):
             payload={
                 'edit_plan': edit_plan,
                 'approved_ids': chosen,
-                'override_editorial': bool(params.get('override_editorial', False)),
+                'approved_explicit': chosen_explicit,
+                'override_editorial': override_ed,
                 'validate_native': bool(params.get('validate_native', True)),
             },
         )
@@ -885,17 +935,27 @@ class ContentCleanupOperation(DocumentOperation):
             options['promo_phrases'] = list(params['promo_phrases'])
         cfg = cc.make_scan_config(domains, options)
         findings = cc.scan_epub_content(book, domains, options)
-        chosen = list(params.get('approved_ids')) if params.get('approved_ids') is not None else [f.finding_id for f in findings]
+        chosen, chosen_explicit = _resolve_approved_ids(
+            params, 'approved_ids', [f.finding_id for f in findings],
+            reject_unknown=False, label='cleanup finding',
+        )
+        chosen_set = set(chosen)
         changes = tuple(
             ChangeItem(target=f.location, summary=f'{f.kind}: {f.before[:80]}', old_value=f.before, new_value=f.after, kind='remove')
-            for f in findings if f.finding_id in chosen
+            for f in findings if f.finding_id in chosen_set
         )
         return OperationPlan(
             operation_id=self.capability.operation_id,
             document_path=path,
             source_snapshot=book.snapshot,
             changes=changes,
-            payload={'domains': domains, 'options': options, 'approved_ids': chosen, 'config': cfg},
+            payload={
+                'domains': domains,
+                'options': options,
+                'approved_ids': chosen,
+                'approved_explicit': chosen_explicit,
+                'config': cfg,
+            },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
@@ -943,15 +1003,24 @@ class EpubRepairOperation(DocumentOperation):
         import epub_repair as erep
         path = _doc_path(doc_or_path)
         rplan = erep.plan_epub_repairs(path)
-        chosen = list(params.get('approved_ids')) if params.get('approved_ids') is not None else [p.repair_id for p in rplan.proposals]
+        chosen, chosen_explicit = _resolve_approved_ids(
+            params, 'approved_ids', [p.repair_id for p in rplan.proposals],
+            reject_unknown=True, label='repair',
+        )
+        chosen_set = set(chosen)
         changes = tuple(
             ChangeItem(target=p.target_entry, summary=p.description, old_value=p.before, new_value=p.after, kind='update')
-            for p in rplan.proposals if p.repair_id in chosen
+            for p in rplan.proposals if p.repair_id in chosen_set
         )
         return OperationPlan(
             operation_id=self.capability.operation_id, document_path=path,
             source_snapshot=rplan.source_snapshot, changes=changes, notes=rplan.skipped_ambiguous,
-            payload={'repair_plan': rplan, 'approved_ids': chosen, 'validate_native': bool(params.get('validate_native', True))},
+            payload={
+                'repair_plan': rplan,
+                'approved_ids': chosen,
+                'approved_explicit': chosen_explicit,
+                'validate_native': bool(params.get('validate_native', True)),
+            },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
@@ -1119,16 +1188,25 @@ class MetadataNormalizeOperation(DocumentOperation):
         doc = doc_or_path if hasattr(doc_or_path, 'fields') else documents.open_document(path)
         profile_name = str(params.get('profile') or 'standard')
         norm_plan = nm.analyze_book(doc, ctx.settings or None, profile_name=profile_name)
-        chosen = [p.id for p in norm_plan.proposals] if params.get('approved_ids') is None else list(params['approved_ids'])
+        chosen, chosen_explicit = _resolve_approved_ids(
+            params, 'approved_ids', [p.id for p in norm_plan.proposals],
+            reject_unknown=True, label='normalization proposal',
+        )
+        chosen_set = set(chosen)
         changes = tuple(
-            ChangeItem(target='.'.join(p.field) if isinstance(p.field, tuple) else str(p.field),
+            ChangeItem(target='.'.join(str(x) for x in p.field) if isinstance(p.field, tuple) else str(p.field),
                        summary=p.explanation, old_value=p.original, new_value=p.proposed, kind='update')
-            for p in norm_plan.proposals if p.id in chosen
+            for p in norm_plan.proposals if p.id in chosen_set
         )
         return OperationPlan(
             operation_id=self.capability.operation_id, document_path=path,
             source_snapshot=_snapshot_for(doc), changes=changes,
-            payload={'norm_plan': norm_plan, 'approved_ids': chosen, 'commit': bool(params.get('commit', False))},
+            payload={
+                'norm_plan': norm_plan,
+                'approved_ids': chosen,
+                'approved_explicit': chosen_explicit,
+                'commit': bool(params.get('commit', False)),
+            },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:

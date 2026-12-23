@@ -51,6 +51,20 @@ _ALLOWED_STEP_KEYS = frozenset({
     'step_id', 'operation_id', 'label', 'enabled', 'params',
 })
 _FORBIDDEN_PARAM_KEYS = frozenset({'cmd', 'command', 'shell', 'exec', 'eval', 'code', 'script', 'subprocess'})
+_BOOL_PARAM_KEYS = frozenset({
+    'approve_lossy', 'allow_webp', 'override_editorial', 'validate_native',
+    'commit', 'case_sensitive', 'whole_word', 'regex',
+    'protect_copyright', 'protect_attribution', 'protect_publisher', 'protect_legal',
+    'keep_link_text', 'remove_hyperlinks', 'remove_standalone_urls',
+    'remove_promo_phrases', 'remove_email_addresses', 'remove_empty_blocks',
+    'strip_utm', 'strip_tracking_params',
+})
+
+
+def _require_bool(val: Any, field_name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f'{field_name}: expected JSON boolean, got {type(val).__name__} ({val!r}).')
+    return val
 
 
 @dataclass(frozen=True)
@@ -100,6 +114,14 @@ def _validate_params(params: Any, path_desc: str) -> dict[str, Any]:
             raise ValueError(f'{path_desc}: param key must be string.')
         if k.lower() in _FORBIDDEN_PARAM_KEYS:
             raise ValueError(f'{path_desc}: forbidden parameter key {k!r}.')
+        if k in _BOOL_PARAM_KEYS:
+            _require_bool(v, f'{path_desc}.params.{k}')
+        elif k == 'options' and isinstance(v, dict):
+            for ok, ov in v.items():
+                if not isinstance(ok, str):
+                    raise ValueError(f'{path_desc}.params.options: key must be string.')
+                if ok in _BOOL_PARAM_KEYS:
+                    _require_bool(ov, f'{path_desc}.params.options.{ok}')
         # Ensure JSON-safe scalar/list/dict values only (never callables/objects)
         json.dumps(v)
         out[k] = v
@@ -114,13 +136,19 @@ def validate_profile_dict(raw: dict[str, Any], registry: ops.OperationRegistry |
     extra_keys = set(raw.keys()) - _ALLOWED_PROFILE_KEYS
     if extra_keys:
         raise ValueError(f'Unknown profile field(s): {sorted(extra_keys)}')
+    if 'schema_version' in raw:
+        sv = raw['schema_version']
+        if not isinstance(sv, int) or isinstance(sv, bool) or sv != PROFILE_SCHEMA_VERSION:
+            raise ValueError(f'Unsupported profile schema_version: {sv!r} (expected {PROFILE_SCHEMA_VERSION}).')
     pid = str(raw.get('profile_id') or uuid.uuid4().hex[:12]).strip()
     name = str(raw.get('name') or '').strip()
     if not name:
         raise ValueError('Profile name is required.')
     desc = str(raw.get('description') or '').strip()
 
-    raw_pol = raw.get('policy') or {}
+    raw_pol = raw.get('policy')
+    if raw_pol is None:
+        raw_pol = {}
     if not isinstance(raw_pol, dict):
         raise ValueError('Profile policy must be a JSON object.')
     extra_pol = set(raw_pol.keys()) - _ALLOWED_POLICY_KEYS
@@ -131,9 +159,9 @@ def validate_profile_dict(raw: dict[str, Any], registry: ops.OperationRegistry |
         raise ValueError(f'Invalid unsupported_action: {ua!r}')
     pol = ProfilePolicy(
         unsupported_action=ua,
-        reject_new_errors=bool(raw_pol.get('reject_new_errors', True)),
-        allow_signed_pdf=bool(raw_pol.get('allow_signed_pdf', False)),
-        backup=bool(raw_pol.get('backup', True)),
+        reject_new_errors=_require_bool(raw_pol['reject_new_errors'], 'policy.reject_new_errors') if 'reject_new_errors' in raw_pol else True,
+        allow_signed_pdf=_require_bool(raw_pol['allow_signed_pdf'], 'policy.allow_signed_pdf') if 'allow_signed_pdf' in raw_pol else False,
+        backup=_require_bool(raw_pol['backup'], 'policy.backup') if 'backup' in raw_pol else True,
         epubcheck_jar=str(raw_pol.get('epubcheck_jar') or ''),
         java_path=str(raw_pol.get('java_path') or 'java'),
     )
@@ -142,6 +170,7 @@ def validate_profile_dict(raw: dict[str, Any], registry: ops.OperationRegistry |
     if not isinstance(raw_steps, list):
         raise ValueError('Profile steps must be a list.')
     steps: list[ProfileStep] = []
+    seen_step_ids: set[str] = set()
     known_ops = set(reg.ids())
     for i, rs in enumerate(raw_steps):
         if not isinstance(rs, dict):
@@ -152,10 +181,20 @@ def validate_profile_dict(raw: dict[str, Any], registry: ops.OperationRegistry |
         op_id = str(rs.get('operation_id') or '').strip()
         if op_id not in known_ops:
             raise ValueError(f'Step {i}: unknown or disallowed operation_id {op_id!r}.')
-        sid = str(rs.get('step_id') or f'step-{i + 1}').strip()
+        if 'step_id' in rs:
+            if not isinstance(rs['step_id'], str) or not rs['step_id'].strip():
+                raise ValueError(f'Step {i}: step_id must be a non-empty string.')
+            sid = rs['step_id'].strip()
+        else:
+            sid = f'step-{i + 1}'
+        if sid in seen_step_ids:
+            raise ValueError(f'Step {i}: duplicate step_id {sid!r}.')
+        seen_step_ids.add(sid)
         lbl = str(rs.get('label') or reg.get(op_id).capability.label).strip()
-        prm = _validate_params(rs.get('params') or {}, f'Step {i}')
-        steps.append(ProfileStep(sid, op_id, lbl, bool(rs.get('enabled', True)), prm))
+        enabled = _require_bool(rs['enabled'], f'Step {i}.enabled') if 'enabled' in rs else True
+        raw_params = rs.get('params')
+        prm = _validate_params({} if raw_params is None else raw_params, f'Step {i}')
+        steps.append(ProfileStep(sid, op_id, lbl, enabled, prm))
 
     return BatchProfile(pid, name, desc, tuple(steps), pol)
 
@@ -439,6 +478,10 @@ def execute_batch_profile(
     reg = registry or ops.DEFAULT_OPERATION_REGISTRY
     enabled_steps = [s for s in profile.steps if s.enabled]
     preflights = preflight_batch_profile(profile, items, registry=reg)
+    norm_approved = (
+        {os.path.normcase(str(Path(ap).resolve(strict=False))) for ap in approved_paths}
+        if approved_paths is not None else None
+    )
     total = len(items)
     outcomes: list[DocumentOutcome] = []
     cancelled_all = False
@@ -451,7 +494,7 @@ def execute_batch_profile(
             continue
         if progress_cb:
             progress_cb(idx, total, src.name)
-        if approved_paths is not None and os.path.normcase(str(src)) not in approved_paths:
+        if norm_approved is not None and os.path.normcase(str(src)) not in norm_approved:
             outcomes.append(DocumentOutcome(src, src, 'skipped', False, None, (), 'Not selected for approval.'))
             continue
         if not pf.allowed:
@@ -475,7 +518,10 @@ def execute_batch_profile(
                 rename_step = s
             elif s.operation_id == 'validation.native':
                 val_steps.append(s)
-            elif not reg.get(s.operation_id).capability.mutates_document:
+            elif (
+                not reg.get(s.operation_id).capability.mutates_document
+                or (s.operation_id == 'epub.appearance' and str(s.params.get('mode', 'preview')).lower() == 'preview')
+            ):
                 read_steps.append(s)
             else:
                 mut_steps.append(s)
@@ -534,6 +580,7 @@ def execute_batch_profile(
                     dry_run=dry_run, backup=False, allow_signed_pdf=profile.policy.allow_signed_pdf,
                     cancel_event=cancel_event, settings=(settings or {}),
                 )
+                before_cand_digest = tx.Snapshot.read(cand_path).digest if (not is_meta_op and not dry_run) else None
                 pl = op.plan(target_obj, step_params, ctx)
                 rs = op.apply(target_obj, pl, ctx)
                 step_outcomes.append(StepOutcome(s.step_id, s.operation_id, rs.status, rs.summary, rs.warnings))
@@ -542,9 +589,12 @@ def execute_batch_profile(
                     break
                 if rs.status == 'applied' and not dry_run:
                     if is_meta_op:
-                        meta_dirty = True
+                        if bool(getattr(cand_doc, 'dirty', False)):
+                            meta_dirty = True
                     else:
-                        cand_mutated = True
+                        after_cand_digest = tx.Snapshot.read(cand_path).digest
+                        if after_cand_digest != before_cand_digest:
+                            cand_mutated = True
 
             # Flush any trailing staged metadata ONCE into the candidate
             if not aborted_err and not dry_run and meta_dirty and cand_doc is not None:
@@ -607,6 +657,10 @@ def execute_batch_profile(
             saved_bak = None
             committed = False
             final_path = src
+            if cand_mutated:
+                # Verify candidate bytes actually differ from original before publishing or creating a backup
+                if tx.Snapshot.read(cand_path).digest == snap.digest:
+                    cand_mutated = False
             if cand_mutated:
                 _close_open_preview(src)
                 with tx.directory_lock(src.parent):
