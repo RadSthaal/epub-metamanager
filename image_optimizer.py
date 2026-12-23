@@ -36,6 +36,7 @@ import persistence as tx
 
 _CSS_URL_RE = re.compile(r'url\s*\(\s*["\']?([^"\')]+)["\']?\s*\)', re.I)
 _MIN_SAVINGS_BYTES = 128
+_MIN_SAVINGS_RATIO = 0.05
 MAX_IMAGE_PIXELS = 25_000_000
 
 
@@ -171,11 +172,14 @@ def _optimize_one_image(
             fmt = (im0.format or '').upper()
             if fmt not in ('JPEG', 'PNG', 'WEBP', 'GIF'):
                 return None
-            if fmt == 'GIF' and getattr(im0, 'is_animated', False):
+            if getattr(im0, 'is_animated', False) or getattr(im0, 'n_frames', 1) > 1:
                 return None
             if im0.mode == 'CMYK':
                 return None
             if im0.width * im0.height > MAX_IMAGE_PIXELS:
+                return None
+            if mode == 'lossless' and fmt == 'JPEG':
+                # Never re-encode JPEG lossily under a lossless profile (regardless of max_dimension)
                 return None
             icc = im0.info.get('icc_profile')
             im = ImageOps.exif_transpose(im0)
@@ -238,10 +242,9 @@ def _optimize_one_image(
                 save_kw['optimize'] = True
                 im.save(buf, format='PNG', **save_kw)
             elif target_fmt == 'JPEG':
-                out_im = im.convert('RGB') if im.mode not in ('RGB', 'L') else im
-                if mode == 'lossless' and not max_dimension:
-                    # Do not re-encode JPEG lossily in lossless mode
+                if mode == 'lossless':
                     return None
+                out_im = im.convert('RGB') if im.mode not in ('RGB', 'L') else im
                 save_kw['quality'] = max(30, min(95, int(quality)))
                 save_kw['optimize'] = True
                 out_im.save(buf, format='JPEG', **save_kw)
@@ -251,8 +254,19 @@ def _optimize_one_image(
                 im.save(buf, format='WEBP', **save_kw)
 
             candidate = buf.getvalue()
-            if len(raw) - len(candidate) < _MIN_SAVINGS_BYTES:
+            saved_bytes = len(raw) - len(candidate)
+            if saved_bytes < _MIN_SAVINGS_BYTES:
                 return None
+            if target_fmt == fmt and (saved_bytes / max(1, len(raw))) < _MIN_SAVINGS_RATIO:
+                return None
+            if not is_lossy and target_fmt == 'PNG':
+                with Image.open(io.BytesIO(candidate)) as check_im:
+                    check_t = ImageOps.exif_transpose(check_im)
+                    if (
+                        check_t.size != im.size
+                        or check_t.convert('RGBA').tobytes() != im.convert('RGBA').tobytes()
+                    ):
+                        return None
             return OptimizationItem(
                 entry=name,
                 new_entry=new_name,
