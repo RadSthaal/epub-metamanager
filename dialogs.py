@@ -2725,15 +2725,19 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     sev_filter_var = tk.StringVar(value='all')
     eng_filter_var = tk.StringVar(value='all')
     search_var = tk.StringVar(value='')
+    group_var = tk.BooleanVar(value=False)
 
     state = {
         'run_id': 0,
         'cancel_event': None,
         'running': False,
         'report': None,
+        'repair_counts': None,
         'sort_col': 'document',
         'sort_rev': False,
         'row_meta': {},
+        'group_var': group_var,
+        'summary_text': '',
     }
 
     ctrl = ttk.Frame(d)
@@ -2792,11 +2796,17 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     )
     eng_cb.pack(side='left', padx=(4, 10))
     ttk.Label(flt, text='Filter:').pack(side='left')
-    search_ent = ttk.Entry(flt, textvariable=search_var, width=26)
-    search_ent.pack(side='left', padx=(4, 6))
+    search_ent = ttk.Entry(flt, textvariable=search_var, width=22)
+    search_ent.pack(side='left', padx=(4, 10))
+    group_cb = ttk.Checkbutton(flt, text='Group repeated findings', variable=group_var)
+    group_cb.pack(side='left', padx=(2, 4))
 
+    summary_box = ttk.LabelFrame(d, text='Validation Summary')
+    summary_box.pack(fill='x', padx=10, pady=(0, 4))
     summary_var = tk.StringVar(value='Ready. Select scope and engine, then click Validate.')
-    ttk.Label(d, textvariable=summary_var, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
+    ttk.Label(summary_box, textvariable=summary_var, anchor='w', justify='left', wraplength=920).pack(
+        fill='x', padx=8, pady=4
+    )
 
     # Reserve action buttons BEFORE expandable panes (high-DPI / 1024x768 accessibility)
     bt = ttk.Frame(d)
@@ -2877,6 +2887,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
         q = search_var.get().strip().casefold()
 
         rows = []
+        grouped = bool(group_var.get())
         for o in rep.outcomes:
             if ef != 'all' and o.engine != ef:
                 continue
@@ -2897,6 +2908,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
                 if sf in ('all', 'status'):
                     rows.append((row_tuple, detail))
             if sf != 'status':
+                filtered_diags = []
                 for diag in o.diagnostics:
                     if sf == 'errors' and diag.severity not in ('fatal', 'error'):
                         continue
@@ -2904,22 +2916,54 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
                         continue
                     if sf == 'advisories' and diag.kind != 'advisory':
                         continue
-                    loc = diag.resource + (f':{diag.line}' if diag.line else '')
-                    row_tuple = (
-                        diag.document_name, diag.format_label, val_lbl, o.status,
-                        diag.severity, diag.id, loc, diag.message,
-                    )
-                    detail = (
-                        f'Document: {diag.document_name} ({diag.format_label})\n'
-                        f'Validator: {val_lbl} ({diag.engine})\n'
-                        f'Status: {o.status}\n'
-                        f'Diagnostic ID: {diag.id}  |  Severity: {diag.severity}  |  Kind: {diag.kind}\n'
-                        f'Resource: {loc or "(archive)"}\n'
-                        f'Message: {diag.message}\n'
-                        + (f'Specification: {diag.specification}\n' if diag.specification else '')
-                        + (f'Suggestion: {diag.suggestion}\n' if diag.suggestion else '')
-                    )
-                    rows.append((row_tuple, detail))
+                    filtered_diags.append(diag)
+                if grouped:
+                    for grp in nv.group_validation_diagnostics(filtered_diags):
+                        cnt = grp['count']
+                        res_list = grp['resources']
+                        if not res_list:
+                            loc = ''
+                        elif len(res_list) == 1:
+                            loc = res_list[0]
+                        else:
+                            loc = f'{res_list[0]} (+{len(res_list) - 1} more)'
+                        msg_disp = f'(×{cnt}) {grp["message"]}' if cnt > 1 else grp['message']
+                        row_tuple = (
+                            grp['document_name'], grp['format_label'], val_lbl, o.status,
+                            grp['severity'], grp['id'], loc, msg_disp,
+                        )
+                        res_block = '\n'.join(f'  - {r}' for r in res_list[:50])
+                        if len(res_list) > 50:
+                            res_block += f'\n  ... and {len(res_list) - 50} more location(s)'
+                        detail = (
+                            f'Document: {grp["document_name"]} ({grp["format_label"]})\n'
+                            f'Validator: {val_lbl} ({grp["engine"]})\n'
+                            f'Status: {o.status}\n'
+                            f'Diagnostic ID: {grp["id"]}  |  Severity: {grp["severity"]}  |  Kind: {grp["kind"]}  |  Occurrences: {cnt}\n'
+                            f'Message: {grp["message"]}\n'
+                            + (f'Specification: {grp["specification"]}\n' if grp['specification'] else '')
+                            + (f'Suggestion: {grp["suggestion"]}\n' if grp['suggestion'] else '')
+                            + (f'Affected locations ({len(res_list)}):\n{res_block}\n' if res_list else '')
+                        )
+                        rows.append((row_tuple, detail))
+                else:
+                    for diag in filtered_diags:
+                        loc = diag.resource + (f':{diag.line}' if diag.line else '')
+                        row_tuple = (
+                            diag.document_name, diag.format_label, val_lbl, o.status,
+                            diag.severity, diag.id, loc, diag.message,
+                        )
+                        detail = (
+                            f'Document: {diag.document_name} ({diag.format_label})\n'
+                            f'Validator: {val_lbl} ({diag.engine})\n'
+                            f'Status: {o.status}\n'
+                            f'Diagnostic ID: {diag.id}  |  Severity: {diag.severity}  |  Kind: {diag.kind}\n'
+                            f'Resource: {loc or "(archive)"}\n'
+                            f'Message: {diag.message}\n'
+                            + (f'Specification: {diag.specification}\n' if diag.specification else '')
+                            + (f'Suggestion: {diag.suggestion}\n' if diag.suggestion else '')
+                        )
+                        rows.append((row_tuple, detail))
 
         if q:
             rows = [r for r in rows if any(q in str(cell).casefold() for cell in r[0])]
@@ -2950,6 +2994,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     sev_cb.bind('<<ComboboxSelected>>', _render_rows)
     eng_cb.bind('<<ComboboxSelected>>', _render_rows)
     search_var.trace_add('write', _render_rows)
+    group_var.trace_add('write', _render_rows)
 
     def _cancel():
         ev = state.get('cancel_event')
@@ -3000,26 +3045,35 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
                 cancel_event=cev,
                 progress_cb=_prog,
             )
+            repair_counts: dict[str, int] = {}
+            if not rep.cancelled:
+                try:
+                    import epub_repair as erep
+                    for sp in snap_paths:
+                        if cev.is_set():
+                            break
+                        if sp.suffix.lower() == '.epub' and sp.is_file():
+                            try:
+                                repair_counts[str(sp)] = len(erep.plan_epub_repairs(sp).proposals)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
 
             def _finish():
                 if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
                     return
                 state['running'] = False
                 state['report'] = rep
+                state['repair_counts'] = repair_counts
                 run_btn.config(state='normal')
                 cancel_btn.config(state='disabled')
                 copy_btn.config(state='normal')
                 exp_txt_btn.config(state='normal')
                 exp_json_btn.config(state='normal')
-                t = rep.totals()
-                summary_var.set(
-                    f'Done ({rep.elapsed_ms:.0f} ms) — Completed: {t["completed"]}, '
-                    f'With findings: {t["completed_with_findings"]}, Incomplete: {t["incomplete"]}, '
-                    f'Resource limit: {t["resource_limit"]}, Unsupported: {t["unsupported"]}, '
-                    f'Unavailable: {t["unavailable"]} | '
-                    f'Errors: {t["errors"]}, Warnings: {t["warnings"]}, Advisories: {t["advisories"]}'
-                    + (' [CANCELLED]' if rep.cancelled else '')
-                )
+                sum_info = nv.summarize_validation_report(rep, safe_repair_counts=repair_counts)
+                state['summary_text'] = sum_info['text']
+                summary_var.set(sum_info['text'])
                 _render_rows()
             app._post(_finish)
 

@@ -968,6 +968,10 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
     btn_batch.pack(side='right', padx=(4, 0))
     btn_apply.pack(side='right')
 
+    ttk.Label(
+        d, text=erep.AUTO_REPAIR_SCOPE_SUMMARY, style='Muted.TLabel', wraplength=860, justify='left',
+    ).pack(fill='x', padx=10, pady=(0, 4))
+
     split = ttk.PanedWindow(d, orient='vertical')
     split.pack(fill='both', expand=True, padx=10, pady=4)
 
@@ -1010,7 +1014,18 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
         if pl is None:
             return
         if pl.skipped_ambiguous:
-            _set_text_readonly(det_txt, 'Skipped ambiguous items (not auto-repaired):\n- ' + '\n- '.join(pl.skipped_ambiguous))
+            _set_text_readonly(
+                det_txt,
+                'Skipped ambiguous items (not auto-repaired):\n- ' + '\n- '.join(pl.skipped_ambiguous),
+            )
+        elif not pl.proposals:
+            _set_text_readonly(
+                det_txt,
+                'No unambiguous auto-repairable issues were found.\n\n'
+                'Other validation warnings or advisories (such as legacy Adobe Page Templates (.xpgt), '
+                'XML stylesheet targets, or editorial/specification advisories) are outside automatic repair scope '
+                'and are intentionally left untouched to preserve document integrity.',
+            )
         else:
             _set_text_readonly(det_txt, 'No ambiguous items skipped.')
 

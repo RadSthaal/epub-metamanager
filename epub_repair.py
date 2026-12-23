@@ -28,6 +28,80 @@ import native_validation
 import persistence as tx
 
 _OPF_NS = 'http://www.idpf.org/2007/opf'
+_ADOBE_PAGE_TEMPLATE_MT = 'application/vnd.adobe-page-template+xml'
+_VALID_CSS_AT_RULES = frozenset({
+    'charset', 'namespace', 'import', 'media', 'font-face', 'page', 'supports', 'layer',
+})
+_MAX_CSS_SNIFF_BYTES = 2 << 20
+
+AUTO_REPAIR_SCOPE_SUMMARY = (
+    'Auto-repair checks unambiguous issues only: mimetype order/compression, image and verified .css '
+    'stylesheet manifest media-type mismatches, unique case-only spine idrefs and relative links, '
+    'empty attribute-free <span> shells, and unique TOC fragment prefixes. '
+    'Adobe Page Templates (.xpgt), XML resources, ambiguous matches, editorial advisories, '
+    'and DRM/encrypted files are intentionally left untouched.'
+)
+
+
+def _css_balanced(text: str) -> bool:
+    """Reject unclosed strings, comments, or brackets before trusting EOF-recovered CSS."""
+    stack: list[str] = []
+    quote = ''
+    i = 0
+    n = len(text)
+    pairs = {')': '(', ']': '[', '}': '{'}
+    while i < n:
+        c = text[i]
+        i += 1
+        if c == '\\':
+            if i >= n:
+                return False
+            i += 1
+        elif quote:
+            if c == quote:
+                quote = ''
+        elif c in ('"', "'"):
+            quote = c
+        elif c == '/' and i < n and text[i] == '*':
+            end = text.find('*/', i + 1)
+            if end < 0:
+                return False
+            i = end + 2
+        elif c in '([{':
+            stack.append(c)
+            if len(stack) > 64:
+                return False
+        elif c in pairs:
+            if not stack or stack.pop() != pairs[c]:
+                return False
+    return not stack and not quote
+
+
+def _is_verified_css_bytes(data: bytes) -> bool:
+    """Return True only when bytes are non-XML, balanced, valid UTF-8, cleanly parsed CSS."""
+    if not data or len(data) > _MAX_CSS_SNIFF_BYTES or b'\x00' in data:
+        return False
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    stripped = text.lstrip('\ufeff').lstrip()
+    if not stripped or stripped.startswith('<') or not _css_balanced(text):
+        return False
+    try:
+        import tinycss2
+        rules = tinycss2.parse_stylesheet(text, skip_comments=True, skip_whitespace=True)
+    except Exception:
+        return False
+    has_css_construct = False
+    for rule in rules:
+        if rule.type == 'error':
+            return False
+        if rule.type == 'qualified-rule' and rule.content is not None:
+            has_css_construct = True
+        elif rule.type == 'at-rule' and rule.lower_at_keyword in _VALID_CSS_AT_RULES:
+            has_css_construct = True
+    return has_css_construct
 
 
 def _safe_xml_parser() -> etree.XMLParser:
@@ -160,21 +234,71 @@ def plan_epub_repairs(epub_path: Path | str) -> RepairPlan:
             if ('html' in mt or joined.lower().endswith(('.xhtml', '.html'))) and joined in name_set:
                 xhtml_entries.append(joined)
 
-        # 2. media_type_mismatch
-        for iid, rpath, mt, _props in manifest_items:
-            if rpath not in name_set or not mt.startswith('image/'):
+        # Collect stylesheet <link> targets from XHTML documents before media-type verification
+        stylesheet_targets: set[str] = set()
+        for xe in xhtml_entries:
+            try:
+                xr = etree.fromstring(zf.read(xe), parser=_safe_xml_parser())
+            except Exception:
                 continue
-            sniffed = _sniff_media_type(zf.read(rpath)[:32], rpath)
-            if sniffed and sniffed != mt:
-                proposals.append(RepairProposal(
-                    repair_id=_rid('media_type_mismatch', opf_path, f'{iid}:{sniffed}'),
-                    kind='media_type_mismatch',
-                    target_entry=opf_path,
-                    description=f'Update manifest item {iid!r} media-type to match actual file bytes.',
-                    before=f'{iid}: {mt}',
-                    after=f'{iid}: {sniffed}',
-                    payload={'item_id': iid, 'old_mt': mt, 'new_mt': sniffed},
-                ))
+            bdir = posixpath.dirname(xe)
+            for el in xr.xpath('//*[local-name()="link" and @href]'):
+                rels = (el.get('rel') or '').lower().split()
+                if 'stylesheet' not in rels:
+                    continue
+                href = (el.get('href') or '').strip()
+                if not href or ':' in href.split('/', 1)[0] or href.startswith('#'):
+                    continue
+                path_part = urllib.parse.unquote(href).split('#', 1)[0]
+                if not path_part:
+                    continue
+                joined = posixpath.normpath(posixpath.join(bdir, path_part)) if bdir else posixpath.normpath(path_part)
+                stylesheet_targets.add(joined)
+
+        # 2. media_type_mismatch (images + verified genuine .css stylesheets only)
+        for iid, rpath, mt, _props in manifest_items:
+            if rpath not in name_set:
+                continue
+            if mt.startswith('image/'):
+                sniffed = _sniff_media_type(zf.read(rpath)[:32], rpath)
+                if sniffed and sniffed != mt:
+                    proposals.append(RepairProposal(
+                        repair_id=_rid('media_type_mismatch', opf_path, f'{iid}:{sniffed}'),
+                        kind='media_type_mismatch',
+                        target_entry=opf_path,
+                        description=f'Update manifest item {iid!r} media-type to match actual file bytes.',
+                        before=f'{iid}: {mt}',
+                        after=f'{iid}: {sniffed}',
+                        payload={'item_id': iid, 'old_mt': mt, 'new_mt': sniffed},
+                    ))
+                continue
+            # Never convert legacy Adobe Page Templates (.xpgt) or XML declarations to text/css.
+            low_path = rpath.lower()
+            if mt == _ADOBE_PAGE_TEMPLATE_MT or low_path.endswith('.xpgt'):
+                continue
+            if (
+                mt != 'text/css'
+                and low_path.endswith('.css')
+                and rpath in stylesheet_targets
+                and not mt.startswith(('font/', 'audio/', 'video/'))
+                and not mt.endswith('+xml')
+                and mt not in ('application/xml', 'text/xml')
+            ):
+                if _is_verified_css_bytes(zf.read(rpath)):
+                    proposals.append(RepairProposal(
+                        repair_id=_rid('media_type_mismatch', opf_path, f'{iid}:text/css'),
+                        kind='media_type_mismatch',
+                        target_entry=opf_path,
+                        description=f'Update verified CSS stylesheet {iid!r} media-type to text/css (resource bytes preserved).',
+                        before=f'{iid}: {mt or "(empty)"}',
+                        after=f'{iid}: text/css',
+                        payload={'item_id': iid, 'old_mt': mt, 'new_mt': 'text/css'},
+                    ))
+                else:
+                    ambiguous.append(
+                        f'Skipped stylesheet media-type repair for {rpath!r} (declared {mt!r}): '
+                        'content could not be verified as valid non-XML CSS.'
+                    )
 
         # 3. case_spine_idref
         exact_ids = {i for lst in manifest_ids.values() for i in lst}

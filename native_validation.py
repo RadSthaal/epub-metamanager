@@ -752,3 +752,107 @@ def validate_documents(
     )
     elapsed = round((time.perf_counter() - t0) * 1000, 3)
     return ValidationBatchReport(engine, tuple(flat), was_cancelled, elapsed)
+
+
+def group_validation_diagnostics(
+    diagnostics: list[ValidationDiagnostic] | tuple[ValidationDiagnostic, ...],
+) -> list[dict[str, Any]]:
+    """Group repeated diagnostics without altering any original diagnostic or count."""
+    groups: dict[tuple[str, str, str, str, str, str, str], dict[str, Any]] = {}
+    for d in diagnostics:
+        key = (d.document_name, d.engine, d.validator, d.severity, d.kind, d.id, d.message)
+        loc = d.resource + (f":{d.line}" if d.line else "")
+        grp = groups.get(key)
+        if grp is None:
+            grp = {
+                "document_name": d.document_name,
+                "format_label": d.format_label,
+                "engine": d.engine,
+                "validator": d.validator,
+                "validator_version": d.validator_version,
+                "severity": d.severity,
+                "kind": d.kind,
+                "id": d.id,
+                "message": d.message,
+                "specification": d.specification,
+                "suggestion": d.suggestion,
+                "count": 0,
+                "resources": [],
+                "seen_resources": set(),
+                "items": [],
+            }
+            groups[key] = grp
+        grp["count"] += 1
+        grp["items"].append(d)
+        if loc and loc not in grp["seen_resources"]:
+            grp["seen_resources"].add(loc)
+            grp["resources"].append(loc)
+    out: list[dict[str, Any]] = []
+    for grp in groups.values():
+        grp.pop("seen_resources", None)
+        out.append(grp)
+    return out
+
+
+def summarize_validation_report(
+    report: ValidationBatchReport,
+    *,
+    safe_repair_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Build a concise, plain-language summary without altering diagnostic totals."""
+    t = report.totals()
+    engines_used = sorted({o.engine for o in report.outcomes})
+    native_only = engines_used == ["native"]
+
+    # Aggregate top repeated finding categories across all outcomes
+    cat_counts: dict[tuple[str, str, str], int] = {}
+    for d in report.all_diagnostics():
+        k = (d.id, d.severity, d.message)
+        cat_counts[k] = cat_counts.get(k, 0) + 1
+    top_findings = [
+        {"id": k[0], "severity": k[1], "message": k[2], "count": cnt}
+        for k, cnt in sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0][0]))[:5]
+    ]
+
+    repair_total = sum(safe_repair_counts.values()) if safe_repair_counts else 0
+    status_parts = []
+    for key, label in (
+        ("completed", "completed"),
+        ("completed_with_findings", "with findings"),
+        ("incomplete", "incomplete"),
+        ("resource_limit", "resource limit"),
+        ("cancelled", "cancelled"),
+        ("unsupported", "unsupported"),
+        ("unavailable", "unavailable"),
+        ("validator_error", "validator error"),
+    ):
+        if t.get(key, 0):
+            status_parts.append(f"{t[key]} {label}")
+    status_line = ", ".join(status_parts) if status_parts else "0 outcomes"
+
+    lines = [
+        f"Summary: {t['errors']} error(s), {t['warnings']} warning(s), {t['advisories']} advisory(s) "
+        f"| Status: {status_line} ({report.elapsed_ms:.0f} ms)"
+        + (" [CANCELLED]" if report.cancelled else ""),
+    ]
+    if safe_repair_counts is not None:
+        if repair_total > 0:
+            lines.append(
+                f"Safe EPUB repairs available: {repair_total} proposal(s) across "
+                f"{sum(1 for v in safe_repair_counts.values() if v > 0)} document(s). Click Repair EPUB… to review."
+            )
+        else:
+            lines.append("Safe EPUB repairs available: 0 proposal(s) (non-repairable warnings/advisories are left untouched).")
+    if top_findings:
+        top_txt = "; ".join(f"{f['id']} ({f['count']}×)" for f in top_findings[:4])
+        lines.append(f"Most common findings: {top_txt}")
+    if native_only:
+        lines.append("Note: Native Document Audit only — does not claim full W3C EPUBCheck specification compliance.")
+
+    return {
+        "totals": t,
+        "native_only": native_only,
+        "safe_repair_total": repair_total,
+        "top_findings": top_findings,
+        "text": "\n".join(lines),
+    }
