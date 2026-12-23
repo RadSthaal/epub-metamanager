@@ -50,6 +50,7 @@ class Declaration:
     raw: str
     editable: bool
     duplicate: bool
+    conditional: bool = False
 
 
 @dataclass
@@ -58,6 +59,10 @@ class Page:
     protected: bool = False
     links: set = field(default_factory=set)
     snippet: str = ""
+    tags: set = field(default_factory=set)
+    classes: set = field(default_factory=set)
+    ids: set = field(default_factory=set)
+    protect_reasons: list = field(default_factory=list)
 
 
 @dataclass
@@ -172,14 +177,122 @@ def xml(data, cancel):
     return nodes
 
 
+_FONT_OBFUSCATION_ALGORITHMS = frozenset({
+    "http://www.idpf.org/2008/embedding",
+    "http://ns.adobe.com/pdf/enc#RC",
+})
+
+_NON_FONT_PROTECTED_SUFFIXES = (
+    ".xhtml", ".html", ".htm", ".xml", ".opf", ".ncx", ".svg", ".css",
+)
+
+_ALLOWED_XHTML_TAGS = frozenset(
+    "html head title meta link style body p h1 h2 h3 h4 h5 h6 strong b i em a "
+    "span sup sub br hr div section article img blockquote pre code "
+    "ul ol li dl dt dd header footer hgroup nav aside figure figcaption "
+    "abbr cite dfn time small mark del ins q u s main address kbd samp var wbr".split()
+)
+
+_RTL_CJK_RE = re.compile("[\u0590-\u08ff\u3000-\u9fff\uac00-\ud7af]")
+
+
+def _is_fixed_viewport(content: str) -> bool:
+    """Return True only when a viewport meta specifies explicit numeric pixel dimensions."""
+    if not content:
+        return False
+    for part in re.split(r"[,;]", content):
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        k = key.strip().lower()
+        v = val.strip().lower()
+        if k == "width":
+            if v != "device-width" and re.fullmatch(r"\d+(?:\.\d+)?(?:px)?", v):
+                return True
+        elif k == "height":
+            if v != "device-height" and re.fullmatch(r"\d+(?:\.\d+)?(?:px)?", v):
+                return True
+    return False
+
+
+def _inspect_encryption_xml(raw: bytes, opf: str, cancel) -> tuple[bool, str]:
+    """Return (font_obfuscation_only, reason). Conservative: any anomaly returns False."""
+    try:
+        nodes = xml(raw, cancel)
+    except Refused:
+        return False, "Encrypted or protected package (unreadable encryption.xml)"
+    enc_data_nodes = 0
+    methods_seen = 0
+    cipher_uris: list[str] = []
+    # Track per-EncryptedData method presence using node depth ranges
+    stack: list[tuple[int, dict[str, int]]] = []
+    for tag, a, _start, _end, _ch, _line, depth in nodes:
+        while stack and depth <= stack[-1][0]:
+            _d, info = stack.pop()
+            if info["methods"] == 0:
+                return False, "Encrypted or protected package (missing encryption method)"
+        local = tag.split("}")[-1]
+        if local == "EncryptedData":
+            enc_data_nodes += 1
+            stack.append((depth, {"methods": 0}))
+        elif local == "EncryptionMethod":
+            alg = (a.get("Algorithm") or "").strip()
+            if alg not in _FONT_OBFUSCATION_ALGORITHMS:
+                return False, "Encrypted or protected package"
+            methods_seen += 1
+            if stack:
+                stack[-1][1]["methods"] += 1
+        elif local == "CipherReference":
+            uri = (a.get("URI") or "").strip()
+            if not uri:
+                return False, "Encrypted or protected package (empty cipher reference)"
+            cipher_uris.append(uri)
+    while stack:
+        _d, info = stack.pop()
+        if info["methods"] == 0:
+            return False, "Encrypted or protected package (missing encryption method)"
+    if enc_data_nodes == 0 or methods_seen == 0 or not cipher_uris:
+        return False, "Encrypted or protected package"
+    opf_norm = posixpath.normpath(opf).casefold()
+    for uri in cipher_uris:
+        try:
+            u = urlsplit(uri)
+            decoded = unquote(u.path, errors="strict")
+        except ValueError:
+            return False, "Encrypted or protected package (invalid cipher URI)"
+        norm = posixpath.normpath(decoded).lstrip("/").casefold()
+        if (
+            not norm
+            or norm == opf_norm
+            or norm.startswith("meta-inf/")
+            or norm.endswith(_NON_FONT_PROTECTED_SUFFIXES)
+        ):
+            return False, "Encrypted or protected package (non-font encrypted resource)"
+    return (
+        True,
+        "Standard EPUB font obfuscation detected; embedded fonts and obfuscation metadata are preserved.",
+    )
+
+
+def _protect(page: Page, reason: str) -> None:
+    page.protected = True
+    if reason and reason not in page.protect_reasons:
+        page.protect_reasons.append(reason)
+
+
 def page_info(r, path, files, nav, cancel):
     data = files[path]
     nodes = xml(data, cancel)
     page = r.pages[path] = Page(protected=nav)
+    if nav:
+        page.protect_reasons.append("navigation document")
     if nodes[0][0] != X + "html":
         raise Refused("Expected XHTML")
     if any(
-        n[0] == X + "meta" and n[1].get("name", "").lower() == "viewport" for n in nodes
+        n[0] == X + "meta"
+        and n[1].get("name", "").lower() == "viewport"
+        and _is_fixed_viewport(n[1].get("content", ""))
+        for n in nodes
     ):
         r.fixed = True
     styles = []
@@ -188,54 +301,61 @@ def page_info(r, path, files, nav, cancel):
         local = tag.split("}")[-1]
         if any(len(v) > 8192 for v in a.values()):
             raise Refused("Attribute size limit")
-        r.classes.update(a.get("class", "").split())
+        cls_tokens = a.get("class", "").split()
+        r.classes.update(cls_tokens)
+        page.classes.update(cls_tokens)
+        page.tags.add(local.lower())
         if "id" in a:
             r.ids.add(a["id"])
+            page.ids.add(a["id"])
         if len(r.classes) + len(r.ids) > 50000:
             raise Refused("Token index limit")
         if tag == X + "head" and depth == 1:
             if page.head != -1:
                 raise Refused("Multiple heads")
+            html_start = nodes[0][2]
+            head_slice = data[start:end]
+            open_ok = head_slice.startswith(b"<head>") or (
+                head_slice.startswith((b"<head ", b"<head\t", b"<head\n", b"<head\r"))
+                and b">" in head_slice
+            )
+            html_ok = data[html_start:].startswith(
+                (b"<html ", b"<html\t", b"<html\n", b"<html\r")
+            )
             page.head = (
                 end
                 if data[end : end + 7] == b"</head>"
-                and data[start : start + 6] == b"<head>"
-                and data[nodes[0][2] :].startswith(b"<html ")
-                and b'xmlns="http://www.w3.org/1999/xhtml"' in data[nodes[0][2] : start]
+                and open_ok
+                and html_ok
+                and b'xmlns="http://www.w3.org/1999/xhtml"' in data[html_start:start]
                 else -2
             )
         if tag == X + "body" and depth == 1:
             bodies += 1
         if tag == X + "p" and not page.snippet:
             page.snippet = "".join(ch).strip()[:140]
-        if (
-            not tag.startswith(X)
-            or local
-            not in "html head title meta link style body p h1 h2 h3 h4 h5 h6 strong b i em a span sup sub br hr div section article img blockquote pre code".split()
-            or any(
-                k in a
-                for k in (
-                    "dir",
-                    XML + "base",
-                    "role",
-                    "class",
-                    "{http://www.idpf.org/2007/ops}type",
-                    "http://www.idpf.org/2007/ops}type",
-                )
-            )
-            or depth > 0
-            and ("lang" in a or XML + "lang" in a)
-            or re.search("[\u0590-\u08ff\u3000-\u9fff\uac00-\ud7af]", "".join(ch))
-        ):
-            page.protected = True
+        if not tag.startswith(X):
+            _protect(page, f"embedded non-XHTML element ({local})")
+        elif local not in _ALLOWED_XHTML_TAGS:
+            _protect(page, f"complex markup element (<{local}>)")
+        if "dir" in a:
+            _protect(page, "explicit text direction (dir attribute)")
+        if XML + "base" in a:
+            _protect(page, "custom xml:base")
+        if _RTL_CJK_RE.search("".join(ch)):
+            _protect(page, "RTL or CJK script content")
         if local in ("style", "link") and not tag.startswith(X):
             r.shared_unknown = True
         if local in ("script", "iframe", "object", "base") or any(
             k.lower().startswith("on") for k in a
         ):
             r.note("content.active", path, local, line, stop=True)
-        if tag == X + "meta" and a.get("name", "").lower() == "viewport":
-            page.protected = True
+        if (
+            tag == X + "meta"
+            and a.get("name", "").lower() == "viewport"
+            and _is_fixed_viewport(a.get("content", ""))
+        ):
+            _protect(page, "fixed pixel viewport")
         if tag == X + "link" and "stylesheet" in a.get("rel", "").lower().split():
             link = resolve(path, a.get("href", ""), files, r)
             if link:
@@ -253,7 +373,7 @@ def page_info(r, path, files, nav, cancel):
             )
             styles.append((path, s, at if exact else -1, "embedded", line))
             if not exact:
-                page.protected = True
+                _protect(page, "ambiguous embedded <style> block")
         if "style" in a:
             # Attribute offsets must be unambiguous. Never patch escaped XML.
             close = data.find(b">", start, min(end, start + 4096))
@@ -272,14 +392,17 @@ def page_info(r, path, files, nav, cancel):
                     if marker in attr:
                         at = start + attr.index(marker) + 8
             styles.append((path, s, at, "inline " + local, line))
-    if page.head < 0 or bodies != 1:
-        page.protected = True
+    if page.head < 0:
+        _protect(page, "ambiguous or unsupported <head> structure")
+    if bodies != 1:
+        _protect(page, "multiple or missing <body> elements")
     if page.protected:
-        r.note(
-            "page.protected",
-            path,
-            "Navigation, complex typography, markup or ambiguous head. Preserve this document.",
+        detail = (
+            "; ".join(page.protect_reasons)
+            if page.protect_reasons
+            else "Navigation, complex typography, markup or ambiguous head. Preserve this document."
         )
+        r.note("page.protected", path, detail)
     return styles
 
 
@@ -291,7 +414,15 @@ def analyze(book, *, cancel=None):
     r = Report()
     if len(files) != len(book.members):
         raise Refused("Duplicate resources")
-    if any(p in files for p in ("META-INF/encryption.xml", "META-INF/signatures.xml")):
+    if any(
+        p in files
+        for p in (
+            "META-INF/signatures.xml",
+            "META-INF/rights.xml",
+            "META-INF/sinf.xml",
+            "META-INF/license.lcpl",
+        )
+    ):
         r.note("package.protected", "", "Encrypted or signed package", stop=True)
     roots = [
         a.get("full-path", "")
@@ -301,6 +432,14 @@ def analyze(book, *, cancel=None):
     if len(roots) != 1 or roots[0] not in files:
         raise Refused("Expected one package")
     opf = roots[0]
+    if "META-INF/encryption.xml" in files:
+        is_font_only, enc_msg = _inspect_encryption_xml(
+            files["META-INF/encryption.xml"], opf, cancel
+        )
+        if is_font_only:
+            r.note("package.font-obfuscation", "META-INF/encryption.xml", enc_msg, stop=False)
+        else:
+            r.note("package.protected", "META-INF/encryption.xml", enc_msg, stop=True)
     nodes = xml(files[opf], cancel)
     r.version = nodes[0][1].get("version", "")
     if nodes[0][0] != OP + "package" or r.version not in ("2.0", "3.0"):

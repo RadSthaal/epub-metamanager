@@ -105,6 +105,9 @@ def open_appearance_editor(app, book_or_path, parent=None):
         'session': None,
         'closed': False,
         'adv_visible': False,
+        'syncing_scroll': False,
+        'last_eligibility': None,
+        'last_mode_css': '',
     }
 
     def _close_session() -> None:
@@ -157,6 +160,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
     mode_var = tk.StringVar(value='preview')
     theme_var = tk.StringVar(value='light')
     dark_var = tk.StringVar(value='dark')
+    preview_tone_var = tk.StringVar(value='Light')
     profile_var = tk.StringVar(value='universal')
     size_var = tk.StringVar(value='')
     lh_var = tk.StringVar(value='')
@@ -166,6 +170,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
     ctrl_spacing = tk.BooleanVar(value=False)
     ctrl_margins = tk.BooleanVar(value=False)
     view_mode_var = tk.StringVar(value='Side-by-Side')
+    sync_scroll_var = tk.BooleanVar(value=True)
     chapter_var = tk.StringVar(value='')
 
     r0 = ttk.Frame(ctrl)
@@ -186,11 +191,18 @@ def open_appearance_editor(app, book_or_path, parent=None):
 
     r1 = ttk.Frame(ctrl)
     r1.pack(fill='x', padx=6, pady=2)
-    ttk.Label(r1, text='Theme:').pack(side='left', padx=(0, 4))
+    theme_lbl = ttk.Label(r1, text='Theme:')
+    theme_lbl.pack(side='left', padx=(0, 4))
     theme_choices = list(ea.THEMES.keys()) + ['custom']
     ttk.Combobox(r1, textvariable=theme_var, values=theme_choices, state='readonly', width=14).pack(side='left', padx=(0, 10))
-    ttk.Label(r1, text='Adaptive Dark:').pack(side='left', padx=(0, 4))
-    ttk.Combobox(r1, textvariable=dark_var, values=list(ea.THEMES.keys()), state='readonly', width=12).pack(side='left', padx=(0, 10))
+    dark_lbl = ttk.Label(r1, text='Dark Palette:')
+    dark_lbl.pack(side='left', padx=(0, 4))
+    dark_cb = ttk.Combobox(r1, textvariable=dark_var, values=list(ea.THEMES.keys()), state='disabled', width=12)
+    dark_cb.pack(side='left', padx=(0, 10))
+    tone_lbl = ttk.Label(r1, text='Preview as:')
+    tone_lbl.pack(side='left', padx=(0, 4))
+    tone_cb = ttk.Combobox(r1, textvariable=preview_tone_var, values=('Light', 'Dark'), state='disabled', width=7)
+    tone_cb.pack(side='left', padx=(0, 10))
     ttk.Label(r1, text='Reader Profile:').pack(side='left', padx=(0, 4))
     ttk.Combobox(r1, textvariable=profile_var, values=list(ea.PROFILES.keys()), state='readonly', width=12).pack(side='left', padx=(0, 12))
     ttk.Label(r1, text='Font (em):').pack(side='left', padx=(0, 3))
@@ -241,8 +253,13 @@ def open_appearance_editor(app, book_or_path, parent=None):
         values=('Side-by-Side', 'Proposed Only', 'Original Only'),
     )
     view_cb.pack(side='left', padx=(0, 6))
+    ttk.Checkbutton(act, text='Sync scroll', variable=sync_scroll_var).pack(side='left', padx=(2, 6))
     btn_restore.pack(side='right', padx=(4, 0))
     btn_adv.pack(side='right', padx=(4, 0))
+
+    elig_var = tk.StringVar(value='Eligibility: Checking…')
+    elig_lbl = ttk.Label(d, textvariable=elig_var, anchor='w', wraplength=1040, padding=(10, 2))
+    elig_lbl.pack(fill='x', padx=10, pady=(0, 2))
 
     # Primary visual preview area (Before / After actual chapter content)
     main_split = ttk.PanedWindow(d, orient='vertical')
@@ -254,6 +271,27 @@ def open_appearance_editor(app, book_or_path, parent=None):
     prev_split.add(orig_pane, weight=1)
     prev_split.add(prop_pane, weight=1)
     main_split.add(prev_split, weight=4)
+
+    def _wire_sync_scroll(src_pane: SafeXhtmlPane, dst_pane: SafeXhtmlPane) -> None:
+        orig_yscroll = src_pane.text.cget('yscrollcommand')
+        def _on_yview(first, last):
+            if orig_yscroll:
+                try:
+                    src_pane.tk.call(orig_yscroll, first, last)
+                except Exception:
+                    pass
+            if sync_scroll_var.get() and not state['syncing_scroll']:
+                state['syncing_scroll'] = True
+                try:
+                    dst_pane.text.yview_moveto(first)
+                except Exception:
+                    pass
+                finally:
+                    state['syncing_scroll'] = False
+        src_pane.text.configure(yscrollcommand=_on_yview)
+
+    _wire_sync_scroll(orig_pane, prop_pane)
+    _wire_sync_scroll(prop_pane, orig_pane)
 
     # Proposals + collapsible advanced technical details
     lower_frame = ttk.Frame(main_split)
@@ -391,8 +429,21 @@ def open_appearance_editor(app, book_or_path, parent=None):
             t.insert('end', '\n[Preview truncated at safe display limit]\n', ('muted',))
         t.config(state='disabled')
 
+    def _update_mode_controls(mode: str) -> None:
+        if mode == 'adaptive':
+            theme_lbl.config(text='Light / Fallback Palette:')
+            dark_lbl.config(text='Dark Palette:')
+            dark_cb.config(state='readonly')
+            tone_cb.config(state='readonly')
+        else:
+            theme_lbl.config(text='Theme:')
+            dark_lbl.config(text='Dark Palette:')
+            dark_cb.config(state='disabled')
+            tone_cb.config(state='disabled')
+
     def _render_visual_preview(*_a):
         mode = mode_var.get()
+        _update_mode_controls(mode)
         mode_desc_var.set(_MODE_EXPLANATIONS.get(mode, ''))
         sess = _ensure_session()
         if sess is None or not sess.sections:
@@ -403,6 +454,8 @@ def open_appearance_editor(app, book_or_path, parent=None):
         if idx < 0 or idx >= len(sess.sections):
             idx = 0
             chapter_cb.current(0)
+        cur_sec = sess.sections[idx]
+        cur_entry = getattr(cur_sec, 'entry', '') or getattr(cur_sec, 'path', '')
         try:
             res = sess.render_section(idx)
         except Exception as exc:
@@ -426,28 +479,78 @@ def open_appearance_editor(app, book_or_path, parent=None):
         _render_pane_content(orig_pane, res, colors=None)
         if mode == 'reader':
             _render_pane_content(prop_pane, res, colors={'background': '#fafafa', 'text': '#222222', 'heading': '#111111', 'link': '#1a5fb4'}, size_em=s_em, lh=lh_v, margin_em=m_em)
-        else:
-            tkey = dark_var.get() if (mode == 'adaptive' and theme_var.get() == 'dark') else theme_var.get()
+        elif mode == 'adaptive':
+            tkey = dark_var.get() if preview_tone_var.get().strip().lower() == 'dark' else theme_var.get()
             cols = _resolve_theme_colors(tkey, state)
+            _render_pane_content(prop_pane, res, colors=cols, size_em=s_em, lh=lh_v, margin_em=m_em)
+        else:
+            cols = _resolve_theme_colors(theme_var.get(), state)
             _render_pane_content(prop_pane, res, colors=cols, size_em=s_em, lh=lh_v, margin_em=m_em)
 
         try:
             cfg = _build_cfg()
-            pv = appsvc.preview_appearance(target_path, cfg)
+            pv = appsvc.preview_appearance(target_path, cfg, journal_dir=journal_dir)
+            elig = pv.get('eligibility') or {}
+            state['last_eligibility'] = elig
+            mode_css = pv.get('mode_css') or pv.get('css', '')
+            state['last_mode_css'] = mode_css
+
+            # Eligibility banner distinguishing simulation vs applicable changes
+            if mode == 'preview':
+                elig_var.set(
+                    'Preview Only (read-only simulation — no file changes). '
+                    'Choose Reader Controlled, Adaptive Theme, or Forced Theme to check eligibility and plan edits.'
+                )
+            else:
+                st = elig.get('status', '')
+                base_sum = elig.get('summary') or 'Eligibility unavailable.'
+                if st in ('unsupported', 'refused'):
+                    elig_var.set(f'{base_sum}  [Hypothetical preview only — will not modify file]')
+                else:
+                    ch_note = ''
+                    elig_paths = set(elig.get('eligible_paths') or ())
+                    inelig_map = elig.get('ineligible_reasons') or {}
+                    if cur_entry:
+                        if cur_entry in elig_paths:
+                            ch_note = '  |  Current chapter: eligible'
+                        elif cur_entry in inelig_map:
+                            ch_note = f'  |  Current chapter: skipped ({inelig_map[cur_entry]}) — simulation only'
+                    elig_var.set(base_sum + ch_note)
+
+            mode_label = appsvc.MODE_LABELS.get(cfg.mode, mode)
             lines = [
+                f'Mode: {mode_label}',
+                f'Eligibility: {elig.get("summary", "Unknown")}',
                 f'Simulation Profile: {pv.get("simulation", "")}',
                 f'Warnings: {len(pv.get("warnings") or [])}',
             ]
             for w in (pv.get('warnings') or []):
                 lines.append(f'  - {w}')
+            if elig.get('document_reasons'):
+                lines.append('\nDocument-level reasons:')
+                lines.extend(f'  - {rsn}' for rsn in elig['document_reasons'])
+            if elig.get('ineligible_reasons'):
+                lines.append(f'\nProtected / skipped chapters ({len(elig["ineligible_reasons"])}):')
+                for path_k, rsn in list(elig['ineligible_reasons'].items())[:40]:
+                    lines.append(f'  - {path_k}: {rsn}')
+                if len(elig['ineligible_reasons']) > 40:
+                    lines.append(f'  ... and {len(elig["ineligible_reasons"]) - 40} more')
             if pv.get('swatches'):
                 lines.append('\nSwatches:')
                 lines.extend(f'  {sw}' for sw in pv['swatches'])
-            lines.append('\nGenerated Preview CSS (offline estimate):\n')
-            lines.append(pv.get('css', ''))
+            lines.append(f'\nGenerated {mode_label} CSS (offline estimate):\n')
+            lines.append(mode_css)
             _set_output('\n'.join(lines))
         except Exception as exc:
+            elig_var.set(f'Eligibility check unavailable: {exc}')
             _set_output(f'Technical preview unavailable: {exc}')
+
+    def _show_prop_notice(header: str, details: list[str] | tuple[str, ...] = ()) -> None:
+        ttk.Label(prop_inner, text=header, wraplength=920, justify='left').pack(anchor='w', padx=6, pady=(6, 2))
+        for line in details:
+            ttk.Label(prop_inner, text=f'• {line}', style='Muted.TLabel', wraplength=900, justify='left').pack(
+                anchor='w', padx=14, pady=1
+            )
 
     def _do_plan():
         for w in prop_inner.winfo_children():
@@ -459,28 +562,67 @@ def open_appearance_editor(app, book_or_path, parent=None):
         try:
             cfg = _build_cfg()
             if cfg.mode == ea.Mode.PREVIEW:
-                ttk.Label(
-                    prop_inner,
-                    text='Preview Only is read-only. Choose Reader Controlled, Adaptive Theme, or Forced Theme to plan file changes.',
-                    wraplength=920,
-                ).pack(anchor='w', padx=6, pady=6)
+                _show_prop_notice(
+                    'Preview Only is read-only. Choose Reader Controlled, Adaptive Theme, or Forced Theme to plan file changes.'
+                )
                 status_var.set('Preview updated (read-only; no file changes).')
                 return
-            planned = appsvc.plan_appearance(target_path, cfg)
+            planned = appsvc.plan_appearance(target_path, cfg, journal_dir=journal_dir)
             state['planned'] = planned
             props = planned.plan.proposals
+            elig = planned.eligibility
             if not props:
-                ttk.Label(prop_inner, text='No eligible changes proposed for this EPUB and mode.').pack(anchor='w', padx=6, pady=6)
-                status_var.set('Plan complete: 0 proposals.')
+                header = elig.summary if elig else 'No eligible changes proposed for this EPUB and mode.'
+                detail_lines: list[str] = []
+                if elig and elig.document_reasons:
+                    detail_lines.extend(elig.document_reasons)
+                for wmsg in planned.warnings:
+                    if wmsg not in detail_lines:
+                        detail_lines.append(wmsg)
+                if elig and elig.ineligible_reasons:
+                    detail_lines.append(
+                        f'Protected/skipped chapters: {len(elig.ineligible_reasons)} of {elig.total_chapters}.'
+                    )
+                    for p_k, rsn in list(elig.ineligible_reasons.items())[:15]:
+                        detail_lines.append(f'{p_k}: {rsn}')
+                _show_prop_notice(header, detail_lines)
+                st_label = elig.status if elig else 'no_proposals'
+                status_var.set(f'Plan complete ({st_label}): 0 proposals. {header}')
                 return
+            if elig:
+                summary_line = (
+                    f'{elig.eligible_chapters} eligible, {elig.ineligible_chapters} skipped/protected '
+                    f'(out of {elig.total_chapters} content chapters).'
+                )
+                ttk.Label(prop_inner, text=summary_line, style='Muted.TLabel', wraplength=920).pack(
+                    anchor='w', padx=6, pady=(4, 2)
+                )
             for p in props:
                 v = tk.BooleanVar(value=True)
                 state['prop_vars'][p.id] = v
                 desc = f'{p.path} — {p.explanation} (risk: {p.risk})'
                 ttk.Checkbutton(prop_inner, text=desc, variable=v).pack(anchor='w', padx=6, pady=1)
+            if elig and elig.ineligible_reasons:
+                skip_lines = [f'{pk}: {rsn}' for pk, rsn in list(elig.ineligible_reasons.items())[:12]]
+                if len(elig.ineligible_reasons) > 12:
+                    skip_lines.append(f'… and {len(elig.ineligible_reasons) - 12} more skipped chapter(s)')
+                _show_prop_notice(
+                    f'Skipped/protected chapters ({len(elig.ineligible_reasons)} — will NOT be modified):',
+                    skip_lines,
+                )
             btn_apply.config(state='normal')
-            status_var.set(f'Planned {len(props)} change(s). Review the preview and click Apply Selected… to save.')
+            status_var.set(
+                f'Planned {len(props)} change(s)'
+                + (f' ({elig.eligible_chapters}/{elig.total_chapters} chapters eligible)' if elig else '')
+                + '. Review the preview and click Apply Selected… to save.'
+            )
+        except (ea.Refused, ea.Conflict) as exc:
+            _show_prop_notice(f'Refused: {exc}')
+            elig_var.set(f'Refused: {exc}  [Hypothetical preview only — will not modify file]')
+            status_var.set(f'Plan refused: {exc}')
         except Exception as exc:
+            _show_prop_notice(f'Could not plan changes: {exc}')
+            status_var.set(f'Plan failed: {exc}')
             messagebox.showerror('Appearance Plan Error', str(exc), parent=d)
 
     def _do_apply():
@@ -602,10 +744,24 @@ def open_appearance_editor(app, book_or_path, parent=None):
     btn_restore.config(command=_do_restore)
     btn_adv.config(command=_toggle_adv)
 
-    for v in (mode_var, theme_var, dark_var, profile_var, size_var, lh_var, margin_var, ctrl_colors, ctrl_typo, ctrl_spacing, ctrl_margins):
+    for v in (mode_var, theme_var, dark_var, preview_tone_var, profile_var, size_var, lh_var, margin_var, ctrl_colors, ctrl_typo, ctrl_spacing, ctrl_margins):
         v.trace_add('write', _render_visual_preview)
     chapter_cb.bind('<<ComboboxSelected>>', _render_visual_preview)
     view_cb.bind('<<ComboboxSelected>>', _apply_view_mode)
+
+    d._appearance_state = {
+        'mode_var': mode_var,
+        'theme_var': theme_var,
+        'dark_var': dark_var,
+        'preview_tone_var': preview_tone_var,
+        'sync_scroll_var': sync_scroll_var,
+        'theme_lbl': theme_lbl,
+        'dark_lbl': dark_lbl,
+        'elig_var': elig_var,
+        'status_var': status_var,
+        'do_plan': _do_plan,
+        'state': state,
+    }
 
     def _on_destroy(ev):
         if ev.widget is d:

@@ -1,6 +1,8 @@
 import json
+import re
 from dataclasses import asdict, dataclass, replace
 
+import tinycss2 as _tcss2
 from tinycss2.color3 import parse_color
 
 from .accessibility import evaluate, simulate
@@ -13,6 +15,149 @@ COLORS = {"color", "background-color"}
 FONTS = {"font-size", "font-family"}
 SPACE = {"line-height", "letter-spacing", "word-spacing", "text-indent"}
 MARGINS = {"margin", "margin-top", "margin-bottom", "margin-left", "margin-right"}
+
+_BASE_COLOR_SEG_RE = re.compile(
+    r"^(?:html|body(?:\.[a-zA-Z_][\w-]*)*|p|h[1-6]|a(?:\[href\])?(?::(?:link|visited|hover))?|"
+    r"blockquote(?:\s+p)?|code|pre|hr)$",
+    re.I,
+)
+_BASE_BG_SEG_RE = re.compile(
+    r"^(?:html|body(?:\.[a-zA-Z_][\w-]*)*|a(?:\[href\])?(?::(?:link|visited|hover))?)$",
+    re.I,
+)
+_FUNC_PSEUDOS = frozenset({"not", "is", "where", "has", "matches"})
+
+
+def _split_selector_segments(selector: str) -> list[list]:
+    tokens = _tcss2.parse_component_value_list(selector, skip_comments=True)
+    segments: list[list] = [[]]
+    for tok in tokens:
+        if tok.type == "literal" and tok.value == ",":
+            segments.append([])
+        else:
+            segments[-1].append(tok)
+    return [seg for seg in segments if any(t.type != "whitespace" for t in seg)]
+
+
+def _segment_requirements(seg: list) -> tuple[set[str], set[str], set[str]] | None:
+    """Return (required_tags, required_classes, required_ids) or None if ambiguous."""
+    tags: set[str] = set()
+    classes: set[str] = set()
+    ids: set[str] = set()
+    sig = [t for t in seg if t.type not in ("whitespace", "comment")]
+    if not sig:
+        return None
+    i = 0
+    while i < len(sig):
+        t = sig[i]
+        if t.type == "function" and t.lower_name in _FUNC_PSEUDOS:
+            return None
+        if t.type == "hash":
+            if t.value:
+                ids.add(t.value)
+            i += 1
+            continue
+        if t.type == "literal" and t.value == ".":
+            if i + 1 < len(sig) and sig[i + 1].type == "ident":
+                classes.add(sig[i + 1].value)
+                i += 2
+                continue
+            return None
+        if t.type == "literal" and t.value == ":":
+            # Skip pseudo-class / pseudo-element. :not(...) only excludes elements
+            # so outer required tags/classes/ids remain necessary; :is/:where/:has/:matches
+            # are conservatively treated as ambiguous.
+            if i + 1 < len(sig) and sig[i + 1].type == "literal" and sig[i + 1].value == ":":
+                i += 2
+            else:
+                i += 1
+            if i < len(sig):
+                nxt = sig[i]
+                if nxt.type == "function" and nxt.lower_name in (_FUNC_PSEUDOS - {"not"}):
+                    return None
+                if nxt.type in ("ident", "function"):
+                    i += 1
+            continue
+        if t.type == "ident":
+            prev_val = sig[i - 1].value if i > 0 and sig[i - 1].type == "literal" else ""
+            if prev_val != "|":
+                tags.add(t.lower_value)
+            i += 1
+            continue
+        i += 1
+    return tags, classes, ids
+
+
+def _selector_may_match_page(selector: str, page) -> bool:
+    """Return False only when every comma-separated segment provably cannot match page."""
+    if not selector or selector.startswith(("inline ", "@")):
+        return True
+    try:
+        segments = _split_selector_segments(selector)
+    except Exception:
+        return True
+    if not segments:
+        return True
+    for seg in segments:
+        reqs = _segment_requirements(seg)
+        if reqs is None:
+            return True
+        req_tags, req_classes, req_ids = reqs
+        if (
+            req_tags <= page.tags
+            and req_classes <= page.classes
+            and req_ids <= page.ids
+        ):
+            return True
+    return False
+
+
+def _selector_targets_only_img(selector: str) -> bool:
+    """Return True only when every segment's subject explicitly requires an <img> element."""
+    if not selector or selector.startswith(("inline ", "@")):
+        return False
+    try:
+        segments = _split_selector_segments(selector)
+    except Exception:
+        return False
+    if not segments:
+        return False
+    for seg in segments:
+        # Split on combinators (whitespace, >, +, ~) to inspect the rightmost compound selector.
+        compounds: list[list] = [[]]
+        for t in seg:
+            if t.type == "comment":
+                continue
+            if t.type == "whitespace" or (t.type == "literal" and t.value in (">", "+", "~")):
+                if compounds[-1]:
+                    compounds.append([])
+            else:
+                compounds[-1].append(t)
+        # Pick the last non-empty compound selector only
+        last_comp = next((c for c in reversed(compounds) if c), [])
+        if not last_comp:
+            return False
+        # Must begin with an explicit `img` type selector (functional pseudo-classes like
+        # :not(...) only narrow the matched <img> elements and cannot widen to non-<img>).
+        first = last_comp[0]
+        if first.type != "ident" or first.lower_value != "img":
+            return False
+    return True
+
+
+def _is_base_prose_selector(selector: str, *, allow_bg: bool = False) -> bool:
+    if not selector or selector.startswith(("inline ", "@")):
+        return selector in ("inline body", "inline p")
+    pat = _BASE_BG_SEG_RE if allow_bg else _BASE_COLOR_SEG_RE
+    parts = [s.strip() for s in selector.split(",") if s.strip()]
+    if not parts:
+        return False
+    return all(bool(pat.fullmatch(" ".join(p.split()))) for p in parts)
+
+
+def _is_opaque_solid_color(value: str) -> bool:
+    solid = parse_color(value)
+    return bool(solid and solid != "currentColor" and solid.alpha == 1)
 
 
 class Stale(Refused):
@@ -195,6 +340,13 @@ def plan(book, config=Config(), *, journal=None, cancel=None):
             linked.setdefault(link, set()).add(p)
     if r.shared_unknown:
         warnings.append("External edits withheld for possible indirect consumers.")
+    conditional_color_sheets = {
+        d.path
+        for d in r.declarations
+        if d.conditional
+        and (d.property in COLORS or d.property == "background")
+        and not _selector_targets_only_img(d.selector)
+    }
     if config.mode == Mode.READER and not r.blocked:
         c = config.controls
         keys = (
@@ -214,9 +366,10 @@ def plan(book, config=Config(), *, journal=None, cancel=None):
             elif d.path not in allowed:
                 continue
             k = d.property
+            if k in COLORS | {"background"} and d.path in conditional_color_sheets:
+                continue
             if k == "background":
-                solid = parse_color(d.value)
-                if solid and solid != "currentColor" and solid.alpha == 1:
+                if _is_opaque_solid_color(d.value):
                     k = "background-color"
                 else:
                     continue
@@ -273,44 +426,52 @@ def plan(book, config=Config(), *, journal=None, cancel=None):
                 continue
             page = r.pages[path]
             relevant = {path} | page.links
-            if any(
-                d.path in relevant
-                and (
-                    d.property.startswith(("-webkit-text-fill", "-epub-text-fill"))
-                    or d.property == "text-shadow"
-                    or d.property in COLORS
-                    and "var(" in d.value.lower()
-                )
+            if relevant & conditional_color_sheets:
+                warnings.append("Preserved conditional color rules in " + path)
+                continue
+            page_decls = [
+                d
                 for d in r.declarations
+                if d.path in relevant and _selector_may_match_page(d.selector, page)
+            ]
+            if any(
+                d.property.startswith(("-webkit-text-fill", "-epub-text-fill"))
+                or d.property == "text-shadow"
+                or d.property in COLORS
+                and "var(" in d.value.lower()
+                for d in page_decls
             ):
                 warnings.append("Preserved dynamic colors or text effects in " + path)
                 continue
-            if any(
-                d.path in relevant
-                and (
-                    d.property
-                    in (
-                        "background",
-                        "background-image",
-                        "all",
-                        "opacity",
-                        "filter",
-                        "position",
-                        "mix-blend-mode",
-                        "transform",
-                    )
-                    or (
-                        d.property in COLORS
-                        and (
-                            d.selector not in ("html", "body", "p")
-                            or d.important
-                            or d.property == "background-color"
-                            and d.selector == "p"
-                        )
-                    )
-                )
-                for d in r.declarations
-            ):
+
+            def _is_conflicting_decl(d) -> bool:
+                if d.property in (
+                    "background-image",
+                    "all",
+                    "opacity",
+                    "filter",
+                    "mix-blend-mode",
+                    "transform",
+                ):
+                    return True
+                if d.property == "position" and d.value.strip().lower() != "static":
+                    return True
+                if d.property == "background":
+                    if (
+                        d.important
+                        or not _is_opaque_solid_color(d.value)
+                        or not _is_base_prose_selector(d.selector, allow_bg=True)
+                    ):
+                        return True
+                    return False
+                if d.property in COLORS:
+                    if d.important or not _is_base_prose_selector(
+                        d.selector, allow_bg=(d.property == "background-color")
+                    ):
+                        return True
+                return False
+
+            if any(_is_conflicting_decl(d) for d in page_decls):
                 warnings.append("Preserved complex or conflicting CSS in " + path)
                 continue
             add(

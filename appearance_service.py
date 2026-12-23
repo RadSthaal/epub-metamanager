@@ -275,6 +275,32 @@ def _ensure_validation_complete(outcome_list, label: str) -> None:
 
 
 @dataclass(frozen=True)
+class AppearanceEligibility:
+    status: str  # 'compatible' | 'partially_compatible' | 'noop' | 'unsupported' | 'refused'
+    epub_version: str
+    total_chapters: int
+    eligible_chapters: int
+    ineligible_chapters: int
+    eligible_paths: tuple[str, ...]
+    ineligible_reasons: dict[str, str]
+    document_reasons: tuple[str, ...]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'status': self.status,
+            'epub_version': self.epub_version,
+            'total_chapters': self.total_chapters,
+            'eligible_chapters': self.eligible_chapters,
+            'ineligible_chapters': self.ineligible_chapters,
+            'eligible_paths': list(self.eligible_paths),
+            'ineligible_reasons': dict(self.ineligible_reasons),
+            'document_reasons': list(self.document_reasons),
+            'summary': self.summary,
+        }
+
+
+@dataclass(frozen=True)
 class AppearancePlanResult:
     path: Path
     source_snapshot: tx.Snapshot
@@ -282,6 +308,7 @@ class AppearancePlanResult:
     plan: ea.Plan
     warnings: tuple[str, ...]
     limitations: str = LIMITATIONS_NOTICE
+    eligibility: AppearanceEligibility | None = None
 
 
 @dataclass(frozen=True)
@@ -310,22 +337,276 @@ def analyze_appearance(path: Path | str, *, cancel: Callable[[], bool] | None = 
     }
 
 
+def _build_eligibility(
+    rep: Any,
+    plan_obj: Any | None,
+    config: ea.Config,
+    warnings: list[str],
+) -> AppearanceEligibility:
+    ver = str(getattr(rep, 'version', '') or '')
+    content_pages = {
+        path: pg
+        for path, pg in rep.pages.items()
+        if 'navigation document' not in (getattr(pg, 'protect_reasons', None) or ())
+    }
+    total = len(content_pages)
+    doc_reasons: list[str] = []
+    seen_doc: set[str] = set()
+
+    def _add_doc(msg: str) -> None:
+        m = str(msg or '').strip()
+        if m and m not in seen_doc:
+            seen_doc.add(m)
+            doc_reasons.append(m)
+
+    if config.mode == ea.Mode.ADAPTIVE and ver and ver != '3.0':
+        _add_doc(
+            f'Adaptive Theme requires EPUB 3 (this file is EPUB {ver}). '
+            'Use Forced Theme or modernize to EPUB 3.'
+        )
+    if config.profile.name == 'kindle' and config.mode != ea.Mode.READER:
+        _add_doc('Kindle conversion profile allows Reader Controlled mode only.')
+
+    for f in getattr(rep, 'findings', ()):
+        if f.code == 'layout.fixed':
+            _add_doc('Fixed-layout EPUB or vendor display options are not eligible for appearance rewriting.')
+        elif f.code == 'package.protected':
+            _add_doc(f.detail or 'Protected, encrypted, or signed package.')
+        elif f.code == 'content.active':
+            _add_doc(f'Active content detected ({f.detail}) in {f.path}.')
+        elif f.code == 'css.unlisted':
+            _add_doc(f'Missing or unlisted stylesheet referenced by {f.path}.')
+        elif f.code in ('css.syntax', 'css.import', 'css.direction', 'css.unknown'):
+            _add_doc(f'Unsupported or unsafe CSS ({f.code}: {f.detail}) in {f.path}.')
+        elif f.code in ('ref.missing', 'ref.invalid', 'ref.external'):
+            _add_doc(f'Invalid or external resource reference ({f.code}: {f.detail}) in {f.path}.')
+        elif f.code == 'package.base':
+            _add_doc('Ambiguous xml:base in package document.')
+        elif f.code == 'package.no-pages':
+            _add_doc('No XHTML content documents found.')
+
+    for w in warnings:
+        if any(
+            k in w
+            for k in (
+                'Theme blocked',
+                'EPUB 2 typography subset exceeded',
+                'Adaptive CSS restricted',
+                'Conversion profile allows',
+                'External edits withheld',
+            )
+        ):
+            _add_doc(w)
+
+    ineligible_reasons: dict[str, str] = {}
+    for path, pg in sorted(content_pages.items()):
+        if pg.protected:
+            reasons = list(getattr(pg, 'protect_reasons', None) or ())
+            ineligible_reasons[path] = '; '.join(reasons) if reasons else 'Protected chapter markup or structure.'
+
+    if plan_obj is not None:
+        prop_paths = {p.path for p in plan_obj.proposals}
+        # In Reader mode proposals may target external CSS linked by pages.
+        linked_eligible: set[str] = set()
+        if config.mode == ea.Mode.READER:
+            for path, pg in content_pages.items():
+                if not pg.protected and (path in prop_paths or (getattr(pg, 'links', set()) & prop_paths)):
+                    linked_eligible.add(path)
+        else:
+            linked_eligible = {p for p in prop_paths if p in content_pages}
+
+        for w in warnings:
+            if ' in ' in w and w.startswith(('Preserved ',)):
+                prefix, target = w.rsplit(' in ', 1)
+                t = target.strip()
+                if t in content_pages and t not in linked_eligible:
+                    ineligible_reasons[t] = prefix.strip()
+
+        if config.mode in (ea.Mode.ADAPTIVE, ea.Mode.FORCED) and not getattr(rep, 'blocked', False) and not (
+            config.mode == ea.Mode.ADAPTIVE and ver != '3.0'
+        ):
+            for path in sorted(content_pages):
+                if path not in linked_eligible and path not in ineligible_reasons:
+                    ineligible_reasons[path] = 'No eligible changes for this chapter under the selected mode.'
+
+        if config.mode == ea.Mode.ADAPTIVE and ver and ver != '3.0':
+            status = 'unsupported'
+            eligible_paths: tuple[str, ...] = ()
+            summary = f'Unsupported: Adaptive Theme requires EPUB 3 (this file is EPUB {ver}).'
+        elif config.profile.name == 'kindle' and config.mode != ea.Mode.READER:
+            status = 'unsupported'
+            eligible_paths = ()
+            summary = 'Unsupported: Kindle profile allows Reader Controlled mode only.'
+        elif getattr(rep, 'blocked', False) or any(
+            f.code in ('layout.fixed', 'package.protected', 'content.active', 'css.unlisted', 'css.syntax', 'css.import', 'css.direction', 'css.unknown', 'ref.missing', 'ref.invalid', 'ref.external', 'package.base', 'package.no-pages')
+            for f in getattr(rep, 'findings', ())
+        ):
+            status = 'refused'
+            eligible_paths = ()
+            primary = doc_reasons[0] if doc_reasons else 'Blocked by safety or compatibility checks.'
+            summary = f'Refused: {primary}'
+        elif linked_eligible:
+            eligible_paths = tuple(sorted(linked_eligible))
+            if len(eligible_paths) >= total:
+                status = 'compatible'
+                summary = f'Compatible: {len(eligible_paths)} of {total} content chapter(s) eligible.'
+            else:
+                status = 'partially_compatible'
+                summary = (
+                    f'Partially compatible: {len(eligible_paths)} of {total} content chapter(s) eligible '
+                    f'({total - len(eligible_paths)} protected or skipped).'
+                )
+        else:
+            eligible_paths = ()
+            if doc_reasons and any(
+                'blocked' in r.lower() or 'unsupported' in r.lower() or 'protected' in r.lower()
+                for r in doc_reasons
+            ):
+                status = 'refused'
+                summary = f'Refused: {doc_reasons[0]}'
+            elif config.mode == ea.Mode.READER and total > len(ineligible_reasons):
+                status = 'noop'
+                summary = 'No changes needed: no removable publisher overrides found for the selected controls.'
+            elif total > 0 and len(ineligible_reasons) >= total:
+                status = 'refused'
+                first_reason = next(iter(ineligible_reasons.values()), 'All chapters are protected or skipped.')
+                summary = f'Refused: 0 of {total} content chapter(s) eligible ({first_reason}).'
+            else:
+                status = 'noop'
+                summary = 'No changes needed for this EPUB and selected mode.'
+        elig_count = len(eligible_paths)
+        inelig_count = max(0, total - elig_count)
+        return AppearanceEligibility(
+            status=status,
+            epub_version=ver,
+            total_chapters=total,
+            eligible_chapters=elig_count,
+            ineligible_chapters=inelig_count,
+            eligible_paths=eligible_paths,
+            ineligible_reasons=ineligible_reasons,
+            document_reasons=tuple(doc_reasons),
+            summary=summary,
+        )
+
+    # Preview-only / analysis-only fallback
+    if doc_reasons:
+        status = 'unsupported' if (config.mode == ea.Mode.ADAPTIVE and ver and ver != '3.0') else 'refused'
+        eligible_paths = ()
+        summary = f'{"Unsupported" if status == "unsupported" else "Refused"}: {doc_reasons[0]}'
+    else:
+        eligible_paths = tuple(sorted(p for p, pg in content_pages.items() if not pg.protected))
+        if not eligible_paths:
+            status = 'refused'
+            summary = f'Refused: 0 of {total} content chapter(s) eligible.'
+        elif len(eligible_paths) < total:
+            status = 'partially_compatible'
+            summary = (
+                f'Partially compatible: {len(eligible_paths)} of {total} content chapter(s) eligible '
+                f'({total - len(eligible_paths)} protected).'
+            )
+        else:
+            status = 'compatible'
+            summary = f'Compatible: {len(eligible_paths)} of {total} content chapter(s) eligible.'
+    return AppearanceEligibility(
+        status=status,
+        epub_version=ver,
+        total_chapters=total,
+        eligible_chapters=len(eligible_paths),
+        ineligible_chapters=max(0, total - len(eligible_paths)),
+        eligible_paths=eligible_paths,
+        ineligible_reasons=ineligible_reasons,
+        document_reasons=tuple(doc_reasons),
+        summary=summary,
+    )
+
+
+def assess_appearance_eligibility(
+    path: Path | str,
+    config: ea.Config,
+    *,
+    journal_dir: Path | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> AppearanceEligibility:
+    """Read-only compatibility assessment for an EPUB under the selected appearance config."""
+    p = Path(path).resolve()
+    try:
+        prot = dp.analyze_protection(p)
+        if not prot.editable:
+            return AppearanceEligibility(
+                status='refused',
+                epub_version='',
+                total_chapters=0,
+                eligible_chapters=0,
+                ineligible_chapters=0,
+                eligible_paths=(),
+                ineligible_reasons={},
+                document_reasons=(prot.summary,),
+                summary=f'Refused: {prot.summary}',
+            )
+        snap = tx.Snapshot.read(p)
+        trusted_journal = _lookup_trusted_journal(p, snap.digest.hex(), journal_dir=journal_dir)
+        book = ea.read(p, revision=snap.digest.hex(), cancel=cancel)
+        rep = ea.analyze(book, cancel=cancel)
+        if config.mode == ea.Mode.PREVIEW:
+            return _build_eligibility(rep, None, config, [])
+        review = ea.plan(book, config, journal=trusted_journal, cancel=cancel)
+        warnings = list(review.warnings) if hasattr(review, 'warnings') else []
+        return _build_eligibility(rep, review, config, warnings)
+    except ea.Conflict as exc:
+        msg = str(exc) or 'Existing appearance edits must be restored before re-planning.'
+        return AppearanceEligibility(
+            status='refused',
+            epub_version='',
+            total_chapters=0,
+            eligible_chapters=0,
+            ineligible_chapters=0,
+            eligible_paths=(),
+            ineligible_reasons={},
+            document_reasons=(msg,),
+            summary=f'Refused: {msg}',
+        )
+    except (ea.Refused, tx.IntegrityError, ValueError) as exc:
+        msg = str(exc) or 'Refused by safety or compatibility checks.'
+        return AppearanceEligibility(
+            status='refused',
+            epub_version='',
+            total_chapters=0,
+            eligible_chapters=0,
+            ineligible_chapters=0,
+            eligible_paths=(),
+            ineligible_reasons={},
+            document_reasons=(msg,),
+            summary=f'Refused: {msg}',
+        )
+
+
 def preview_appearance(
     path: Path | str,
     config: ea.Config,
     *,
+    journal_dir: Path | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """Strictly read-only Preview Only simulation returning CSS, swatches, samples, and warnings."""
+    """Strictly read-only simulation returning CSS, swatches, samples, eligibility, and warnings."""
     p = Path(path).resolve()
     snap = tx.Snapshot.read(p)
     book = ea.read(p, revision=snap.digest.hex(), cancel=cancel)
     prev_cfg = replace(config, mode=ea.Mode.PREVIEW)
     prev = ea.preview(book, prev_cfg, cancel=cancel)
     exported = json.loads(ea.export(prev))
+    from epub_appearance.config import stylesheet as _ea_stylesheet
+    mode_css = (
+        _ea_stylesheet(config)
+        if config.mode in (ea.Mode.ADAPTIVE, ea.Mode.FORCED)
+        else prev.css
+    )
     exported['css'] = prev.css
+    exported['mode_css'] = mode_css
     exported['simulation'] = prev.simulation
     exported['limitations'] = LIMITATIONS_NOTICE
+    exported['eligibility'] = assess_appearance_eligibility(
+        p, config, journal_dir=journal_dir, cancel=cancel
+    ).to_dict()
     return exported
 
 
@@ -344,14 +625,17 @@ def plan_appearance(
     snap = tx.Snapshot.read(p)
     trusted_journal = _lookup_trusted_journal(p, snap.digest.hex(), journal_dir=journal_dir)
     book = ea.read(p, revision=snap.digest.hex(), cancel=cancel)
+    rep = ea.analyze(book, cancel=cancel)
     review = ea.plan(book, config, journal=trusted_journal, cancel=cancel)
     warnings = list(review.warnings) if hasattr(review, 'warnings') else []
+    elig = _build_eligibility(rep, review, config, warnings)
     return AppearancePlanResult(
         path=p,
         source_snapshot=snap,
         config=config,
         plan=review,
         warnings=tuple(warnings),
+        eligibility=elig,
     )
 
 
@@ -392,9 +676,16 @@ def _commit_bundle(
             raise ea.Cancelled('Cancelled before writing candidate.')
 
         base_errors: Counter[tuple[str, str, str, str]] = Counter()
+        import document_audit as _da
+        # Appearance overlays emit per-rule `info` advisories (`native.appearance.colors`).
+        # Scale only the diagnostic cap symmetrically for baseline/candidate comparison
+        # (all archive/XML/CSS/depth/ratio resource limits remain strictly at defaults).
+        val_diag_cap = min(10000, 300 + max(0, len(bundle.replacements)) * 32)
+        val_limits = _da.Limits(diagnostics=val_diag_cap)
         if validate_native:
             base_out = native_validation.validate_single_document(
                 path, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
+                limits=val_limits,
             )
             _ensure_validation_complete(base_out, 'Baseline')
             base_errors = _validation_error_counts(base_out)
@@ -407,6 +698,7 @@ def _commit_bundle(
             if validate_native:
                 cand_out = native_validation.validate_single_document(
                     tmp, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
+                    limits=val_limits,
                 )
                 _ensure_validation_complete(cand_out, 'Candidate')
                 cand_errors = _validation_error_counts(cand_out)

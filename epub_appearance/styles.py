@@ -209,6 +209,7 @@ def inspect_css(r, files, path, s, base, context, first, *, cancel):
                     raw,
                     editable,
                     adjacent,
+                    bool(conditional),
                 )
             )
 
@@ -235,11 +236,25 @@ def inspect_css(r, files, path, s, base, context, first, *, cancel):
             if rule.type == "error":
                 note("css.syntax", rule.message, rule, True)
                 continue
-            if sum(1 for _ in walk(rule.prelude)) > 128:
+            segments = [[]]
+            for tok in rule.prelude:
+                if tok.type == "literal" and tok.value == ",":
+                    segments.append([])
+                else:
+                    segments[-1].append(tok)
+            if len(segments) > 64:
+                raise Refused("Selector complexity")
+            total_tokens = sum(1 for _ in walk(rule.prelude))
+            if total_tokens > 1024:
                 raise Refused("Selector complexity")
             sel = css.serialize(rule.prelude).strip()
-            if len(sel) > 512:
+            if len(sel) > 4096:
                 raise Refused("Selector length")
+            for seg in segments:
+                if sum(1 for _ in walk(seg)) > 128:
+                    raise Refused("Selector complexity")
+                if len(css.serialize(seg).strip()) > 512:
+                    raise Refused("Selector length")
             if rule.type == "at-rule":
                 kind = rule.lower_at_keyword
                 if kind == "import":
@@ -262,6 +277,8 @@ def inspect_css(r, files, path, s, base, context, first, *, cancel):
                     rules(rule.content, depth + 1)
                 elif kind in ("font-face", "page") and rule.content is not None:
                     declarations(rule.content, "@" + kind, True)
+                elif kind == "namespace" and rule.content is None:
+                    pass
                 elif kind != "charset":
                     note("css.unknown", kind, rule, True)
                 continue
