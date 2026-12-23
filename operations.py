@@ -1121,7 +1121,8 @@ class MetadataNormalizeOperation(DocumentOperation):
         norm_plan = nm.analyze_book(doc, ctx.settings or None, profile_name=profile_name)
         chosen = [p.id for p in norm_plan.proposals] if params.get('approved_ids') is None else list(params['approved_ids'])
         changes = tuple(
-            ChangeItem(target=p.field, summary=p.reason, old_value=p.original, new_value=p.proposed, kind='update')
+            ChangeItem(target='.'.join(p.field) if isinstance(p.field, tuple) else str(p.field),
+                       summary=p.explanation, old_value=p.original, new_value=p.proposed, kind='update')
             for p in norm_plan.proposals if p.id in chosen
         )
         return OperationPlan(
@@ -1149,7 +1150,10 @@ class MetadataNormalizeOperation(DocumentOperation):
                                    f'Would apply {len(plan.payload["approved_ids"])} normalization proposal(s).')
         try:
             doc = doc_or_path if hasattr(doc_or_path, 'fields') else documents.open_document(path)
-            nm.apply_approved_proposals(doc, plan.payload['norm_plan'], plan.payload['approved_ids'])
+            nm.apply_approved_proposals(
+                doc, plan.payload['norm_plan'], plan.payload['approved_ids'],
+                reviewed=bool(plan.payload.get('reviewed', True)),
+            )
             if plan.payload.get('commit', False):
                 if getattr(doc, 'is_signed', False):
                     doc.save(backup=ctx.backup, allow_signed=ctx.allow_signed_pdf)
@@ -1186,7 +1190,7 @@ class FileRenameOperation(DocumentOperation):
         doc = doc_or_path if hasattr(doc_or_path, 'fields') else documents.open_document(path)
         template = str(params.get('template') or '{author} - {title}')
         space_mode = str(params.get('space_mode') or 'keep')
-        rp = renamer.plan_renames([doc], template, space_mode=space_mode, policy='skip')[0]
+        rp = renamer.preview_renames([doc], template, collision_policy='skip', space_mode=space_mode)[0]
         changes = ()
         if rp.status == 'rename':
             changes = (ChangeItem(target=str(rp.new_path), summary=f'{rp.old_path.name} -> {rp.new_path.name}',
@@ -1218,13 +1222,15 @@ class FileRenameOperation(DocumentOperation):
         if _dprev is not None and hasattr(_dprev, 'DEFAULT_PREVIEW_MANAGER'):
             _dprev.DEFAULT_PREVIEW_MANAGER.close_for_path(path)
         try:
-            res = renamer.apply_renames([rp])
-            if res and res[0].get('ok'):
+            renamed, skipped, failed = renamer.execute_renames([rp])
+            if renamed:
                 return OperationResult(
                     self.capability.operation_id, path, 'applied', True,
                     f'Renamed {rp.old_path.name} -> {rp.new_path.name}.', output_path=rp.new_path,
                 )
-            msg = res[0].get('error', 'Rename failed.') if res else 'Rename failed.'
+            if skipped:
+                return OperationResult(self.capability.operation_id, path, 'skipped', False, skipped[0][1])
+            msg = failed[0][1] if failed else 'Rename failed.'
             return OperationResult(self.capability.operation_id, path, 'error', False, msg)
         except Exception as exc:
             return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))

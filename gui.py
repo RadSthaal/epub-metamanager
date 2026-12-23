@@ -1363,6 +1363,7 @@ class App(tk.Tk):
 
         m_tools = tk.Menu(parent_for_menus, tearoff=0)
         m_tools.add_command(label='Batch Edit Rules…', command=self.batch_dialog)
+        m_tools.add_command(label='Batch Processing Profiles…', command=lambda: __import__('batch_profile_dialog').open_batch_profiles_dialog(self))
         m_tools.add_command(label='Smart Batch Workflows…', command=lambda: dialogs.open_smart_batch_dialog(self))
         m_tools.add_command(label='Rename Files…', command=self.rename_dialog)
         m_tools.add_command(label='Convert Archive (CBZ / CBT)…', command=lambda: dialogs.open_convert_archive_dialog(self))
