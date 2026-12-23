@@ -107,7 +107,13 @@ def _format_bytes(num: int) -> str:
     return f'{num} B'
 
 
-def add_step_to_batch_profile(app: Any, step: bp.ProfileStep, parent: Any = None) -> bool:
+def add_step_to_batch_profile(
+    app: Any,
+    step: bp.ProfileStep,
+    parent: Any = None,
+    *,
+    scope_note: str = '',
+) -> bool:
     """Prompt the user to append *step* to an existing or newly created Batch Processing Profile."""
     cfg_dir = Path(getattr(app, 'cfg_dir', Path.home() / '.config' / 'EPUBMetaManager'))
     store = bp.ProfileStore(cfg_dir / 'batch_profiles.json')
@@ -118,12 +124,16 @@ def add_step_to_batch_profile(app: Any, step: bp.ProfileStep, parent: Any = None
         profiles = store.list_profiles()
 
     owner = parent or app
-    dlg = app.create_dialog('Add Step to Batch Profile', 460, 300, parent=owner, modal=True, resizable=False)
+    dlg = app.create_dialog('Add Step to Batch Profile', 480, 330 if scope_note else 300, parent=owner, modal=True, resizable=False)
     result = {'saved': False}
 
     ttk.Label(
-        dlg, text=f'Operation: {step.label or step.operation_id}', wraplength=420,
+        dlg, text=f'Operation: {step.label or step.operation_id}', wraplength=440,
     ).pack(anchor='w', padx=12, pady=(10, 4))
+    if scope_note:
+        ttk.Label(
+            dlg, text=scope_note, wraplength=440, style='Muted.TLabel', justify='left',
+        ).pack(anchor='w', padx=12, pady=(0, 6))
 
     choice_var = tk.StringVar(value='existing')
     rb_ex = ttk.Radiobutton(dlg, text='Append to existing profile:', value='existing', variable=choice_var)
@@ -501,7 +511,8 @@ def open_content_editor_dialog(
             parent=d,
         ):
             return
-        jar = jar_found if use_epubcheck.get() else ''
+        req_ec = bool(use_epubcheck.get())
+        jar = jar_found if req_ec else ''
         do_override = bool(override_ed.get())
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         pl = state['fr_plan']
@@ -514,7 +525,8 @@ def open_content_editor_dialog(
             try:
                 res = cedit.apply_content_edits(
                     pl, chosen, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, override_editorial=do_override, cancel=cev.is_set,
+                    epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
+                    override_editorial=do_override, cancel=cev.is_set,
                 )
                 err = ''
             except Exception as exc:
@@ -548,26 +560,48 @@ def open_content_editor_dialog(
         if not query:
             messagebox.showinfo('Add to Batch Profile', 'Enter search text first.', parent=d)
             return
+        req_ec = bool(use_epubcheck.get())
+        params = {
+            'query': query,
+            'replacement': rep_var.get(),
+            'case_sensitive': bool(case_var.get()),
+            'whole_word': bool(word_var.get()),
+            'regex': bool(regex_var.get()),
+            'protect_copyright': bool(prot_copy.get()),
+            'protect_attribution': bool(prot_attr.get()),
+            'protect_publisher': bool(prot_pub.get()),
+            'protect_legal': bool(prot_legal.get()),
+            'override_editorial': bool(override_ed.get()),
+            'validate_native': True,
+            'require_epubcheck': req_ec,
+            'epubcheck_jar': (jar_found if req_ec else ''),
+            'java_path': _java_found,
+        }
         step = bp.ProfileStep(
             step_id=uuid.uuid4().hex[:8],
             operation_id='content.find_replace',
             label=f'Find & Replace: {query[:28]!r} -> {rep_var.get()[:24]!r}',
-            params={
-                'query': query,
-                'replacement': rep_var.get(),
-                'case_sensitive': bool(case_var.get()),
-                'whole_word': bool(word_var.get()),
-                'regex': bool(regex_var.get()),
-                'protect_copyright': bool(prot_copy.get()),
-                'protect_attribution': bool(prot_attr.get()),
-                'protect_publisher': bool(prot_pub.get()),
-                'protect_legal': bool(prot_legal.get()),
-                'override_editorial': bool(override_ed.get()),
-                'validate_native': True,
-            },
+            params=params,
             enabled=True,
         )
-        add_step_to_batch_profile(app, step, parent=d)
+        pl = state.get('fr_plan')
+        eligible_cnt = (
+            sum(1 for it in pl.items if not it.technical_block and (override_ed.get() or not it.editorial_flags))
+            if pl is not None else None
+        )
+        checked_cnt = len(state.get('fr_checked') or ())
+        if eligible_cnt is not None and checked_cnt < eligible_cnt:
+            scope_note = (
+                f'Note: Saved rules apply to ALL eligible matches across target books '
+                f'(currently {eligible_cnt} eligible in this book; {checked_cnt} checked manually). '
+                f'Individual row checkboxes are not saved across books.'
+            )
+        else:
+            scope_note = (
+                'Note: Saved rules apply to all eligible matches in each target book '
+                '(editorial protection and validation settings are preserved).'
+            )
+        add_step_to_batch_profile(app, step, parent=d, scope_note=scope_note)
 
     fr_tv.bind('<<TreeviewSelect>>', _on_fr_select)
     fr_tv.bind('<Double-1>', lambda _e: _fr_toggle_selected())
@@ -806,7 +840,8 @@ def open_content_editor_dialog(
             parent=d,
         ):
             return
-        jar = jar_found if use_epubcheck.get() else ''
+        req_ec = bool(use_epubcheck.get())
+        jar = jar_found if req_ec else ''
         do_override = bool(override_ed.get())
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         pl = state['rm_plan']
@@ -817,7 +852,8 @@ def open_content_editor_dialog(
             try:
                 res = cedit.apply_content_edits(
                     pl, chosen, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, override_editorial=do_override,
+                    epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
+                    override_editorial=do_override,
                 )
                 err = ''
             except Exception as exc:
@@ -1012,7 +1048,8 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
             parent=d,
         ):
             return
-        jar = jar_found if use_epubcheck.get() else ''
+        req_ec = bool(use_epubcheck.get())
+        jar = jar_found if req_ec else ''
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         pl = state['plan']
         cev = threading.Event()
@@ -1027,7 +1064,8 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
             try:
                 res = erep.apply_epub_repairs(
                     pl, chosen, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, cancel=cev.is_set,
+                    epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
+                    cancel=cev.is_set,
                 )
                 err = ''
             except Exception as exc:
@@ -1072,7 +1110,12 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
             step_id=uuid.uuid4().hex[:8],
             operation_id='epub.repair',
             label='EPUB Safe Repair',
-            params={'validate_native': True},
+            params={
+                'validate_native': True,
+                'require_epubcheck': bool(use_epubcheck.get()),
+                'epubcheck_jar': (jar_found if use_epubcheck.get() else ''),
+                'java_path': _java_found,
+            },
             enabled=True,
         ),
         parent=d,
@@ -1434,7 +1477,8 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
             parent=d,
         ):
             return
-        jar = jar_found if use_epubcheck.get() else ''
+        req_ec = bool(use_epubcheck.get())
+        jar = jar_found if req_ec else ''
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         pl = state['plan']
         cev = threading.Event()
@@ -1450,7 +1494,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                 res = emod.modernize_epub2_to_epub3(
                     pl, backup=do_backup, validate_native=True,
                     epubcheck_jar=jar, java_path=java_found,
-                    reject_new_errors=True, cancel=cev.is_set,
+                    reject_new_errors=True, require_epubcheck=req_ec, cancel=cev.is_set,
                 )
                 err = ''
             except Exception as exc:
@@ -1491,6 +1535,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
             label='Modernize EPUB 2 to EPUB 3',
             params={
                 'validate_native': True,
+                'require_epubcheck': bool(use_epubcheck.get()),
                 'epubcheck_jar': (jar_found if use_epubcheck.get() else ''),
                 'java_path': java_found,
                 'reject_new_errors': True,

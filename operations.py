@@ -922,6 +922,12 @@ class FindReplaceOperation(DocumentOperation):
                        old_value=it.before, new_value=it.after, kind='update')
             for it in edit_plan.items if it.edit_id in chosen_set
         )
+        req_ec = bool(params.get('require_epubcheck', False))
+        has_jar_key = 'epubcheck_jar' in params
+        raw_jar = str(params.get('epubcheck_jar') or '').strip()
+        if req_ec and not raw_jar and not has_jar_key:
+            raw_jar = str((ctx.settings or {}).get('epubcheck_jar') or '').strip()
+        raw_java = str(params.get('java_path') or '').strip() or str((ctx.settings or {}).get('java_path') or 'java').strip() or 'java'
         return OperationPlan(
             operation_id=self.capability.operation_id,
             document_path=path,
@@ -933,6 +939,9 @@ class FindReplaceOperation(DocumentOperation):
                 'approved_explicit': chosen_explicit,
                 'override_editorial': override_ed,
                 'validate_native': bool(params.get('validate_native', True)),
+                'require_epubcheck': req_ec,
+                'epubcheck_jar': raw_jar,
+                'java_path': raw_java,
             },
         )
 
@@ -958,6 +967,9 @@ class FindReplaceOperation(DocumentOperation):
                 plan.payload['approved_ids'],
                 backup=ctx.backup,
                 validate_native=plan.payload.get('validate_native', True),
+                epubcheck_jar=str(plan.payload.get('epubcheck_jar') or ''),
+                java_path=str(plan.payload.get('java_path') or 'java'),
+                require_epubcheck=bool(plan.payload.get('require_epubcheck', False)),
                 override_editorial=plan.payload.get('override_editorial', False),
                 cancel=ctx.is_cancelled,
             )
@@ -1069,6 +1081,12 @@ class EpubRepairOperation(DocumentOperation):
             ChangeItem(target=p.target_entry, summary=p.description, old_value=p.before, new_value=p.after, kind='update')
             for p in rplan.proposals if p.repair_id in chosen_set
         )
+        req_ec = bool(params.get('require_epubcheck', False))
+        has_jar_key = 'epubcheck_jar' in params
+        raw_jar = str(params.get('epubcheck_jar') or '').strip()
+        if req_ec and not raw_jar and not has_jar_key:
+            raw_jar = str((ctx.settings or {}).get('epubcheck_jar') or '').strip()
+        raw_java = str(params.get('java_path') or '').strip() or str((ctx.settings or {}).get('java_path') or 'java').strip() or 'java'
         return OperationPlan(
             operation_id=self.capability.operation_id, document_path=path,
             source_snapshot=rplan.source_snapshot, changes=changes, notes=rplan.skipped_ambiguous,
@@ -1077,6 +1095,9 @@ class EpubRepairOperation(DocumentOperation):
                 'approved_ids': chosen,
                 'approved_explicit': chosen_explicit,
                 'validate_native': bool(params.get('validate_native', True)),
+                'require_epubcheck': req_ec,
+                'epubcheck_jar': raw_jar,
+                'java_path': raw_java,
             },
         )
 
@@ -1098,7 +1119,12 @@ class EpubRepairOperation(DocumentOperation):
         try:
             res = erep.apply_epub_repairs(
                 plan.payload['repair_plan'], plan.payload['approved_ids'],
-                backup=ctx.backup, validate_native=plan.payload.get('validate_native', True), cancel=ctx.is_cancelled,
+                backup=ctx.backup,
+                validate_native=plan.payload.get('validate_native', True),
+                epubcheck_jar=str(plan.payload.get('epubcheck_jar') or ''),
+                java_path=str(plan.payload.get('java_path') or 'java'),
+                require_epubcheck=bool(plan.payload.get('require_epubcheck', False)),
+                cancel=ctx.is_cancelled,
             )
             return OperationResult(
                 self.capability.operation_id, path, 'applied', res.committed,
@@ -1196,14 +1222,21 @@ class EpubModernizeOperation(DocumentOperation):
         path = _doc_path(doc_or_path)
         mplan = emod.evaluate_epub2_modernization(path)
         changes = tuple(ChangeItem(target=path.name, summary=c, kind='update') for c in mplan.changes) if mplan.eligible else ()
+        req_ec = bool(params.get('require_epubcheck', False))
+        has_jar_key = 'epubcheck_jar' in params
+        raw_jar = str(params.get('epubcheck_jar') or '').strip()
+        if req_ec and not raw_jar and not has_jar_key:
+            raw_jar = str((ctx.settings or {}).get('epubcheck_jar') or '').strip()
+        raw_java = str(params.get('java_path') or '').strip() or str((ctx.settings or {}).get('java_path') or 'java').strip() or 'java'
         return OperationPlan(
             operation_id=self.capability.operation_id, document_path=path,
             source_snapshot=mplan.source_snapshot, changes=changes, notes=mplan.warnings,
             payload={
                 'mod_plan': mplan,
                 'validate_native': bool(params.get('validate_native', True)),
-                'epubcheck_jar': str(params.get('epubcheck_jar') or ''),
-                'java_path': str(params.get('java_path') or 'java'),
+                'require_epubcheck': req_ec,
+                'epubcheck_jar': raw_jar,
+                'java_path': raw_java,
                 'reject_new_errors': bool(params.get('reject_new_errors', True)),
             },
         )
@@ -1232,6 +1265,7 @@ class EpubModernizeOperation(DocumentOperation):
                 epubcheck_jar=str(plan.payload.get('epubcheck_jar') or ''),
                 java_path=str(plan.payload.get('java_path') or 'java'),
                 reject_new_errors=bool(plan.payload.get('reject_new_errors', True)),
+                require_epubcheck=bool(plan.payload.get('require_epubcheck', False)),
                 cancel=ctx.is_cancelled,
             )
             return OperationResult(

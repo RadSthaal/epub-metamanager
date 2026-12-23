@@ -365,6 +365,8 @@ def apply_epub_repairs(
     backup: bool = True,
     validate_native: bool = True,
     epubcheck_jar: str = '',
+    java_path: str = 'java',
+    require_epubcheck: bool = False,
     cancel: Callable[[], bool] | None = None,
 ) -> RepairResult:
     """Apply explicitly approved repairs with backup, validation, and atomic commit."""
@@ -388,9 +390,16 @@ def apply_epub_repairs(
             raise tx.IntegrityError('Cancelled before repair.')
         pre_errs = 0
         base_counts: Counter[tuple[str, str, str, str]] = Counter()
-        if validate_native:
+        jar_str = str(epubcheck_jar or '').strip()
+        java_str = str(java_path or 'java').strip() or 'java'
+        if require_epubcheck and not jar_str:
+            raise tx.IntegrityError(
+                'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
+            )
+        if validate_native or require_epubcheck or jar_str:
+            val_eng = 'both' if (validate_native and (jar_str or require_epubcheck)) else ('epubcheck' if (jar_str or require_epubcheck) else 'native')
             base = native_validation.validate_single_document(
-                plan.path, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
+                plan.path, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
             )
             for o in base:
                 if o.cancelled:
@@ -407,9 +416,9 @@ def apply_epub_repairs(
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
             post_errs = 0
-            if validate_native:
+            if validate_native or require_epubcheck or jar_str:
                 cand = native_validation.validate_single_document(
-                    tmp, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
+                    tmp, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
                 )
                 cand_counts: Counter[tuple[str, str, str, str]] = Counter()
                 for o in cand:

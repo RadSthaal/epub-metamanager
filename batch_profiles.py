@@ -55,7 +55,7 @@ _ALLOWED_STEP_KEYS = frozenset({
 })
 _FORBIDDEN_PARAM_KEYS = frozenset({'cmd', 'command', 'shell', 'exec', 'eval', 'code', 'script', 'subprocess'})
 _BOOL_PARAM_KEYS = frozenset({
-    'approve_lossy', 'allow_webp', 'override_editorial', 'validate_native', 'reject_new_errors',
+    'approve_lossy', 'allow_webp', 'override_editorial', 'validate_native', 'reject_new_errors', 'require_epubcheck',
     'commit', 'case_sensitive', 'whole_word', 'regex',
     'protect_copyright', 'protect_attribution', 'protect_publisher', 'protect_legal',
     'keep_link_text', 'remove_hyperlinks', 'remove_standalone_urls',
@@ -198,6 +198,10 @@ def validate_profile_dict(raw: dict[str, Any], registry: ops.OperationRegistry |
         raw_params = rs.get('params')
         prm = _validate_params({} if raw_params is None else raw_params, f'Step {i}')
         steps.append(ProfileStep(sid, op_id, lbl, enabled, prm))
+
+    enabled_rename_count = sum(1 for s in steps if s.enabled and s.operation_id == 'file.rename')
+    if enabled_rename_count > 1:
+        raise ValueError('Batch profile cannot contain more than one enabled file.rename step.')
 
     return BatchProfile(pid, name, desc, tuple(steps), pol)
 
@@ -505,9 +509,21 @@ def _map_cleanup_approved_ids(src: Path, cand_path: Path, params: dict[str, Any]
 
 
 _METADATA_OP_IDS = frozenset({'metadata.edit', 'metadata.normalize', 'metadata.author_sort', 'metadata.title_sort'})
+_FILE_META_OP_IDS = frozenset({'content.cleanup', 'epub.modernize', 'epub.repair'})
 
 
-def _predict_post_edit_doc(
+def _step_may_affect_metadata(step: ProfileStep) -> bool:
+    if step.operation_id in _METADATA_OP_IDS:
+        return True
+    if step.operation_id == 'content.cleanup':
+        opts = step.params.get('options') or {}
+        if isinstance(opts, dict) and opts.get('clean_metadata') is False:
+            return False
+        return True
+    return step.operation_id in _FILE_META_OP_IDS
+
+
+def _predict_post_edit_doc_for_rename(
     src: Path,
     enabled_steps: list[ProfileStep],
     allowed_step_ids: set[str],
@@ -516,25 +532,119 @@ def _predict_post_edit_doc(
     settings: dict[str, Any] | None,
     allow_signed_pdf: bool,
 ) -> Any:
-    """Open a fresh in-memory copy of src and apply metadata-mutating steps without touching disk."""
-    doc = documents.open_document(src)
-    meta_steps = [s for s in enabled_steps if s.step_id in allowed_step_ids and s.operation_id in _METADATA_OP_IDS]
-    if not meta_steps:
+    """Predict post-edit metadata using actual ordered execution semantics without touching src."""
+    relevant = [
+        s for s in enabled_steps
+        if s.step_id in allowed_step_ids and _step_may_affect_metadata(s)
+    ]
+    if not relevant:
+        return documents.open_document(src)
+
+    # Fast path: only in-memory metadata operations enabled
+    if all(s.operation_id in _METADATA_OP_IDS for s in relevant):
+        doc = documents.open_document(src)
+        ctx = ops.OperationContext(
+            dry_run=False, backup=False, allow_signed_pdf=allow_signed_pdf, settings=(settings or {}),
+        )
+        for s in relevant:
+            op = reg.get(s.operation_id)
+            step_params = dict(s.params)
+            step_params['commit'] = False
+            pl = op.plan(doc, step_params, ctx)
+            if pl.changes:
+                op.apply(doc, pl, ctx)
         return doc
-    ctx = ops.OperationContext(
-        dry_run=False,
-        backup=False,
-        allow_signed_pdf=allow_signed_pdf,
-        settings=(settings or {}),
-    )
-    for s in meta_steps:
-        op = reg.get(s.operation_id)
-        step_params = dict(s.params)
-        step_params['commit'] = False
-        pl = op.plan(doc, step_params, ctx)
-        if pl.changes:
-            op.apply(doc, pl, ctx)
-    return doc
+
+    # Candidate path: run ordered metadata and file-level metadata-affecting steps on a private temp copy
+    with tempfile.TemporaryDirectory(prefix='epubmm-preflight-') as td:
+        cand = Path(td) / src.name
+        shutil.copyfile(src, cand)
+        cand_doc = None
+        meta_dirty = False
+        ctx = ops.OperationContext(
+            dry_run=False, backup=False, allow_signed_pdf=allow_signed_pdf, settings=(settings or {}),
+        )
+        mutated_entries: set[str] = set()
+        consumed_ids: set[str] = set()
+        for s_idx, s in enumerate(relevant):
+            if s.step_id in consumed_ids:
+                continue
+            op = reg.get(s.operation_id)
+            is_meta_op = s.operation_id in _METADATA_OP_IDS
+            if not is_meta_op and meta_dirty and cand_doc is not None:
+                before_m = _zip_entry_digests(cand)
+                cand_doc.save(backup=False)
+                after_m = _zip_entry_digests(cand)
+                mutated_entries.update(k for k, v in after_m.items() if before_m.get(k) != v)
+                mutated_entries.update(k for k in before_m if k not in after_m)
+                mutated_entries.add('__metadata__')
+                meta_dirty = False
+                cand_doc = None
+
+            step_params = dict(s.params)
+            if s.operation_id == 'content.cleanup' and step_params.get('approved_ids') is not None:
+                raw_ids = step_params.get('approved_ids')
+                if not isinstance(raw_ids, (list, tuple, set)):
+                    raise ValueError('approved_ids must be a list of string IDs.')
+                combined_ids = list(dict.fromkeys(raw_ids))
+                if combined_ids:
+                    base_cfg_key = _cleanup_scan_config_key(step_params)
+                    _, touched_entries, target_err = _cleanup_source_targets(src, step_params, combined_ids)
+                    if target_err:
+                        raise ValueError(target_err)
+                    if touched_entries & mutated_entries:
+                        raise ValueError('Approved cleanup finding targets entry already modified by an earlier step.')
+                    for nxt in relevant[s_idx + 1:]:
+                        if nxt.operation_id != 'content.cleanup' or nxt.params.get('approved_ids') is None:
+                            break
+                        if _cleanup_scan_config_key(nxt.params) != base_cfg_key:
+                            break
+                        nxt_raw = nxt.params.get('approved_ids')
+                        if not isinstance(nxt_raw, (list, tuple, set)):
+                            break
+                        nxt_ids = list(dict.fromkeys(nxt_raw))
+                        _, nxt_entries, nxt_err = _cleanup_source_targets(src, nxt.params, nxt_ids)
+                        if nxt_err or (nxt_entries & mutated_entries):
+                            break
+                        for fid in nxt_ids:
+                            if fid not in combined_ids:
+                                combined_ids.append(fid)
+                        consumed_ids.add(nxt.step_id)
+                    step_params['approved_ids'] = combined_ids
+                mapped_ids, map_err = _map_cleanup_approved_ids(src, cand, step_params)
+                if map_err:
+                    raise ValueError(map_err)
+                step_params['approved_ids'] = mapped_ids
+
+            if is_meta_op:
+                step_params['commit'] = False
+                if cand_doc is None:
+                    cand_doc = documents.open_document(cand)
+                target_obj: Any = cand_doc
+            else:
+                target_obj = cand
+
+            before_zip = _zip_entry_digests(cand) if not is_meta_op else {}
+            pl = op.plan(target_obj, step_params, ctx)
+            rs = op.apply(target_obj, pl, ctx)
+            if rs.status in ('error', 'refused', 'cancelled'):
+                raise ValueError(f'{s.operation_id}: {rs.summary}')
+            if rs.status == 'applied':
+                if is_meta_op:
+                    if bool(getattr(cand_doc, 'dirty', False)):
+                        meta_dirty = True
+                else:
+                    after_zip = _zip_entry_digests(cand)
+                    mutated_entries.update(k for k, v in after_zip.items() if before_zip.get(k) != v)
+                    mutated_entries.update(k for k in before_zip if k not in after_zip)
+
+        if meta_dirty and cand_doc is not None:
+            return cand_doc
+        out_doc = documents.open_document(cand)
+        # Detach fields from temp file path before tempdir cleanup
+        out_doc.fields = copy.deepcopy(out_doc.fields)
+        out_doc.path = src
+        return out_doc
 
 
 def preflight_batch_profile(
@@ -548,7 +658,20 @@ def preflight_batch_profile(
     """Preflight all selected documents BEFORE any writes occur (using post-edit rename claims)."""
     reg = registry or ops.DEFAULT_OPERATION_REGISTRY
     enabled_steps = [s for s in profile.steps if s.enabled]
-    rename_step = next((s for s in enabled_steps if s.operation_id == 'file.rename'), None)
+    rename_steps = [s for s in enabled_steps if s.operation_id == 'file.rename']
+    if len(rename_steps) > 1:
+        return [
+            DocumentPreflight(
+                _doc_path(it),
+                dp.analyze_protection(_doc_path(it)).format_label,
+                dp.analyze_protection(_doc_path(it)).status,
+                False,
+                'Profile contains multiple enabled file.rename steps; enable at most one.',
+                (),
+            )
+            for it in items
+        ]
+    rename_step = rename_steps[0] if rename_steps else None
     norm_approved = (
         {os.path.normcase(str(Path(ap).resolve(strict=False))) for ap in approved_paths}
         if approved_paths is not None else None
@@ -585,7 +708,7 @@ def preflight_batch_profile(
         planned_dest = None
         if rename_step and not blocked_reason and is_approved and rename_step.step_id in allowed_step_ids:
             try:
-                doc = _predict_post_edit_doc(
+                doc = _predict_post_edit_doc_for_rename(
                     p, enabled_steps, allowed_step_ids, reg,
                     settings=settings, allow_signed_pdf=profile.policy.allow_signed_pdf,
                 )
@@ -881,8 +1004,9 @@ def execute_batch_profile(
                         step_outcomes.append(StepOutcome(cs.step_id, cs.operation_id, 'refused', str(exc)))
                     break
 
-                for cs in coalesced_steps:
-                    step_outcomes.append(StepOutcome(cs.step_id, cs.operation_id, rs.status, rs.summary, rs.warnings))
+                for c_idx, cs in enumerate(coalesced_steps):
+                    step_sum = rs.summary if (c_idx == 0 or rs.status != 'applied') else f'Coalesced with step {s.step_id} (counted above).'
+                    step_outcomes.append(StepOutcome(cs.step_id, cs.operation_id, rs.status, step_sum, rs.warnings))
                 if rs.status == 'cancelled':
                     cancelled_all = True
                     aborted_cancelled = True
@@ -1017,21 +1141,22 @@ def execute_batch_profile(
                             aborted_err = f'Validation regression refused ({sample[0]}): {sample[1]} ({sample[3]})'
                             break
 
-            # Compute dry-run rename summary
+            # Compute dry-run rename summary (using preflight post-edit destination so Dry Run matches Live)
             if dry_run:
-                if rename_step is not None and not aborted_err and post_rename_plan is not None:
+                dry_dest = pf.planned_dest if (rename_step is not None and pf.planned_dest is not None) else post_planned_dest
+                if rename_step is not None and not aborted_err and dry_dest != src:
                     step_outcomes.append(StepOutcome(
                         rename_step.step_id, rename_step.operation_id, 'dry_run',
-                        f'Would rename to {post_planned_dest.name}.',
+                        f'Would rename to {dry_dest.name}.',
                     ))
                 if aborted_err:
                     outcomes.append(DocumentOutcome(
-                        src, post_planned_dest, 'cancelled' if aborted_cancelled else 'refused',
+                        src, dry_dest, 'cancelled' if aborted_cancelled else 'refused',
                         False, None, tuple(step_outcomes), aborted_err, val_before_errs, val_after_errs,
                     ))
                 else:
                     outcomes.append(DocumentOutcome(
-                        src, post_planned_dest, 'dry_run', False, None, tuple(step_outcomes),
+                        src, dry_dest, 'dry_run', False, None, tuple(step_outcomes),
                         'Dry run complete (no files modified).', val_before_errs, val_after_errs,
                     ))
                 continue

@@ -225,6 +225,7 @@ def modernize_epub2_to_epub3(
     epubcheck_jar: str = '',
     java_path: str = 'java',
     reject_new_errors: bool = True,
+    require_epubcheck: bool = False,
     cancel: Callable[[], bool] | None = None,
 ) -> ModernizationResult:
     """Apply conservative EPUB 2 -> EPUB 3 modernization atomically with verified backup."""
@@ -382,9 +383,13 @@ def modernize_epub2_to_epub3(
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
             jar_str = str(epubcheck_jar or '').strip()
-            java_str = str(java_path or 'java').strip()
-            if validate_native or jar_str:
-                eng = 'both' if (validate_native and jar_str) else ('epubcheck' if jar_str else 'native')
+            java_str = str(java_path or 'java').strip() or 'java'
+            if require_epubcheck and not jar_str:
+                raise tx.IntegrityError(
+                    'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
+                )
+            if validate_native or require_epubcheck or jar_str:
+                eng = 'both' if (validate_native and (jar_str or require_epubcheck)) else ('epubcheck' if (jar_str or require_epubcheck) else 'native')
                 expected_engs = {'native', 'epubcheck'} if eng == 'both' else {eng}
 
                 class _CancelShim:
