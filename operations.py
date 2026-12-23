@@ -589,6 +589,11 @@ class ArchiveConvertOperation(DocumentOperation):
                 f'Would convert {src.name} to {dst.name}.',
                 output_path=dst,
             )
+        import sys as _sys
+        _dprev = _sys.modules.get('document_preview')
+        if _dprev is not None and hasattr(_dprev, 'DEFAULT_PREVIEW_MANAGER'):
+            _dprev.DEFAULT_PREVIEW_MANAGER.close_for_path(src)
+            _dprev.DEFAULT_PREVIEW_MANAGER.close_for_path(dst)
         try:
             res = archive_service.convert_archive(
                 src,
