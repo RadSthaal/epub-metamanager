@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 import zipfile
 from pathlib import Path
 from typing import Callable, Iterator
@@ -188,6 +189,7 @@ class ZipArchiveHandle(ArchiveHandle):
             raise
         except (zipfile.BadZipFile, OSError, ValueError) as exc:
             raise ArchiveError(f'Invalid ZIP archive: {exc}') from exc
+        self._verify_revision_or_invalidate()
 
     def read_bytes(
         self,
@@ -197,6 +199,7 @@ class ZipArchiveHandle(ArchiveHandle):
         cancel: Callable[[], bool] | None = None,
     ) -> bytes:
         check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry = self.get_entry(entry_path)
         if entry.is_dir:
             raise ArchiveError(f'Cannot read directory entry as file: {entry.path!r}')
@@ -205,19 +208,27 @@ class ZipArchiveHandle(ArchiveHandle):
             raise ArchiveLimitError(
                 f'Archive entry {entry.path!r} exceeds safe size limit ({cap} bytes).'
             )
-        cached = self._cache.get(self.snapshot, entry.path)
+        cached = self._cache_get(entry.path)
         if cached is not None:
+            if len(cached) > cap:
+                raise ArchiveLimitError(
+                    f'Archive entry {entry.path!r} exceeds safe size limit ({cap} bytes).'
+                )
             return cached
         zi = self._info_by_path[entry.path]
         try:
-            with zipfile.ZipFile(self.path, 'r') as zf:
-                with zf.open(zi, 'r') as stream:
-                    data = read_stream_bounded(stream, cap, cancel=cancel, label=entry.path)
+            with self.path.open('rb') as raw_f:
+                if tx._identity(os.fstat(raw_f.fileno())) != self.snapshot.identity:
+                    self._cache.invalidate(self.path)
+                    raise tx.ExternalChange('Archive file changed on disk since it was opened.')
+                with zipfile.ZipFile(raw_f, 'r') as zf:
+                    with zf.open(zi, 'r') as stream:
+                        data = read_stream_bounded(stream, cap, cancel=cancel, label=entry.path)
             if entry.size >= 0 and len(data) != entry.size:
                 raise ArchiveError(
                     f'ZIP entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
                 )
-        except ArchiveError:
+        except (ArchiveError, tx.ExternalChange):
             raise
         except NotImplementedError as exc:
             raise ArchiveUnsupportedError(
@@ -230,7 +241,8 @@ class ZipArchiveHandle(ArchiveHandle):
             raise ArchiveError(f'Failed to read ZIP entry {entry.path!r}: {exc}') from exc
         except (zipfile.BadZipFile, OSError, ValueError) as exc:
             raise ArchiveError(f'Corrupt ZIP entry {entry.path!r}: {exc}') from exc
-        self._cache.put(self.snapshot, entry.path, data)
+        self._verify_revision_or_invalidate()
+        self._cache_put(entry.path, data)
         return data
 
     def entry_digest(
@@ -240,18 +252,29 @@ class ZipArchiveHandle(ArchiveHandle):
         max_bytes: int | None = None,
         cancel: Callable[[], bool] | None = None,
     ) -> str:
+        check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry = self.get_entry(entry_path)
-        cached = self._cache.get(self.snapshot, entry.path)
-        if cached is not None:
-            return hashlib.sha256(cached).hexdigest()
         cap = self.limits.max_entry_bytes if max_bytes is None else min(max_bytes, self.limits.max_entry_bytes)
+        cached = self._cache_get(entry.path)
+        if cached is not None:
+            if len(cached) > cap:
+                raise ArchiveLimitError(
+                    f'Archive entry {entry.path!r} exceeds safe size limit ({cap} bytes).'
+                )
+            return hashlib.sha256(cached).hexdigest()
         zi = self._info_by_path[entry.path]
         try:
-            with zipfile.ZipFile(self.path, 'r') as zf:
-                with zf.open(zi, 'r') as stream:
-                    digest, _ = hash_stream_bounded(stream, cap, cancel=cancel, label=entry.path)
-                    return digest
-        except ArchiveError:
+            with self.path.open('rb') as raw_f:
+                if tx._identity(os.fstat(raw_f.fileno())) != self.snapshot.identity:
+                    self._cache.invalidate(self.path)
+                    raise tx.ExternalChange('Archive file changed on disk since it was opened.')
+                with zipfile.ZipFile(raw_f, 'r') as zf:
+                    with zf.open(zi, 'r') as stream:
+                        digest, _ = hash_stream_bounded(stream, cap, cancel=cancel, label=entry.path)
+            self._verify_revision_or_invalidate()
+            return digest
+        except (ArchiveError, tx.ExternalChange):
             raise
         except NotImplementedError as exc:
             raise ArchiveUnsupportedError(f'Unsupported ZIP compression method for {entry.path!r}: {exc}') from exc
@@ -266,6 +289,8 @@ class ZipArchiveHandle(ArchiveHandle):
         cancel: Callable[[], bool] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
     ) -> Iterator[tuple[ArchiveEntry, bytes]]:
+        check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry_cap = (
             self.limits.max_entry_bytes
             if max_entry_bytes is None
@@ -279,23 +304,28 @@ class ZipArchiveHandle(ArchiveHandle):
         files = [e for e in self._entries if not e.is_dir]
         total_read = 0
         try:
-            with zipfile.ZipFile(self.path, 'r') as zf:
-                for i, entry in enumerate(files):
-                    check_cancel(cancel)
-                    zi = self._info_by_path[entry.path]
-                    with zf.open(zi, 'r') as stream:
-                        data = read_stream_bounded(stream, entry_cap, cancel=cancel, label=entry.path)
-                    if entry.size >= 0 and len(data) != entry.size:
-                        raise ArchiveError(
-                            f'ZIP entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
-                        )
-                    total_read += len(data)
-                    if total_read > total_cap:
-                        raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
-                    if progress is not None:
-                        progress(i + 1, len(files), entry.path)
-                    yield entry, data
-        except ArchiveError:
+            with self.path.open('rb') as raw_f:
+                if tx._identity(os.fstat(raw_f.fileno())) != self.snapshot.identity:
+                    self._cache.invalidate(self.path)
+                    raise tx.ExternalChange('Archive file changed on disk since it was opened.')
+                with zipfile.ZipFile(raw_f, 'r') as zf:
+                    for i, entry in enumerate(files):
+                        check_cancel(cancel)
+                        zi = self._info_by_path[entry.path]
+                        with zf.open(zi, 'r') as stream:
+                            data = read_stream_bounded(stream, entry_cap, cancel=cancel, label=entry.path)
+                        if entry.size >= 0 and len(data) != entry.size:
+                            raise ArchiveError(
+                                f'ZIP entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
+                            )
+                        total_read += len(data)
+                        if total_read > total_cap:
+                            raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
+                        self._verify_revision_or_invalidate()
+                        if progress is not None:
+                            progress(i + 1, len(files), entry.path)
+                        yield entry, data
+        except (ArchiveError, tx.ExternalChange):
             raise
         except NotImplementedError as exc:
             raise ArchiveUnsupportedError(f'Unsupported ZIP compression method: {exc}') from exc
@@ -418,6 +448,7 @@ class TarArchiveHandle(ArchiveHandle):
             raise
         except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
             raise ArchiveError(f'Invalid TAR archive: {exc}') from exc
+        self._verify_revision_or_invalidate()
 
     def read_bytes(
         self,
@@ -427,32 +458,40 @@ class TarArchiveHandle(ArchiveHandle):
         cancel: Callable[[], bool] | None = None,
     ) -> bytes:
         check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry = self.get_entry(entry_path)
         if entry.is_dir:
             raise ArchiveError(f'Cannot read directory entry as file: {entry.path!r}')
         cap = self.limits.max_entry_bytes if max_bytes is None else min(max_bytes, self.limits.max_entry_bytes)
         if entry.size > cap:
             raise ArchiveLimitError(f'TAR entry {entry.path!r} exceeds safe size limit ({cap} bytes).')
-        cached = self._cache.get(self.snapshot, entry.path)
+        cached = self._cache_get(entry.path)
         if cached is not None:
+            if len(cached) > cap:
+                raise ArchiveLimitError(f'TAR entry {entry.path!r} exceeds safe size limit ({cap} bytes).')
             return cached
         try:
-            with tarfile.open(self.path, self._rmode) as tf:
-                m = tf.getmember(entry.raw_name)
-                f = tf.extractfile(m)
-                if f is None:
-                    raise ArchiveError(f'Cannot read TAR entry: {entry.raw_name!r}')
-                with f:
-                    data = read_stream_bounded(f, cap, cancel=cancel, label=entry.path)
+            with self.path.open('rb') as raw_f:
+                if tx._identity(os.fstat(raw_f.fileno())) != self.snapshot.identity:
+                    self._cache.invalidate(self.path)
+                    raise tx.ExternalChange('Archive file changed on disk since it was opened.')
+                with tarfile.open(fileobj=raw_f, mode=self._rmode) as tf:
+                    m = tf.getmember(entry.raw_name)
+                    f = tf.extractfile(m)
+                    if f is None:
+                        raise ArchiveError(f'Cannot read TAR entry: {entry.raw_name!r}')
+                    with f:
+                        data = read_stream_bounded(f, cap, cancel=cancel, label=entry.path)
             if entry.size >= 0 and len(data) != entry.size:
                 raise ArchiveError(
                     f'TAR entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
                 )
-        except ArchiveError:
+        except (ArchiveError, tx.ExternalChange):
             raise
         except (tarfile.TarError, KeyError, OSError, EOFError, ValueError) as exc:
             raise ArchiveError(f'Failed to read TAR entry {entry.path!r}: {exc}') from exc
-        self._cache.put(self.snapshot, entry.path, data)
+        self._verify_revision_or_invalidate()
+        self._cache_put(entry.path, data)
         return data
 
     def iter_entries_bytes(
@@ -463,6 +502,8 @@ class TarArchiveHandle(ArchiveHandle):
         cancel: Callable[[], bool] | None = None,
         progress: Callable[[int, int, str], None] | None = None,
     ) -> Iterator[tuple[ArchiveEntry, bytes]]:
+        check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry_cap = (
             self.limits.max_entry_bytes
             if max_entry_bytes is None
@@ -477,40 +518,45 @@ class TarArchiveHandle(ArchiveHandle):
         total_read = 0
         done = 0
         try:
-            with tarfile.open(self.path, self._rmode) as tf:
-                while True:
-                    check_cancel(cancel)
-                    m = tf.next()
-                    if m is None:
-                        break
-                    if not m.isfile():
-                        continue
-                    try:
-                        safe_path = validate_entry_path(
-                            m.name, limits=self.limits, allow_leading_dot_slash=True
-                        )
-                    except ArchiveSecurityError as exc:
-                        raise ArchiveSecurityError(f'Unsafe TAR path refused: {m.name} ({exc})') from exc
-                    entry = self._by_path.get(safe_path)
-                    if entry is None:
-                        continue
-                    f = tf.extractfile(m)
-                    if f is None:
-                        raise ArchiveError(f'Cannot read TAR entry: {m.name!r}')
-                    with f:
-                        data = read_stream_bounded(f, entry_cap, cancel=cancel, label=entry.path)
-                    if entry.size >= 0 and len(data) != entry.size:
-                        raise ArchiveError(
-                            f'TAR entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
-                        )
-                    total_read += len(data)
-                    if total_read > total_cap:
-                        raise ArchiveLimitError('TAR archive exceeds total uncompressed size limit.')
-                    done += 1
-                    if progress is not None:
-                        progress(done, len(files), entry.path)
-                    yield entry, data
-        except ArchiveError:
+            with self.path.open('rb') as raw_f:
+                if tx._identity(os.fstat(raw_f.fileno())) != self.snapshot.identity:
+                    self._cache.invalidate(self.path)
+                    raise tx.ExternalChange('Archive file changed on disk since it was opened.')
+                with tarfile.open(fileobj=raw_f, mode=self._rmode) as tf:
+                    while True:
+                        check_cancel(cancel)
+                        m = tf.next()
+                        if m is None:
+                            break
+                        if not m.isfile():
+                            continue
+                        try:
+                            safe_path = validate_entry_path(
+                                m.name, limits=self.limits, allow_leading_dot_slash=True
+                            )
+                        except ArchiveSecurityError as exc:
+                            raise ArchiveSecurityError(f'Unsafe TAR path refused: {m.name} ({exc})') from exc
+                        entry = self._by_path.get(safe_path)
+                        if entry is None:
+                            continue
+                        f = tf.extractfile(m)
+                        if f is None:
+                            raise ArchiveError(f'Cannot read TAR entry: {m.name!r}')
+                        with f:
+                            data = read_stream_bounded(f, entry_cap, cancel=cancel, label=entry.path)
+                        if entry.size >= 0 and len(data) != entry.size:
+                            raise ArchiveError(
+                                f'TAR entry size mismatch for {entry.path!r}: declared {entry.size}, read {len(data)}.'
+                            )
+                        total_read += len(data)
+                        if total_read > total_cap:
+                            raise ArchiveLimitError('TAR archive exceeds total uncompressed size limit.')
+                        self._verify_revision_or_invalidate()
+                        done += 1
+                        if progress is not None:
+                            progress(done, len(files), entry.path)
+                        yield entry, data
+        except (ArchiveError, tx.ExternalChange):
             raise
         except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
             raise ArchiveError(f'Failed reading TAR archive: {exc}') from exc
@@ -755,12 +801,101 @@ def _kill_proc(proc: subprocess.Popen) -> None:
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=2)
+                proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait(timeout=2)
+                proc.wait(timeout=2.0)
     except Exception:
         pass
+
+
+_MAX_STDERR_CAPTURE_BYTES = 64 * 1024
+
+
+class _BoundedStderrCollector:
+    """Drain subprocess stderr concurrently in a daemon thread with bounded retention."""
+
+    def __init__(self, pipe, max_bytes: int = _MAX_STDERR_CAPTURE_BYTES):
+        self._pipe = pipe
+        self._max_bytes = max_bytes
+        self._buf = bytearray()
+        self.truncated = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        if pipe is not None:
+            self._thread.start()
+
+    def _run(self) -> None:
+        pipe = self._pipe
+        if pipe is None:
+            return
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                if len(self._buf) < self._max_bytes:
+                    keep = self._max_bytes - len(self._buf)
+                    self._buf.extend(chunk[:keep])
+                    if len(chunk) > keep:
+                        self.truncated = True
+                else:
+                    self.truncated = True
+        except Exception:
+            pass
+
+    def finish(self, timeout: float = 1.0) -> str:
+        if self._pipe is not None:
+            self._thread.join(timeout=timeout)
+        txt = bytes(self._buf).decode('utf-8', errors='replace')
+        if self.truncated:
+            txt += ' [stderr truncated]'
+        return txt
+
+
+class _SubprocessWatchdog:
+    """Enforce wall-clock deadline and cancellation independently of blocked pipe reads."""
+
+    def __init__(
+        self,
+        proc: subprocess.Popen,
+        timeout_s: float,
+        cancel: Callable[[], bool] | None,
+    ):
+        self._proc = proc
+        self._deadline = time.monotonic() + max(0.0, float(timeout_s))
+        self._cancel = cancel
+        self._stop = threading.Event()
+        self.reason: str | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            if self._cancel is not None:
+                try:
+                    if self._cancel():
+                        self.reason = 'cancelled'
+                        _kill_proc(self._proc)
+                        return
+                except Exception:
+                    self.reason = 'cancelled'
+                    _kill_proc(self._proc)
+                    return
+            if time.monotonic() >= self._deadline:
+                self.reason = 'timeout'
+                _kill_proc(self._proc)
+                return
+            self._stop.wait(0.015)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+
+    def raise_if_triggered(self, timeout_s: float) -> None:
+        if self.reason == 'cancelled':
+            raise ArchiveCancelledError('Archive operation cancelled.')
+        if self.reason == 'timeout':
+            raise ArchiveLimitError(f'Archive read timed out after {timeout_s:.2f}s.')
 
 
 def _read_framed_stream(
@@ -943,6 +1078,17 @@ class LibArchiveHandle(ArchiveHandle):
 
         for e in self._entries:
             self._by_path[e.path] = e
+        self._verify_revision_or_invalidate()
+
+    def _validate_stream_dir(self, raw_name: str) -> None:
+        if raw_name in ('.', './'):
+            return
+        safe_path = validate_entry_path(raw_name, limits=self.limits, allow_leading_dot_slash=True)
+        entry = self._by_path.get(safe_path)
+        if entry is None:
+            raise ArchiveError(f'Backend emitted unexpected directory entry: {raw_name!r}')
+        if not entry.is_dir:
+            raise ArchiveError(f'Backend entry type mismatch for {raw_name!r}: expected file, got dir.')
 
     def _stream_entries(
         self,
@@ -954,10 +1100,15 @@ class LibArchiveHandle(ArchiveHandle):
         progress: Callable[[int, int, str], None] | None,
         stop_early_when_found: bool,
     ) -> Iterator[tuple[ArchiveEntry, bytes]]:
-        files = [e for e in self._entries if not e.is_dir]
-        total_files = len(files)
+        check_cancel(cancel)
+        self._verify_revision_or_invalidate()
+        expected_files = [e for e in self._entries if not e.is_dir]
+        total_files = len(expected_files)
+        expected_pos = 0
+        seen_files: set[str] = set()
         found = 0
         total_read = 0
+        timeout_s = float(self.limits.max_subprocess_timeout_s)
 
         if self._backend == 'libarchive.ctypes':
             wanted_raw = None
@@ -975,6 +1126,9 @@ class LibArchiveHandle(ArchiveHandle):
                 stderr=subprocess.PIPE,
                 creationflags=self._cflags(),
             )
+            stderr_col = _BoundedStderrCollector(proc.stderr)
+            watchdog = _SubprocessWatchdog(proc, timeout_s, cancel)
+            early_stopped = False
             try:
                 assert proc.stdout is not None
                 for meta, data in _read_framed_stream(
@@ -984,40 +1138,111 @@ class LibArchiveHandle(ArchiveHandle):
                     max_total_bytes=max_total_bytes,
                     cancel=cancel,
                 ):
-                    if meta.get('type') != 'file':
+                    watchdog.raise_if_triggered(timeout_s)
+                    check_cancel(cancel)
+                    mtype = str(meta.get('type') or '')
+                    raw_name = str(meta.get('name') or '')
+                    if mtype == 'dir':
+                        self._validate_stream_dir(raw_name)
                         continue
-                    safe_path = validate_entry_path(
-                        str(meta.get('name') or ''), limits=self.limits, allow_leading_dot_slash=True
-                    )
+                    if mtype != 'file':
+                        raise ArchiveSecurityError(f'Backend emitted unsupported entry type ({mtype}): {raw_name!r}')
+                    safe_path = validate_entry_path(raw_name, limits=self.limits, allow_leading_dot_slash=True)
                     entry = self._by_path.get(safe_path)
                     if entry is None:
-                        continue
+                        raise ArchiveError(f'Backend emitted unexpected archive entry: {raw_name!r}')
+                    if entry.is_dir:
+                        raise ArchiveError(f'Backend entry type mismatch for {raw_name!r}: expected dir, got file.')
+                    if safe_path in seen_files:
+                        raise ArchiveError(f'Backend emitted duplicate archive entry: {raw_name!r}')
+                    seen_files.add(safe_path)
+                    if wanted_paths is None:
+                        if expected_pos >= total_files or expected_files[expected_pos].path != entry.path:
+                            exp_name = expected_files[expected_pos].path if expected_pos < total_files else '<EOF>'
+                            raise ArchiveError(
+                                f'Backend entry order mismatch: expected {exp_name!r}, got {entry.path!r}.'
+                            )
+                        expected_pos += 1
+                    elif entry.path not in wanted_paths:
+                        raise ArchiveError(f'Backend emitted unrequested entry: {entry.path!r}')
+                    if entry.size >= 0 and len(data) != entry.size:
+                        raise ArchiveError(
+                            f'Backend payload length mismatch for {entry.path!r}: '
+                            f'indexed {entry.size} bytes, received {len(data)} bytes.'
+                        )
+                    self._verify_revision_or_invalidate()
                     found += 1
                     total_read += len(data)
+                    if total_read > max_total_bytes:
+                        raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
                     if progress is not None:
                         progress(found, total_files if wanted_paths is None else len(wanted_paths), entry.path)
                     yield entry, data
                     if stop_early_when_found and wanted_paths is not None and found >= len(wanted_paths):
-                        _kill_proc(proc)
-                        return
-                stderr_b = proc.stderr.read() if proc.stderr is not None else b''
-                rc = proc.wait(timeout=self.limits.max_subprocess_timeout_s)
+                        early_stopped = True
+                        break
+                watchdog.raise_if_triggered(timeout_s)
+                if early_stopped:
+                    watchdog.stop()
+                    _kill_proc(proc)
+                    return
+                remaining = max(0.05, watchdog._deadline - time.monotonic())
+                try:
+                    rc = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired as exc:
+                    _kill_proc(proc)
+                    raise ArchiveLimitError(f'Archive read timed out after {timeout_s:.2f}s.') from exc
+                watchdog.stop()
+                watchdog.raise_if_triggered(timeout_s)
+                stderr_txt = stderr_col.finish()
                 if rc != 0:
                     raise _classify_libarchive_error(
-                        stderr_b.decode('utf-8', errors='replace'),
+                        stderr_txt,
                         f'Failed to read {self.container_kind.upper()} archive',
                         returncode=rc,
                     )
-            finally:
+                if wanted_paths is None and expected_pos != total_files:
+                    raise ArchiveError(
+                        f'Backend stream ended early: expected {total_files} file(s), received {expected_pos}.'
+                    )
+                if wanted_paths is not None and found < len(wanted_paths):
+                    raise ArchiveError(
+                        f'Backend stream omitted requested entries: expected {len(wanted_paths)}, received {found}.'
+                    )
+            except (ArchiveError, tx.ExternalChange):
+                watchdog.stop()
                 _kill_proc(proc)
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if proc.stderr is not None:
-                    proc.stderr.close()
+                watchdog.raise_if_triggered(timeout_s)
+                raise
+            except (OSError, EOFError, ValueError, json.JSONDecodeError) as exc:
+                watchdog.stop()
+                _kill_proc(proc)
+                watchdog.raise_if_triggered(timeout_s)
+                stderr_txt = stderr_col.finish()
+                if stderr_txt.strip():
+                    raise _classify_libarchive_error(
+                        stderr_txt,
+                        f'Failed to read {self.container_kind.upper()} archive',
+                    ) from exc
+                raise ArchiveError(f'Corrupt {self.container_kind.upper()} worker stream: {exc}') from exc
+            finally:
+                watchdog.stop()
+                _kill_proc(proc)
+                stderr_col.finish(timeout=0.5)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
             return
 
         # Verified bsdtar mode: stream single-pass PAX archive to stdout via stdin '@-'
         raw_in = self.path.open('rb')
+        if tx._identity(os.fstat(raw_in.fileno())) != self.snapshot.identity:
+            raw_in.close()
+            self._cache.invalidate(self.path)
+            raise tx.ExternalChange('Archive file changed on disk since it was opened.')
         proc = subprocess.Popen(
             [self._exe, '-cf', '-', '--format=pax', '@-'],
             stdin=raw_in,
@@ -1025,46 +1250,84 @@ class LibArchiveHandle(ArchiveHandle):
             stderr=subprocess.PIPE,
             creationflags=self._cflags(),
         )
+        stderr_col = _BoundedStderrCollector(proc.stderr)
+        watchdog = _SubprocessWatchdog(proc, timeout_s, cancel)
         early_stopped = False
         try:
             assert proc.stdout is not None
             with tarfile.open(fileobj=proc.stdout, mode='r|') as tf:
                 for m in tf:
+                    watchdog.raise_if_triggered(timeout_s)
                     check_cancel(cancel)
                     if m.issym() or m.islnk():
                         raise ArchiveSecurityError(f'Archive link entry refused: {m.name!r}')
                     if m.ischr() or m.isblk() or m.isfifo() or m.isdev():
                         raise ArchiveSecurityError(f'Archive special entry refused: {m.name!r}')
-                    if not m.isfile():
+                    if m.isdir():
+                        self._validate_stream_dir(m.name)
                         continue
+                    if not m.isfile():
+                        raise ArchiveSecurityError(f'Unsupported archive entry type refused: {m.name!r}')
                     try:
                         safe_path = validate_entry_path(
                             m.name, limits=self.limits, allow_leading_dot_slash=True
                         )
                     except ArchiveSecurityError as exc:
                         raise ArchiveSecurityError(f'Unsafe archive path refused: {m.name} ({exc})') from exc
+                    entry = self._by_path.get(safe_path)
+                    if entry is None:
+                        raise ArchiveError(f'Backend emitted unexpected archive entry: {m.name!r}')
+                    if entry.is_dir:
+                        raise ArchiveError(f'Backend entry type mismatch for {m.name!r}: expected dir, got file.')
+                    if safe_path in seen_files:
+                        raise ArchiveError(f'Backend emitted duplicate archive entry: {m.name!r}')
+                    seen_files.add(safe_path)
+                    if wanted_paths is None:
+                        if expected_pos >= total_files or expected_files[expected_pos].path != entry.path:
+                            exp_name = expected_files[expected_pos].path if expected_pos < total_files else '<EOF>'
+                            raise ArchiveError(
+                                f'Backend entry order mismatch: expected {exp_name!r}, got {entry.path!r}.'
+                            )
+                        expected_pos += 1
                     if wanted_paths is not None and safe_path not in wanted_paths:
-                        # Drain skipped regular entry bytes so solid archives enforce cumulative limits.
+                        # Drain skipped regular entry bytes so solid archives enforce cumulative limits
+                        # AND verify skipped payload matches the indexed length.
                         f_skip = tf.extractfile(m)
+                        skipped_bytes = 0
                         if f_skip is not None:
                             with f_skip:
                                 while True:
+                                    watchdog.raise_if_triggered(timeout_s)
                                     check_cancel(cancel)
                                     chunk = f_skip.read(65536)
                                     if not chunk:
                                         break
+                                    skipped_bytes += len(chunk)
                                     total_read += len(chunk)
+                                    if skipped_bytes > max_entry_bytes:
+                                        raise ArchiveLimitError(
+                                            f'Archive entry {entry.path!r} exceeds safe size limit.'
+                                        )
                                     if total_read > max_total_bytes:
                                         raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
-                        continue
-                    entry = self._by_path.get(safe_path)
-                    if entry is None:
+                        if entry.size >= 0 and skipped_bytes != entry.size:
+                            raise ArchiveError(
+                                f'Backend payload length mismatch for skipped entry {entry.path!r}: '
+                                f'indexed {entry.size} bytes, received {skipped_bytes} bytes.'
+                            )
                         continue
                     f = tf.extractfile(m)
                     if f is None:
                         raise ArchiveError(f'Cannot read archive entry: {m.name!r}')
                     with f:
                         data = read_stream_bounded(f, max_entry_bytes, cancel=cancel, label=entry.path)
+                    watchdog.raise_if_triggered(timeout_s)
+                    if entry.size >= 0 and len(data) != entry.size:
+                        raise ArchiveError(
+                            f'Backend payload length mismatch for {entry.path!r}: '
+                            f'indexed {entry.size} bytes, received {len(data)} bytes.'
+                        )
+                    self._verify_revision_or_invalidate()
                     total_read += len(data)
                     if total_read > max_total_bytes:
                         raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
@@ -1075,34 +1338,51 @@ class LibArchiveHandle(ArchiveHandle):
                     if stop_early_when_found and wanted_paths is not None and found >= len(wanted_paths):
                         early_stopped = True
                         break
+            watchdog.raise_if_triggered(timeout_s)
             if early_stopped:
+                watchdog.stop()
                 _kill_proc(proc)
                 return
-            stderr_b = proc.stderr.read() if proc.stderr is not None else b''
-            rc = proc.wait(timeout=self.limits.max_subprocess_timeout_s)
+            remaining = max(0.05, watchdog._deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired as exc:
+                _kill_proc(proc)
+                raise ArchiveLimitError(f'Archive read timed out after {timeout_s:.2f}s.') from exc
+            watchdog.stop()
+            watchdog.raise_if_triggered(timeout_s)
+            stderr_txt = stderr_col.finish()
             if rc != 0:
                 raise _classify_libarchive_error(
-                    stderr_b.decode('utf-8', errors='replace'),
+                    stderr_txt,
                     f'Failed to read {self.container_kind.upper()} archive',
                     returncode=rc,
                 )
-        except ArchiveError:
+            if wanted_paths is None and expected_pos != total_files:
+                raise ArchiveError(
+                    f'Backend stream ended early: expected {total_files} file(s), received {expected_pos}.'
+                )
+            if wanted_paths is not None and found < len(wanted_paths):
+                raise ArchiveError(
+                    f'Backend stream omitted requested entries: expected {len(wanted_paths)}, received {found}.'
+                )
+        except (ArchiveError, tx.ExternalChange):
+            watchdog.stop()
             _kill_proc(proc)
+            watchdog.raise_if_triggered(timeout_s)
             raise
         except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
-            stderr_b = b''
-            try:
-                if proc.stderr is not None:
-                    stderr_b = proc.stderr.read()
-            except Exception:
-                pass
+            watchdog.stop()
             _kill_proc(proc)
-            stderr_txt = stderr_b.decode('utf-8', errors='replace')
+            watchdog.raise_if_triggered(timeout_s)
+            stderr_txt = stderr_col.finish()
             if stderr_txt.strip():
                 raise _classify_libarchive_error(stderr_txt, f'Failed to read {self.container_kind.upper()} archive') from exc
             raise ArchiveError(f'Corrupt {self.container_kind.upper()} stream: {exc}') from exc
         finally:
+            watchdog.stop()
             _kill_proc(proc)
+            stderr_col.finish(timeout=0.5)
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:
@@ -1121,31 +1401,46 @@ class LibArchiveHandle(ArchiveHandle):
         max_entry_bytes: int | None = None,
         cancel: Callable[[], bool] | None = None,
     ) -> dict[str, bytes]:
+        check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry_cap = (
             self.limits.max_entry_bytes
             if max_entry_bytes is None
             else min(max_entry_bytes, self.limits.max_entry_bytes)
         )
+        total_cap = self.limits.max_total_uncompressed
+        total_read = 0
         out: dict[str, bytes] = {}
         missing: set[str] = set()
         for p in entry_paths:
+            check_cancel(cancel)
             entry = self.get_entry(p)
-            cached = self._cache.get(self.snapshot, entry.path)
+            cached = self._cache_get(entry.path)
             if cached is not None:
+                if len(cached) > entry_cap:
+                    raise ArchiveLimitError(
+                        f'Archive entry {entry.path!r} exceeds safe size limit ({entry_cap} bytes).'
+                    )
+                total_read += len(cached)
+                if total_read > total_cap:
+                    raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
                 out[p] = cached
                 out[entry.path] = cached
             else:
                 missing.add(entry.path)
         if missing:
+            rem_total = max(0, total_cap - total_read)
             for entry, data in self._stream_entries(
                 wanted_paths=missing,
                 max_entry_bytes=entry_cap,
-                max_total_bytes=self.limits.max_total_uncompressed,
+                max_total_bytes=rem_total,
                 cancel=cancel,
                 progress=None,
                 stop_early_when_found=True,
             ):
-                self._cache.put(self.snapshot, entry.path, data)
+                check_cancel(cancel)
+                self._verify_revision_or_invalidate()
+                self._cache_put(entry.path, data)
                 out[entry.path] = data
                 out[entry.raw_name] = data
         return out
@@ -1158,11 +1453,12 @@ class LibArchiveHandle(ArchiveHandle):
         cancel: Callable[[], bool] | None = None,
     ) -> bytes:
         check_cancel(cancel)
+        self._verify_revision_or_invalidate()
         entry = self.get_entry(entry_path)
         if entry.is_dir:
             raise ArchiveError(f'Cannot read directory entry as file: {entry.path!r}')
         cap = self.limits.max_entry_bytes if max_bytes is None else min(max_bytes, self.limits.max_entry_bytes)
-        cached = self._cache.get(self.snapshot, entry.path)
+        cached = self._cache_get(entry.path)
         if cached is not None:
             if len(cached) > cap:
                 raise ArchiveLimitError(f'Archive entry {entry.path!r} exceeds safe size limit ({cap} bytes).')

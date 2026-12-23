@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import os
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -12,7 +13,7 @@ from typing import Callable, Iterator
 
 import persistence as tx
 
-from .policy import ArchiveLimits, DEFAULT_LIMITS
+from .policy import ArchiveLimits, ArchiveLimitError, DEFAULT_LIMITS, check_cancel
 
 
 @dataclass(frozen=True)
@@ -49,8 +50,12 @@ class ArchiveDiagnostic:
     message: str
 
 
+def _cache_path_key(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
+
+
 class RevisionBoundedCache:
-    """Thread-safe LRU byte cache keyed by (canonical_path, snapshot_digest, entry_path).
+    """Thread-safe LRU byte cache keyed by (normalized_path, snapshot_digest, entry_path).
 
     Automatically isolates cached resources per file revision so stale data can never
     be returned after an on-disk modification or replacement.
@@ -67,8 +72,16 @@ class RevisionBoundedCache:
         self._entries: collections.OrderedDict[tuple[str, bytes, str], bytes] = collections.OrderedDict()
         self._total_bytes = 0
 
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
     def get(self, snapshot: tx.Snapshot, entry_path: str) -> bytes | None:
-        key = (str(snapshot.path), snapshot.digest, entry_path)
+        key = (_cache_path_key(snapshot.path), snapshot.digest, entry_path)
         with self._lock:
             data = self._entries.get(key)
             if data is None:
@@ -80,7 +93,7 @@ class RevisionBoundedCache:
         size = len(data)
         if self._max_entries <= 0 or self._max_bytes <= 0 or size > self._max_bytes:
             return
-        key = (str(snapshot.path), snapshot.digest, entry_path)
+        key = (_cache_path_key(snapshot.path), snapshot.digest, entry_path)
         with self._lock:
             old = self._entries.pop(key, None)
             if old is not None:
@@ -94,7 +107,7 @@ class RevisionBoundedCache:
             self._total_bytes += size
 
     def invalidate(self, path: Path | str) -> int:
-        target = str(Path(path).absolute())
+        target = _cache_path_key(path)
         with self._lock:
             stale = [k for k in self._entries if k[0] == target]
             for k in stale:
@@ -136,15 +149,54 @@ class ArchiveHandle(ABC):
         self.container_kind = container_kind
         self.capabilities = capabilities
         self.limits = limits
-        self._cache = cache if cache is not None else DEFAULT_CACHE
+        if limits.max_cache_entries <= 0 or limits.max_cache_bytes <= 0:
+            # Explicit cache opt-out: never read or populate any cache.
+            self._cache_enabled = False
+            self._cache = cache if cache is not None else DEFAULT_CACHE
+        elif cache is not None:
+            self._cache_enabled = True
+            self._cache = cache
+        elif (
+            limits.max_cache_entries < DEFAULT_CACHE.max_entries
+            or limits.max_cache_bytes < DEFAULT_CACHE.max_bytes
+        ):
+            # Stricter caller limits must not bypass enforcement via the global cache.
+            self._cache_enabled = True
+            self._cache = RevisionBoundedCache(limits.max_cache_entries, limits.max_cache_bytes)
+        else:
+            self._cache_enabled = True
+            self._cache = DEFAULT_CACHE
         self._diagnostics: list[ArchiveDiagnostic] = []
         self._entries: tuple[ArchiveEntry, ...] = ()
         self._by_path: dict[str, ArchiveEntry] = {}
         self.comment: bytes = b''
         self.entry_comments: dict[str, bytes] = {}
 
+    def _verify_revision_or_invalidate(self) -> None:
+        """Verify the backing file still matches this handle's snapshot; invalidate cache on mismatch."""
+        try:
+            self.snapshot.verify()
+        except tx.ExternalChange:
+            self._cache.invalidate(self.path)
+            raise
+        except OSError as exc:
+            self._cache.invalidate(self.path)
+            raise tx.ExternalChange(f'Archive file no longer matches loaded revision: {exc}') from exc
+
+    def _cache_get(self, entry_path: str) -> bytes | None:
+        if not self._cache_enabled:
+            return None
+        return self._cache.get(self.snapshot, entry_path)
+
+    def _cache_put(self, entry_path: str, data: bytes) -> None:
+        if not self._cache_enabled:
+            return
+        if len(data) > self.limits.max_cache_bytes:
+            return
+        self._cache.put(self.snapshot, entry_path, data)
+
     def verify_unchanged(self) -> None:
-        self.snapshot.verify()
+        self._verify_revision_or_invalidate()
 
     def entries(self) -> tuple[ArchiveEntry, ...]:
         return self._entries
@@ -179,9 +231,24 @@ class ArchiveHandle(ABC):
         cancel: Callable[[], bool] | None = None,
     ) -> dict[str, bytes]:
         """Read multiple entries efficiently (single-pass on sequential/solid archives)."""
+        check_cancel(cancel)
+        self._verify_revision_or_invalidate()
+        entry_cap = (
+            self.limits.max_entry_bytes
+            if max_entry_bytes is None
+            else min(max_entry_bytes, self.limits.max_entry_bytes)
+        )
+        total_read = 0
         out: dict[str, bytes] = {}
         for p in entry_paths:
-            out[p] = self.read_bytes(p, max_bytes=max_entry_bytes, cancel=cancel)
+            check_cancel(cancel)
+            data = self.read_bytes(p, max_bytes=entry_cap, cancel=cancel)
+            if len(data) > entry_cap:
+                raise ArchiveLimitError(f'Archive entry {p!r} exceeds safe size limit ({entry_cap} bytes).')
+            total_read += len(data)
+            if total_read > self.limits.max_total_uncompressed:
+                raise ArchiveLimitError('Archive exceeds total uncompressed size limit.')
+            out[p] = data
         return out
 
     def entry_digest(

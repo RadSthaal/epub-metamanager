@@ -37,6 +37,7 @@ import persistence as tx
 from .backends import open_archive
 from .policy import (
     ArchiveError,
+    ArchiveLimitError,
     ArchiveLimits,
     ArchiveUnsupportedError,
     DEFAULT_LIMITS,
@@ -231,6 +232,59 @@ def _publish_no_replace(tmp_path: Path, dst_path: Path) -> None:
             pass
 
 
+class _BoundedTempWriter:
+    """Binary file wrapper enforcing actual physical temporary output size (including headers/padding)."""
+
+    def __init__(self, path: Path, max_bytes: int):
+        self._max_bytes = max(0, int(max_bytes))
+        self._fh = path.open('wb')
+        self._peak = 0
+
+    def _check_pos(self, end_pos: int) -> None:
+        if end_pos > self._peak:
+            self._peak = end_pos
+        if self._peak > self._max_bytes:
+            raise ArchiveLimitError(
+                f'Temporary archive exceeded max_temp_bytes limit ({self._max_bytes} bytes).'
+            )
+
+    def write(self, data) -> int:
+        pos = self._fh.tell()
+        n = len(data)
+        self._check_pos(pos + n)
+        written = self._fh.write(data)
+        self._check_pos(self._fh.tell())
+        return written
+
+    def tell(self) -> int:
+        return self._fh.tell()
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._fh.seek(offset, whence)
+
+    def flush(self) -> None:
+        self._fh.flush()
+        self._check_pos(self._fh.tell())
+
+    def readable(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def __enter__(self) -> _BoundedTempWriter:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
 def _validate_target_format(target_format: str) -> str:
     tgt = str(target_format or '').lower().lstrip('.')
     if tgt == 'cbr':
@@ -343,14 +397,42 @@ def convert_archive(
         with tx.sibling(dst, 'convert', suffix=f'.{tgt}') as tmp:
             file_iter = iter(handle.iter_entries_bytes(cancel=cancel, progress=progress))
             if tgt == 'cbz':
-                with zipfile.ZipFile(tmp, 'w') as zout:
-                    for entry in all_entries:
-                        check_cancel(cancel)
-                        if entry.is_dir:
-                            dir_name = _normalize_dir_name(entry.path)
-                            zi = zipfile.ZipInfo(dir_name, (2020, 1, 1, 0, 0, 0))
-                            zi.compress_type = zipfile.ZIP_STORED
-                            zi.external_attr = (0o40755 << 16) | 0x10
+                with _BoundedTempWriter(tmp, limits.max_temp_bytes) as bounded_out:
+                    with zipfile.ZipFile(bounded_out, 'w') as zout:
+                        for entry in all_entries:
+                            check_cancel(cancel)
+                            if entry.is_dir:
+                                dir_name = _normalize_dir_name(entry.path)
+                                zi = zipfile.ZipInfo(dir_name, (2020, 1, 1, 0, 0, 0))
+                                zi.compress_type = zipfile.ZIP_STORED
+                                zi.external_attr = (0o40755 << 16) | 0x10
+                                if entry.mtime is not None:
+                                    try:
+                                        lt = time.localtime(entry.mtime)
+                                        if 1980 <= lt.tm_year <= 2107:
+                                            zi.date_time = (
+                                                lt.tm_year, lt.tm_mon, lt.tm_mday,
+                                                lt.tm_hour, lt.tm_min, lt.tm_sec,
+                                            )
+                                    except (OSError, OverflowError, ValueError):
+                                        pass
+                                zout.writestr(zi, b'', compress_type=zipfile.ZIP_STORED)
+                                manifest.append(('dir', dir_name, 0, ''))
+                                continue
+                            f_entry, data = next(file_iter)
+                            if f_entry.path != entry.path:
+                                raise ArchiveError(
+                                    f'Archive stream order mismatch: expected {entry.path!r}, got {f_entry.path!r}'
+                                )
+                            if entry.size >= 0 and len(data) != entry.size:
+                                raise ArchiveError(
+                                    f'Archive entry length mismatch for {entry.path!r}: '
+                                    f'indexed {entry.size}, received {len(data)}.'
+                                )
+                            ext = Path(entry.path).suffix.lower()
+                            ctype = zipfile.ZIP_STORED if ext in _COMPRESSED_IMG_EXTS else zipfile.ZIP_DEFLATED
+                            zi = zipfile.ZipInfo(entry.path, (2020, 1, 1, 0, 0, 0))
+                            zi.compress_type = ctype
                             if entry.mtime is not None:
                                 try:
                                     lt = time.localtime(entry.mtime)
@@ -361,74 +443,63 @@ def convert_archive(
                                         )
                                 except (OSError, OverflowError, ValueError):
                                     pass
-                            zout.writestr(zi, b'', compress_type=zipfile.ZIP_STORED)
-                            manifest.append(('dir', dir_name, 0, ''))
-                            continue
-                        f_entry, data = next(file_iter)
-                        if f_entry.path != entry.path:
-                            raise ArchiveError(
-                                f'Archive stream order mismatch: expected {entry.path!r}, got {f_entry.path!r}'
-                            )
-                        ext = Path(entry.path).suffix.lower()
-                        ctype = zipfile.ZIP_STORED if ext in _COMPRESSED_IMG_EXTS else zipfile.ZIP_DEFLATED
-                        zi = zipfile.ZipInfo(entry.path, (2020, 1, 1, 0, 0, 0))
-                        zi.compress_type = ctype
-                        if entry.mtime is not None:
-                            try:
-                                lt = time.localtime(entry.mtime)
-                                if 1980 <= lt.tm_year <= 2107:
-                                    zi.date_time = (
-                                        lt.tm_year, lt.tm_mon, lt.tm_mday,
-                                        lt.tm_hour, lt.tm_min, lt.tm_sec,
-                                    )
-                            except (OSError, OverflowError, ValueError):
-                                pass
-                        zout.writestr(zi, data, compress_type=ctype)
-                        digest = hashlib.sha256(data).hexdigest()
-                        manifest.append(('file', entry.path, len(data), digest))
-                        file_count += 1
-                        total_bytes += len(data)
+                            zout.writestr(zi, data, compress_type=ctype)
+                            digest = hashlib.sha256(data).hexdigest()
+                            manifest.append(('file', entry.path, len(data), digest))
+                            file_count += 1
+                            total_bytes += len(data)
             else:
-                with tarfile.open(tmp, 'w:', format=tarfile.PAX_FORMAT) as tout:
-                    for entry in all_entries:
-                        check_cancel(cancel)
-                        if entry.is_dir:
-                            dir_name = _normalize_dir_name(entry.path)
-                            ti = tarfile.TarInfo(name=dir_name)
-                            ti.type = tarfile.DIRTYPE
-                            ti.mode = 0o755
-                            ti.size = 0
+                with _BoundedTempWriter(tmp, limits.max_temp_bytes) as bounded_out:
+                    with tarfile.open(fileobj=bounded_out, mode='w:', format=tarfile.PAX_FORMAT) as tout:
+                        for entry in all_entries:
+                            check_cancel(cancel)
+                            if entry.is_dir:
+                                dir_name = _normalize_dir_name(entry.path)
+                                ti = tarfile.TarInfo(name=dir_name)
+                                ti.type = tarfile.DIRTYPE
+                                ti.mode = 0o755
+                                ti.size = 0
+                                if entry.mtime is not None:
+                                    try:
+                                        ti.mtime = int(entry.mtime)
+                                    except (OSError, OverflowError, ValueError):
+                                        ti.mtime = 0
+                                tout.addfile(ti)
+                                manifest.append(('dir', dir_name, 0, ''))
+                                continue
+                            f_entry, data = next(file_iter)
+                            if f_entry.path != entry.path:
+                                raise ArchiveError(
+                                    f'Archive stream order mismatch: expected {entry.path!r}, got {f_entry.path!r}'
+                                )
+                            if entry.size >= 0 and len(data) != entry.size:
+                                raise ArchiveError(
+                                    f'Archive entry length mismatch for {entry.path!r}: '
+                                    f'indexed {entry.size}, received {len(data)}.'
+                                )
+                            ti = tarfile.TarInfo(name=entry.path)
+                            ti.size = len(data)
+                            ti.mode = 0o644
                             if entry.mtime is not None:
                                 try:
                                     ti.mtime = int(entry.mtime)
                                 except (OSError, OverflowError, ValueError):
                                     ti.mtime = 0
-                            tout.addfile(ti)
-                            manifest.append(('dir', dir_name, 0, ''))
-                            continue
-                        f_entry, data = next(file_iter)
-                        if f_entry.path != entry.path:
-                            raise ArchiveError(
-                                f'Archive stream order mismatch: expected {entry.path!r}, got {f_entry.path!r}'
-                            )
-                        ti = tarfile.TarInfo(name=entry.path)
-                        ti.size = len(data)
-                        ti.mode = 0o644
-                        if entry.mtime is not None:
-                            try:
-                                ti.mtime = int(entry.mtime)
-                            except (OSError, OverflowError, ValueError):
-                                ti.mtime = 0
-                        tout.addfile(ti, io.BytesIO(data))
-                        digest = hashlib.sha256(data).hexdigest()
-                        manifest.append(('file', entry.path, len(data), digest))
-                        file_count += 1
-                        total_bytes += len(data)
+                            tout.addfile(ti, io.BytesIO(data))
+                            digest = hashlib.sha256(data).hexdigest()
+                            manifest.append(('file', entry.path, len(data), digest))
+                            file_count += 1
+                            total_bytes += len(data)
 
             # Drain iterator to verify no trailing unexpected entries exist and subprocess closes cleanly.
             extra = next(file_iter, None)
             if extra is not None:
                 raise ArchiveError(f'Archive stream contained unexpected trailing entry: {extra[0].path!r}')
+
+            if tmp.stat().st_size > limits.max_temp_bytes:
+                raise ArchiveLimitError(
+                    f'Temporary archive exceeded max_temp_bytes limit ({limits.max_temp_bytes} bytes).'
+                )
 
             tx._sync(tmp)
             check_cancel(cancel)
