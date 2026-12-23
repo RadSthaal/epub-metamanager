@@ -55,7 +55,7 @@ _ALLOWED_STEP_KEYS = frozenset({
 })
 _FORBIDDEN_PARAM_KEYS = frozenset({'cmd', 'command', 'shell', 'exec', 'eval', 'code', 'script', 'subprocess'})
 _BOOL_PARAM_KEYS = frozenset({
-    'approve_lossy', 'allow_webp', 'override_editorial', 'validate_native',
+    'approve_lossy', 'allow_webp', 'override_editorial', 'validate_native', 'reject_new_errors',
     'commit', 'case_sensitive', 'whole_word', 'regex',
     'protect_copyright', 'protect_attribution', 'protect_publisher', 'protect_legal',
     'keep_link_text', 'remove_hyperlinks', 'remove_standalone_urls',

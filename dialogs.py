@@ -1836,7 +1836,7 @@ def open_restore_backup(app, book=None):
 
 
 # ---- 9c. General-Purpose EPUB Content Cleanup Dialog
-def open_content_cleanup(app):
+def open_content_cleanup(app, initial_domain='', initial_phrase=''):
     if not app.books:
         messagebox.showinfo('Content Cleanup', 'Load one or more EPUB files first.', parent=app)
         return
@@ -1856,7 +1856,7 @@ def open_content_cleanup(app):
     profiles = app.settings.setdefault('content_cleanup_profiles', {})
     scope = tk.StringVar(value='selected' if len(app.tree.selection()) > 1 else 'current')
     preview_mode_var = tk.StringVar(value=init_mode)
-    dom_var = tk.StringVar()
+    dom_var = tk.StringVar(value=str(initial_domain or initial_phrase or '').strip())
     prof_var = tk.StringVar()
     opt_links = tk.BooleanVar(value=True)
     opt_text = tk.BooleanVar(value=True)

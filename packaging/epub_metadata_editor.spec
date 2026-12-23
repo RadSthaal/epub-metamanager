@@ -55,6 +55,7 @@ hiddenimports = [
     'epub_modernizer',
     'batch_profiles',
     'batch_profile_dialog',
+    'workspace_dialogs',
     'preview_widget',
     'native_validation',
     'archive_service',

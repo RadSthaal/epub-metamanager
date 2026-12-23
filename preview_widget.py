@@ -923,17 +923,52 @@ def open_document_preview(app, book_or_path, parent=None):
         except Exception as exc:
             search_status.config(text=f'Search error: {exc}')
 
-    def _find_selected():
+    def _selected_text() -> str:
         try:
-            sel_txt = text_pane.text.get('sel.first', 'sel.last').strip()
+            return text_pane.text.get('sel.first', 'sel.last').strip()
         except tk.TclError:
-            sel_txt = ''
+            return ''
+
+    def _find_selected():
+        sel_txt = _selected_text()
         if sel_txt:
             search_var.set(sel_txt)
             _run_search()
 
+    def _current_entry_path() -> str:
+        idx = state['idx']
+        if 0 <= idx < len(session.sections):
+            return str(session.sections[idx].resource_path or '')
+        return ''
+
+    def _send_to_find_replace():
+        sel_txt = _selected_text()
+        import workspace_dialogs
+        workspace_dialogs.open_content_editor_dialog(
+            app, session.path, initial_query=sel_txt, initial_tab='find_replace', parent=d,
+        )
+
+    def _send_to_remove():
+        sel_txt = _selected_text()
+        import workspace_dialogs
+        workspace_dialogs.open_content_editor_dialog(
+            app, session.path, initial_query=sel_txt, initial_tab='remove',
+            initial_entry=_current_entry_path(), parent=d,
+        )
+
+    def _send_to_cleanup():
+        sel_txt = _selected_text()
+        import dialogs
+        dialogs.open_content_cleanup(app, initial_domain=sel_txt, initial_phrase=sel_txt)
+
+    is_epub_preview = session.path.name.lower().endswith('.epub')
     ctx_menu = tk.Menu(text_pane.text, tearoff=0)
     ctx_menu.add_command(label='Find Matching Occurrences in Document', command=_find_selected)
+    if is_epub_preview:
+        ctx_menu.add_separator()
+        ctx_menu.add_command(label='Find & Replace Selected…', command=_send_to_find_replace)
+        ctx_menu.add_command(label='Propose Removal…', command=_send_to_remove)
+        ctx_menu.add_command(label='Cleanup Rule…', command=_send_to_cleanup)
     text_pane.text.bind(
         '<Button-3>',
         lambda ev: ctx_menu.tk_popup(ev.x_root, ev.y_root) if text_pane.text.tag_ranges('sel') else None,
@@ -951,6 +986,11 @@ def open_document_preview(app, book_or_path, parent=None):
     bt.pack(fill='x', padx=8, pady=(2, 4))
     ttk.Button(bt, text='◀ Previous', command=lambda: _render_index(state['idx'] - 1)).pack(side='left', padx=2)
     ttk.Button(bt, text='Next ▶', command=lambda: _render_index(state['idx'] + 1)).pack(side='left', padx=2)
+    if is_epub_preview:
+        ttk.Separator(bt, orient='vertical').pack(side='left', fill='y', padx=8)
+        ttk.Button(bt, text='Find & Replace Selected…', command=_send_to_find_replace).pack(side='left', padx=2)
+        ttk.Button(bt, text='Propose Removal…', command=_send_to_remove).pack(side='left', padx=2)
+        ttk.Button(bt, text='Cleanup Rule…', command=_send_to_cleanup).pack(side='left', padx=2)
     ttk.Button(bt, text='Close', command=d.destroy).pack(side='right', padx=2)
     status_lbl.pack(fill='x', padx=8, pady=(0, 6))
 
