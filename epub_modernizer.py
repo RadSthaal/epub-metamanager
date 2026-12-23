@@ -1,0 +1,252 @@
+"""GUI-independent conservative EPUB 2 -> EPUB 3 modernization evaluator and converter.
+
+Performs semantic migration (never merely changing @version):
+- Generates a valid EPUB 3 navigation document (nav.xhtml, properties="nav", <nav epub:type="toc">)
+  from toc.ncx (or spine headings if NCX absent) while keeping toc.ncx intact for EPUB 2 compatibility.
+- Upgrades package @version to "3.0" and ensures <meta property="dcterms:modified">.
+- Migrates EPUB 2 <meta name="cover" content="..."/> to manifest properties="cover-image".
+- Preserves all existing metadata, accessibility properties, and content document bytes.
+- Refuses DRM, already-EPUB-3, or malformed packages; commits atomically with verified backup.
+"""
+
+from __future__ import annotations
+
+import datetime
+import html
+import os
+import posixpath
+import sys
+import urllib.parse
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from lxml import etree
+
+import document_protection as dp
+import native_validation
+import persistence as tx
+
+OPF_NS = 'http://www.idpf.org/2007/opf'
+DC_NS = 'http://purl.org/dc/elements/1.1/'
+
+
+def _safe_xml_parser() -> etree.XMLParser:
+    return etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
+
+
+def _close_open_preview(path: Path) -> None:
+    dprev = sys.modules.get('document_preview')
+    if dprev is not None and hasattr(dprev, 'DEFAULT_PREVIEW_MANAGER'):
+        dprev.DEFAULT_PREVIEW_MANAGER.close_for_path(path)
+
+
+@dataclass(frozen=True)
+class ModernizationPlan:
+    path: Path
+    source_snapshot: tx.Snapshot
+    eligible: bool
+    reason: str
+    changes: tuple[str, ...] = ()
+    nav_entry: str = ''
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ModernizationResult:
+    path: Path
+    committed: bool
+    nav_entry: str = ''
+    backup_path: Path | None = None
+    warning: str = ''
+
+
+def _build_nav_xhtml(title: str, toc_items: list[tuple[str, str]]) -> bytes:
+    lis = '\n'.join(
+        f'      <li><a href="{html.escape(href, quote=True)}">{html.escape(label)}</a></li>'
+        for label, href in toc_items
+    )
+    doc = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">\n'
+        f'  <head><title>{html.escape(title)}</title></head>\n'
+        '  <body>\n'
+        '    <nav epub:type="toc" id="toc">\n'
+        f'      <h1>{html.escape(title)}</h1>\n'
+        '      <ol>\n'
+        f'{lis}\n'
+        '      </ol>\n'
+        '    </nav>\n'
+        '  </body>\n'
+        '</html>\n'
+    )
+    return doc.encode('utf-8')
+
+
+def evaluate_epub2_modernization(epub_path: Path | str) -> ModernizationPlan:
+    """Assess whether an EPUB 2 book can be conservatively modernized to EPUB 3."""
+    p = Path(epub_path).resolve()
+    prot = dp.analyze_protection(p)
+    snap = tx.Snapshot.read(p)
+    if prot.status in (dp.PROTECTION_DRM, dp.PROTECTION_UNKNOWN_ENCRYPTION, dp.PROTECTION_ENCRYPTED_ARCHIVE):
+        return ModernizationPlan(p, snap, False, prot.summary)
+    try:
+        with zipfile.ZipFile(p, 'r') as zf:
+            names = set(zf.namelist())
+            c_root = etree.fromstring(zf.read('META-INF/container.xml'), parser=_safe_xml_parser())
+            opf_path = posixpath.normpath(urllib.parse.unquote(str(c_root.xpath('//*[local-name()="rootfile"]/@full-path')[0]).strip()))
+            opf_dir = posixpath.dirname(opf_path)
+            opf = etree.fromstring(zf.read(opf_path), parser=_safe_xml_parser())
+            ver = (opf.get('version') or '').strip()
+            if ver.startswith('3'):
+                return ModernizationPlan(p, snap, False, f'Already EPUB {ver}.')
+            changes = [
+                f'Upgrade package version from {ver or "2.0"} to 3.0.',
+                'Add EPUB 3 nav.xhtml navigation document while retaining toc.ncx compatibility.',
+                'Add dcterms:modified timestamp metadata.',
+            ]
+            has_cover_meta = bool(opf.xpath('//*[local-name()="metadata"]/*[local-name()="meta" and @name="cover"]'))
+            if has_cover_meta:
+                changes.append('Add properties="cover-image" on existing cover manifest item.')
+            nav_name = posixpath.join(opf_dir, 'nav.xhtml') if opf_dir else 'nav.xhtml'
+            while nav_name in names:
+                nav_name = posixpath.join(opf_dir, 'epub3-nav.xhtml') if opf_dir else 'epub3-nav.xhtml'
+                if nav_name in names:
+                    return ModernizationPlan(p, snap, False, 'Navigation document filename conflict.')
+            return ModernizationPlan(
+                p, snap, True, 'Eligible for conservative EPUB 2 -> EPUB 3 modernization.',
+                changes=tuple(changes), nav_entry=nav_name,
+                warnings=('Existing XHTML content documents are preserved byte-for-byte; run EPUBCheck after modernization for full EPUB 3 conformance.',),
+            )
+    except Exception as exc:
+        return ModernizationPlan(p, snap, False, f'Unable to inspect EPUB: {exc}')
+
+
+def modernize_epub2_to_epub3(
+    plan: ModernizationPlan,
+    *,
+    backup: bool = True,
+    validate_native: bool = True,
+    cancel: Callable[[], bool] | None = None,
+) -> ModernizationResult:
+    """Apply conservative EPUB 2 -> EPUB 3 modernization atomically with verified backup."""
+    if not plan.eligible:
+        raise tx.IntegrityError(plan.reason)
+    _close_open_preview(plan.path)
+
+    with tx.directory_lock(plan.path.parent):
+        plan.source_snapshot.verify()
+        if cancel and cancel():
+            raise tx.IntegrityError('Cancelled before modernization.')
+
+        with tx.sibling(plan.path, 'modernize', '.epub') as tmp:
+            with zipfile.ZipFile(plan.path, 'r') as zin:
+                names = set(zin.namelist())
+                c_root = etree.fromstring(zin.read('META-INF/container.xml'), parser=_safe_xml_parser())
+                opf_path = posixpath.normpath(urllib.parse.unquote(str(c_root.xpath('//*[local-name()="rootfile"]/@full-path')[0]).strip()))
+                opf_dir = posixpath.dirname(opf_path)
+                opf = etree.fromstring(zin.read(opf_path), parser=_safe_xml_parser())
+                opf.set('version', '3.0')
+
+                meta = opf.xpath('./*[local-name()="metadata"]')[0]
+                manifest = opf.xpath('./*[local-name()="manifest"]')[0]
+                spine = opf.xpath('./*[local-name()="spine"]')[0]
+
+                # Title
+                t_els = meta.xpath('./*[local-name()="title"]')
+                book_title = (t_els[0].text or 'Table of Contents').strip() if t_els else 'Table of Contents'
+
+                # Ensure dcterms:modified
+                if not meta.xpath('./*[local-name()="meta" and @property="dcterms:modified"]'):
+                    m_el = etree.SubElement(meta, f'{{{OPF_NS}}}meta')
+                    m_el.set('property', 'dcterms:modified')
+                    m_el.text = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+                # Migrate cover meta -> properties="cover-image"
+                cov_meta = meta.xpath('./*[local-name()="meta" and @name="cover"]')
+                if cov_meta:
+                    cid = (cov_meta[0].get('content') or '').strip()
+                    if cid:
+                        for it in manifest.xpath(f'./*[local-name()="item" and @id={cid!r}]'):
+                            props = (it.get('properties') or '').split()
+                            if 'cover-image' not in props:
+                                props.append('cover-image')
+                                it.set('properties', ' '.join(props))
+
+                # Build TOC entries from NCX or spine
+                toc_items: list[tuple[str, str]] = []
+                ncx_id = (spine.get('toc') or '').strip()
+                ncx_href = ''
+                if ncx_id:
+                    found_ncx = manifest.xpath(f'./*[local-name()="item" and @id={ncx_id!r}]')
+                    if found_ncx:
+                        ncx_href = urllib.parse.unquote(found_ncx[0].get('href') or '')
+                ncx_full = posixpath.normpath(posixpath.join(opf_dir, ncx_href)) if (ncx_href and opf_dir) else ncx_href
+                if ncx_full and ncx_full in names:
+                    try:
+                        ncx_root = etree.fromstring(zin.read(ncx_full), parser=_safe_xml_parser())
+                        for np in ncx_root.xpath('//*[local-name()="navMap"]/*[local-name()="navPoint"]'):
+                            lab = ''.join(np.xpath('./*[local-name()="navLabel"]/*[local-name()="text"]/text()')).strip()
+                            src = ''.join(np.xpath('./*[local-name()="content"]/@src')).strip()
+                            if lab and src:
+                                toc_items.append((lab, src))
+                    except Exception:
+                        pass
+                if not toc_items:
+                    id_to_href = {
+                        (it.get('id') or '').strip(): (it.get('href') or '').strip()
+                        for it in manifest.xpath('./*[local-name()="item"]')
+                    }
+                    for i, ir in enumerate(spine.xpath('./*[local-name()="itemref"]'), 1):
+                        href = id_to_href.get((ir.get('idref') or '').strip(), '')
+                        if href:
+                            toc_items.append((f'Section {i}', href))
+
+                nav_rel = posixpath.relpath(plan.nav_entry, opf_dir or '.')
+                nav_bytes = _build_nav_xhtml(book_title, toc_items)
+                nav_id = 'epub3-nav'
+                existing_ids = {it.get('id') for it in manifest.xpath('./*[local-name()="item"]')}
+                while nav_id in existing_ids:
+                    nav_id += '-x'
+                nav_item = etree.SubElement(manifest, f'{{{OPF_NS}}}item')
+                nav_item.set('id', nav_id)
+                nav_item.set('href', nav_rel)
+                nav_item.set('media-type', 'application/xhtml+xml')
+                nav_item.set('properties', 'nav')
+
+                new_opf = etree.tostring(opf, encoding='utf-8', xml_declaration=True)
+
+                infos = zin.infolist()
+                ordered = [zi for zi in infos if zi.filename == 'mimetype'] + [zi for zi in infos if zi.filename != 'mimetype']
+                with zipfile.ZipFile(tmp, 'w') as zout:
+                    for zi in ordered:
+                        nzi = zipfile.ZipInfo(zi.filename, date_time=zi.date_time)
+                        nzi.external_attr = zi.external_attr
+                        nzi.compress_type = zipfile.ZIP_STORED if zi.filename == 'mimetype' else (
+                            zi.compress_type if zi.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) else zipfile.ZIP_DEFLATED
+                        )
+                        zout.writestr(nzi, new_opf if zi.filename == opf_path else zin.read(zi.filename))
+                    zout.writestr(plan.nav_entry, nav_bytes, compress_type=zipfile.ZIP_DEFLATED)
+
+            tx._sync(tmp)
+            cand_snap = tx.Snapshot.read(tmp)
+            if validate_native:
+                base = native_validation.validate_single_document(plan.path, engine='native')
+                base_errs = {(d.id, d.resource, d.message) for o in base for d in o.diagnostics if d.severity in ('fatal', 'error')}
+                cand = native_validation.validate_single_document(tmp, engine='native')
+                cand_errs = {(d.id, d.resource, d.message) for o in cand for d in o.diagnostics if d.severity in ('fatal', 'error')}
+                if cand_errs - base_errs:
+                    raise tx.IntegrityError('Modernization refused: introduced new native validation errors.')
+
+            saved_bak = tx.publish_backup(plan.source_snapshot, plan.path) if backup else None
+            cand_snap.verify()
+            plan.source_snapshot.verify()
+            os.replace(tmp, plan.path)
+
+        warning = ''
+        try:
+            tx._sync_dir(plan.path.parent)
+        except OSError:
+            warning = 'Directory sync failed. Durability is uncertain.'
+        return ModernizationResult(plan.path, True, plan.nav_entry, saved_bak, warning)

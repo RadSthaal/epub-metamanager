@@ -930,9 +930,310 @@ class ContentCleanupOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
 
 
+class EpubRepairOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='epub.repair',
+        label='Conservative EPUB Repair',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Apply unambiguous diagnostic-driven EPUB structural repairs.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import epub_repair as erep
+        path = _doc_path(doc_or_path)
+        rplan = erep.plan_epub_repairs(path)
+        chosen = list(params.get('approved_ids')) if params.get('approved_ids') is not None else [p.repair_id for p in rplan.proposals]
+        changes = tuple(
+            ChangeItem(target=p.target_entry, summary=p.description, old_value=p.before, new_value=p.after, kind='update')
+            for p in rplan.proposals if p.repair_id in chosen
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id, document_path=path,
+            source_snapshot=rplan.source_snapshot, changes=changes, notes=rplan.skipped_ambiguous,
+            payload={'repair_plan': rplan, 'approved_ids': chosen, 'validate_native': bool(params.get('validate_native', True))},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import epub_repair as erep
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No unambiguous repairs proposed.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False, f'Would apply {len(plan.payload["approved_ids"])} repair(s).')
+        try:
+            res = erep.apply_epub_repairs(
+                plan.payload['repair_plan'], plan.payload['approved_ids'],
+                backup=ctx.backup, validate_native=plan.payload.get('validate_native', True), cancel=ctx.is_cancelled,
+            )
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', res.committed,
+                f'Applied {len(res.applied_ids)} repair(s) ({res.before_errors} -> {res.after_errors} errors).',
+                backup_path=res.backup_path, warnings=((res.warning,) if res.warning else ()),
+                data={'changed_entries': list(res.changed_entries)},
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
+class ImageOptimizeOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='epub.optimize_images',
+        label='Optimize Images (EPUB)',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Optimize EPUB images (lossless, reader_compatible, modern/WebP, custom).',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import image_optimizer as iopt
+        path = _doc_path(doc_or_path)
+        rep = iopt.optimize_epub_images(
+            path,
+            mode=str(params.get('mode') or 'lossless'),
+            quality=int(params.get('quality', 82)),
+            max_dimension=params.get('max_dimension'),
+            allow_webp=bool(params.get('allow_webp', False)),
+            approve_lossy=bool(params.get('approve_lossy', False)),
+            dry_run=True,
+            cancel=ctx.is_cancelled,
+        )
+        changes = tuple(
+            ChangeItem(target=it['entry'], summary=f'{it["original_format"]}->{it["new_format"]}',
+                       old_value=it['original_bytes'], new_value=it['proposed_bytes'], kind='update')
+            for it in rep.items
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id, document_path=path,
+            source_snapshot=_snapshot_for(doc_or_path), changes=changes, notes=rep.warnings,
+            payload={'params': dict(params), 'report': rep.to_dict()},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import image_optimizer as iopt
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No beneficial image optimizations found.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False,
+                                   f'Would optimize {len(plan.changes)} image(s).', data={'report': plan.payload['report']})
+        try:
+            prm = plan.payload['params']
+            rep = iopt.optimize_epub_images(
+                path,
+                mode=str(prm.get('mode') or 'lossless'),
+                quality=int(prm.get('quality', 82)),
+                max_dimension=prm.get('max_dimension'),
+                allow_webp=bool(prm.get('allow_webp', False)),
+                approve_lossy=bool(prm.get('approve_lossy', False)),
+                dry_run=False,
+                backup=ctx.backup,
+                cancel=ctx.is_cancelled,
+            )
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', rep.committed,
+                f'Optimized {rep.changed_count} image(s), saved {rep.bytes_saved} bytes.',
+                backup_path=(Path(rep.backup_path) if rep.backup_path else None),
+                warnings=rep.warnings, data={'report': rep.to_dict()},
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
+class EpubModernizeOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='epub.modernize',
+        label='Modernize EPUB 2 to EPUB 3',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Conservative semantic EPUB 2 to EPUB 3 migration retaining toc.ncx.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import epub_modernizer as emod
+        path = _doc_path(doc_or_path)
+        mplan = emod.evaluate_epub2_modernization(path)
+        changes = tuple(ChangeItem(target=path.name, summary=c, kind='update') for c in mplan.changes) if mplan.eligible else ()
+        return OperationPlan(
+            operation_id=self.capability.operation_id, document_path=path,
+            source_snapshot=mplan.source_snapshot, changes=changes, notes=mplan.warnings,
+            payload={'mod_plan': mplan},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import epub_modernizer as emod
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        mplan = plan.payload['mod_plan']
+        if not mplan.eligible:
+            return OperationResult(self.capability.operation_id, path, 'skipped', False, mplan.reason)
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False, 'Would modernize EPUB 2 to EPUB 3.')
+        try:
+            res = emod.modernize_epub2_to_epub3(mplan, backup=ctx.backup, cancel=ctx.is_cancelled)
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', res.committed,
+                f'Modernized to EPUB 3 (added {res.nav_entry}).',
+                backup_path=res.backup_path, warnings=((res.warning,) if res.warning else ()),
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
+class MetadataNormalizeOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='metadata.normalize',
+        label='Normalize Metadata',
+        supported_formats=frozenset({'epub', 'pdf', 'fb2', 'cbz', 'cbt'}),
+        mutates_document=True,
+        description='Run Metadata Normalizer proposals and stage/commit approved updates.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import documents
+        import normalization as nm
+        path = _doc_path(doc_or_path)
+        doc = doc_or_path if hasattr(doc_or_path, 'fields') else documents.open_document(path)
+        profile_name = str(params.get('profile') or 'standard')
+        norm_plan = nm.analyze_book(doc, ctx.settings or None, profile_name=profile_name)
+        chosen = [p.id for p in norm_plan.proposals] if params.get('approved_ids') is None else list(params['approved_ids'])
+        changes = tuple(
+            ChangeItem(target=p.field, summary=p.reason, old_value=p.original, new_value=p.proposed, kind='update')
+            for p in norm_plan.proposals if p.id in chosen
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id, document_path=path,
+            source_snapshot=_snapshot_for(doc), changes=changes,
+            payload={'norm_plan': norm_plan, 'approved_ids': chosen, 'commit': bool(params.get('commit', False))},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import documents
+        import normalization as nm
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No normalization proposals.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False,
+                                   f'Would apply {len(plan.payload["approved_ids"])} normalization proposal(s).')
+        try:
+            doc = doc_or_path if hasattr(doc_or_path, 'fields') else documents.open_document(path)
+            nm.apply_approved_proposals(doc, plan.payload['norm_plan'], plan.payload['approved_ids'])
+            if plan.payload.get('commit', False):
+                if getattr(doc, 'is_signed', False):
+                    doc.save(backup=ctx.backup, allow_signed=ctx.allow_signed_pdf)
+                else:
+                    doc.save(backup=ctx.backup)
+                last = getattr(doc, 'last_commit', None)
+                return OperationResult(
+                    self.capability.operation_id, path, 'applied', True,
+                    f'Normalized and saved {len(plan.payload["approved_ids"])} field(s).',
+                    backup_path=(last.backup if last else None),
+                )
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', False,
+                f'Staged {len(plan.payload["approved_ids"])} normalization proposal(s).',
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
+class FileRenameOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='file.rename',
+        label='Rename File (Template)',
+        supported_formats=frozenset({'epub', 'pdf', 'fb2', 'cbz', 'cbt', 'cb7', 'cbr'}),
+        mutates_document=True,
+        allow_read_only_format=True,
+        description='Atomically rename file using metadata template without overwriting existing files.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import documents
+        import renamer
+        path = _doc_path(doc_or_path)
+        doc = doc_or_path if hasattr(doc_or_path, 'fields') else documents.open_document(path)
+        template = str(params.get('template') or '{author} - {title}')
+        space_mode = str(params.get('space_mode') or 'keep')
+        rp = renamer.plan_renames([doc], template, space_mode=space_mode, policy='skip')[0]
+        changes = ()
+        if rp.status == 'rename':
+            changes = (ChangeItem(target=str(rp.new_path), summary=f'{rp.old_path.name} -> {rp.new_path.name}',
+                                  old_value=str(rp.old_path), new_value=str(rp.new_path), kind='update'),)
+        return OperationPlan(
+            operation_id=self.capability.operation_id, document_path=path,
+            source_snapshot=_snapshot_for(doc), changes=changes,
+            notes=((rp.reason,) if rp.reason else ()),
+            payload={'rename_plan': rp, 'status': rp.status},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import renamer
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        if plan.payload.get('status') == 'unchanged' or plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False,
+                                   plan.notes[0] if plan.notes else 'Filename unchanged.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        rp = plan.payload['rename_plan']
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False,
+                                   f'Would rename {rp.old_path.name} -> {rp.new_path.name}.', output_path=rp.new_path)
+        import sys as _sys
+        _dprev = _sys.modules.get('document_preview')
+        if _dprev is not None and hasattr(_dprev, 'DEFAULT_PREVIEW_MANAGER'):
+            _dprev.DEFAULT_PREVIEW_MANAGER.close_for_path(path)
+        try:
+            res = renamer.apply_renames([rp])
+            if res and res[0].get('ok'):
+                return OperationResult(
+                    self.capability.operation_id, path, 'applied', True,
+                    f'Renamed {rp.old_path.name} -> {rp.new_path.name}.', output_path=rp.new_path,
+                )
+            msg = res[0].get('error', 'Rename failed.') if res else 'Rename failed.'
+            return OperationResult(self.capability.operation_id, path, 'error', False, msg)
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
 DEFAULT_OPERATION_REGISTRY = OperationRegistry()
 for _op in (
     MetadataEditOperation(),
+    MetadataNormalizeOperation(),
     AuthorSortOperation(),
     TitleSortOperation(),
     ProtectionAnalysisOperation(),
@@ -941,6 +1242,10 @@ for _op in (
     ContentCleanupOperation(),
     FindReplaceOperation(),
     AppearanceOperation(),
+    EpubRepairOperation(),
+    ImageOptimizeOperation(),
+    EpubModernizeOperation(),
+    FileRenameOperation(),
     ArchiveConvertOperation(),
 ):
     DEFAULT_OPERATION_REGISTRY.register(_op)
