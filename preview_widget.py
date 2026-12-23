@@ -749,9 +749,11 @@ def open_document_preview(app, book_or_path, parent=None):
     ttk.Checkbutton(search_bar, text='Regex', variable=regex_var).pack(side='left', padx=2)
     search_status = ttk.Label(search_bar, text='', style='Muted.TLabel')
     btn_search = ttk.Button(search_bar, text='Search')
+    btn_find_sel = ttk.Button(search_bar, text='Find Selected')
     btn_prev_hit = ttk.Button(search_bar, text='Prev Hit')
     btn_next_hit = ttk.Button(search_bar, text='Next Hit')
     btn_search.pack(side='left', padx=2)
+    btn_find_sel.pack(side='left', padx=2)
     btn_prev_hit.pack(side='left', padx=2)
     btn_next_hit.pack(side='left', padx=2)
     search_status.pack(side='left', padx=(8, 0))
@@ -921,7 +923,25 @@ def open_document_preview(app, book_or_path, parent=None):
         except Exception as exc:
             search_status.config(text=f'Search error: {exc}')
 
+    def _find_selected():
+        try:
+            sel_txt = text_pane.text.get('sel.first', 'sel.last').strip()
+        except tk.TclError:
+            sel_txt = ''
+        if sel_txt:
+            search_var.set(sel_txt)
+            _run_search()
+
+    ctx_menu = tk.Menu(text_pane.text, tearoff=0)
+    ctx_menu.add_command(label='Find Matching Occurrences in Document', command=_find_selected)
+    text_pane.text.bind(
+        '<Button-3>',
+        lambda ev: ctx_menu.tk_popup(ev.x_root, ev.y_root) if text_pane.text.tag_ranges('sel') else None,
+        add='+',
+    )
+
     btn_search.config(command=_run_search)
+    btn_find_sel.config(command=_find_selected)
     btn_prev_hit.config(command=lambda: _jump_hit(-1))
     btn_next_hit.config(command=lambda: _jump_hit(1))
     search_entry.bind('<Return>', lambda _e: _run_search())

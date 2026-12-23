@@ -774,6 +774,162 @@ class AppearanceOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
 
 
+class FindReplaceOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='content.find_replace',
+        label='Structured Find & Replace (EPUB)',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Structured XML Find & Replace preserving inline markup, anchors, and editorial protection.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import content_editor as cedit
+        import content_search as csearch
+        path = _doc_path(doc_or_path)
+        query = str(params.get('query') or '')
+        replacement = str(params.get('replacement') or '')
+        opts = csearch.SearchOptions(
+            case_sensitive=bool(params.get('case_sensitive', False)),
+            whole_word=bool(params.get('whole_word', False)),
+            regex=bool(params.get('regex', False)),
+        )
+        pol = cedit.EditorialProtectionPolicy(
+            protect_copyright=bool(params.get('protect_copyright', True)),
+            protect_attribution=bool(params.get('protect_attribution', True)),
+            protect_publisher=bool(params.get('protect_publisher', True)),
+            protect_legal=bool(params.get('protect_legal', True)),
+        )
+        edit_plan = cedit.plan_find_replace(path, query, replacement, opts, policy=pol)
+        approved = params.get('approved_ids')
+        if approved is None:
+            # Default safe selection: skip technically blocked or unoverridden editorial items
+            override_ed = bool(params.get('override_editorial', False))
+            chosen = [
+                it.edit_id for it in edit_plan.items
+                if not it.technical_block and (override_ed or not it.editorial_flags)
+            ]
+        else:
+            chosen = list(approved)
+        changes = tuple(
+            ChangeItem(target=f'{it.entry}#{it.paragraph_id}', summary=f'{it.before!r} -> {it.after!r}',
+                       old_value=it.before, new_value=it.after, kind='update')
+            for it in edit_plan.items if it.edit_id in chosen
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=edit_plan.source_snapshot,
+            changes=changes,
+            payload={
+                'edit_plan': edit_plan,
+                'approved_ids': chosen,
+                'override_editorial': bool(params.get('override_editorial', False)),
+                'validate_native': bool(params.get('validate_native', True)),
+            },
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import content_editor as cedit
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No matching edits.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False,
+                                   f'Would apply {len(plan.payload["approved_ids"])} edit(s).')
+        try:
+            res = cedit.apply_content_edits(
+                plan.payload['edit_plan'],
+                plan.payload['approved_ids'],
+                backup=ctx.backup,
+                validate_native=plan.payload.get('validate_native', True),
+                override_editorial=plan.payload.get('override_editorial', False),
+                cancel=ctx.is_cancelled,
+            )
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', res.committed,
+                f'Applied {res.applied_count} structured edit(s).',
+                backup_path=res.backup_path,
+                warnings=((res.warning,) if res.warning else ()),
+                data={'changed_entries': list(res.changed_entries)},
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
+class ContentCleanupOperation(DocumentOperation):
+    capability = OperationCapability(
+        operation_id='content.cleanup',
+        label='Content Cleanup (EPUB)',
+        supported_formats=frozenset({'epub'}),
+        mutates_document=True,
+        description='Remove user-specified promotional domains, URLs, and phrases.',
+    )
+
+    def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
+        import content_cleanup as cc
+        import epub_metadata as em
+        path = _doc_path(doc_or_path)
+        book = doc_or_path if isinstance(doc_or_path, em.Book) else em.Book(path)
+        domains = params.get('domains') or []
+        options = dict(params.get('options') or {})
+        if params.get('promo_phrases'):
+            options['promo_phrases'] = list(params['promo_phrases'])
+        cfg = cc.make_scan_config(domains, options)
+        findings = cc.scan_epub_content(book, domains, options)
+        chosen = list(params.get('approved_ids')) if params.get('approved_ids') is not None else [f.finding_id for f in findings]
+        changes = tuple(
+            ChangeItem(target=f.location, summary=f'{f.kind}: {f.before[:80]}', old_value=f.before, new_value=f.after, kind='remove')
+            for f in findings if f.finding_id in chosen
+        )
+        return OperationPlan(
+            operation_id=self.capability.operation_id,
+            document_path=path,
+            source_snapshot=book.snapshot,
+            changes=changes,
+            payload={'domains': domains, 'options': options, 'approved_ids': chosen, 'config': cfg},
+        )
+
+    def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
+        import content_cleanup as cc
+        import epub_metadata as em
+        path = _doc_path(doc_or_path)
+        if ctx.is_cancelled():
+            return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
+        cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
+        if not cap.allowed:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
+        if plan.is_noop:
+            return OperationResult(self.capability.operation_id, path, 'noop', False, 'No cleanup findings.')
+        stale = _verify_plan_snapshot(plan)
+        if stale:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
+        if ctx.dry_run:
+            return OperationResult(self.capability.operation_id, path, 'dry_run', False,
+                                   f'Would apply {len(plan.payload["approved_ids"])} cleanup finding(s).')
+        try:
+            book = doc_or_path if isinstance(doc_or_path, em.Book) else em.Book(path)
+            res = cc.apply_content_cleanup(
+                book, plan.payload['domains'], plan.payload['options'],
+                plan.payload['approved_ids'], backup=ctx.backup, expected_config=plan.payload['config'],
+            )
+            return OperationResult(
+                self.capability.operation_id, path, 'applied', bool(res.get('applied', 0) > 0),
+                f'Applied {res.get("applied", 0)} cleanup finding(s).',
+                backup_path=res.get('backup_path'),
+            )
+        except Exception as exc:
+            return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
+
+
 DEFAULT_OPERATION_REGISTRY = OperationRegistry()
 for _op in (
     MetadataEditOperation(),
@@ -782,6 +938,8 @@ for _op in (
     ProtectionAnalysisOperation(),
     NativeValidationOperation(),
     ContentSearchOperation(),
+    ContentCleanupOperation(),
+    FindReplaceOperation(),
     AppearanceOperation(),
     ArchiveConvertOperation(),
 ):
