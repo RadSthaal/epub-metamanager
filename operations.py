@@ -810,6 +810,12 @@ class AppearanceOperation(DocumentOperation):
             ChangeItem(target=p.path, summary=p.explanation, old_value=p.before, new_value=p.after, kind='update')
             for p in proposals if p.id in chosen_set
         )
+        req_ec = bool(params.get('require_epubcheck', False))
+        has_jar_key = 'epubcheck_jar' in params
+        raw_jar = str(params.get('epubcheck_jar') or '').strip()
+        if req_ec and not raw_jar and not has_jar_key:
+            raw_jar = str((ctx.settings or {}).get('epubcheck_jar') or '').strip()
+        raw_java = str(params.get('java_path') or '').strip() or str((ctx.settings or {}).get('java_path') or 'java').strip() or 'java'
         return OperationPlan(
             operation_id=self.capability.operation_id,
             document_path=path,
@@ -822,11 +828,16 @@ class AppearanceOperation(DocumentOperation):
                 'chosen_explicit': chosen_explicit,
                 'journal_dir': params.get('journal_dir'),
                 'validate_native': bool(params.get('validate_native', True)),
+                'require_epubcheck': req_ec,
+                'epubcheck_jar': raw_jar,
+                'java_path': raw_java,
             },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
         import appearance_service as appsvc
+        import epub_appearance as ea
+        import persistence as tx
         path = _doc_path(doc_or_path)
         if ctx.is_cancelled():
             return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
@@ -859,6 +870,10 @@ class AppearanceOperation(DocumentOperation):
                 plan.payload['chosen_ids'],
                 backup=ctx.backup,
                 validate_native=plan.payload.get('validate_native', True),
+                epubcheck_jar=str(plan.payload.get('epubcheck_jar') or ''),
+                java_path=str(plan.payload.get('java_path') or 'java'),
+                require_epubcheck=bool(plan.payload.get('require_epubcheck', False)),
+                expected_config=cfg,
                 journal_dir=plan.payload.get('journal_dir'),
                 cancel=ctx.is_cancelled,
             )
@@ -873,6 +888,8 @@ class AppearanceOperation(DocumentOperation):
                     'journal': res.journal,
                 },
             )
+        except (ea.Refused, ea.Conflict, tx.IntegrityError) as exc:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, str(exc))
         except Exception as exc:
             return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
 

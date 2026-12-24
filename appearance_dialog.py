@@ -223,6 +223,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
         c = colorchooser.askcolor(color=state[key], title=f'Select {label}', parent=d)
         if c and c[1]:
             state[key] = c[1]
+            _invalidate_plan('Custom color changed — click Plan Changes to review updated proposals.')
             theme_var.set('custom')
             swatch_lbl.config(text=f'Custom: {state["custom_bg"]} / {state["custom_fg"]} / {state["custom_link"]}')
             _render_visual_preview()
@@ -232,6 +233,26 @@ def open_appearance_editor(app, book_or_path, parent=None):
     ttk.Button(r2, text='Link Color…', command=lambda: _pick('custom_link', 'Link')).pack(side='left', padx=2)
     swatch_lbl = ttk.Label(r2, text='', style='Muted.TLabel')
     swatch_lbl.pack(side='left', padx=6)
+
+    def _ec_paths() -> tuple[str, str]:
+        try:
+            import dialogs
+            settings = getattr(app, 'settings', {}) or {}
+            jar = str(dialogs.detect_epubcheck_jar(settings.get('epubcheck_jar', '')) or '')
+            java = str(dialogs.detect_java_executable(settings.get('java_path', '')) or 'java')
+            return jar, java
+        except Exception:
+            return '', 'java'
+
+    jar_found, java_found = _ec_paths()
+    use_epubcheck = tk.BooleanVar(value=False)
+    ttk.Separator(r2, orient='vertical').pack(side='left', fill='y', padx=8)
+    ttk.Checkbutton(
+        r2,
+        text='Validate with EPUBCheck' + ('' if jar_found else ' (not configured)'),
+        variable=use_epubcheck,
+        state=('normal' if jar_found else 'disabled'),
+    ).pack(side='left', padx=4)
 
     # Action bar
     act = ttk.Frame(d)
@@ -552,6 +573,29 @@ def open_appearance_editor(app, book_or_path, parent=None):
                 anchor='w', padx=14, pady=1
             )
 
+    def _invalidate_plan(reason: str = '') -> None:
+        had_plan = state['planned'] is not None or bool(state['prop_vars'])
+        state['planned'] = None
+        state['prop_vars'].clear()
+        for w in prop_inner.winfo_children():
+            w.destroy()
+        btn_apply.config(state='disabled')
+        if had_plan or reason:
+            msg = reason or (
+                'Preview Only is read-only. Previous plan cleared.'
+                if mode_var.get() == 'preview'
+                else 'Appearance settings changed — click Plan Changes to review updated proposals before applying.'
+            )
+            _show_prop_notice(msg)
+            status_var.set(msg)
+
+    def _on_setting_changed(*_a):
+        if mode_var.get() == 'preview':
+            _invalidate_plan('Preview Only is read-only. Previous plan cleared.' if state['planned'] is not None else '')
+        elif state['planned'] is not None or state['prop_vars']:
+            _invalidate_plan('Appearance settings changed — click Plan Changes to review updated proposals before applying.')
+        _render_visual_preview()
+
     def _do_plan():
         for w in prop_inner.winfo_children():
             w.destroy()
@@ -626,12 +670,36 @@ def open_appearance_editor(app, book_or_path, parent=None):
             messagebox.showerror('Appearance Plan Error', str(exc), parent=d)
 
     def _do_apply():
+        if mode_var.get() == 'preview':
+            _invalidate_plan('Preview Only mode cannot modify files. Previous plan cleared.')
+            return
         planned = state['planned']
         if planned is None:
+            btn_apply.config(state='disabled')
+            return
+        try:
+            cur_cfg = _build_cfg()
+        except Exception as exc:
+            _invalidate_plan(f'Invalid appearance settings: {exc}')
+            return
+        if cur_cfg.mode == ea.Mode.PREVIEW:
+            _invalidate_plan('Preview Only mode cannot modify files. Previous plan cleared.')
+            return
+        if cur_cfg != planned.config:
+            _invalidate_plan('Appearance settings changed since planning — click Plan Changes to re-plan.')
             return
         chosen = [pid for pid, v in state['prop_vars'].items() if v.get()]
         if not chosen:
             messagebox.showinfo('Appearance Editor', 'Select at least one change to apply.', parent=d)
+            return
+        req_ec = bool(use_epubcheck.get())
+        jar_cur, java_cur = _ec_paths()
+        if req_ec and not jar_cur:
+            messagebox.showerror(
+                'Appearance Apply Refused',
+                'Official EPUBCheck validation is required but epubcheck.jar is not configured or not found.',
+                parent=d,
+            )
             return
         if not messagebox.askyesno(
             'Apply Appearance Changes',
@@ -645,6 +713,10 @@ def open_appearance_editor(app, book_or_path, parent=None):
                 planned, chosen,
                 backup=bool(getattr(app, 'settings', {}).get('backup', True)),
                 validate_native=True,
+                epubcheck_jar=(jar_cur if req_ec else ''),
+                java_path=java_cur,
+                require_epubcheck=req_ec,
+                expected_config=cur_cfg,
                 journal_dir=journal_dir,
             )
             msg = f'Applied appearance changes to {len(res.changed_paths)} resource(s).'
@@ -655,9 +727,10 @@ def open_appearance_editor(app, book_or_path, parent=None):
             status_var.set(msg.replace('\n', ' | '))
             messagebox.showinfo('Appearance Applied', msg, parent=d)
             _reload_if_supported(app, target_path)
-            btn_apply.config(state='disabled')
+            _invalidate_plan()
             _render_visual_preview()
         except Exception as exc:
+            status_var.set(f'Apply refused/failed: {exc}')
             messagebox.showerror('Appearance Apply Error', str(exc), parent=d)
 
     def _do_restore():
@@ -704,6 +777,8 @@ def open_appearance_editor(app, book_or_path, parent=None):
                 typo['line_height'] = float(lh_var.get().strip())
             if margin_var.get().strip():
                 typo['margin'] = float(margin_var.get().strip())
+            req_ec = bool(use_epubcheck.get())
+            jar_cur, java_cur = _ec_paths()
             step = bp.ProfileStep(
                 step_id=uuid.uuid4().hex[:8],
                 operation_id='epub.appearance',
@@ -722,6 +797,9 @@ def open_appearance_editor(app, book_or_path, parent=None):
                     },
                     'typography': typo,
                     'validate_native': True,
+                    'require_epubcheck': req_ec,
+                    'epubcheck_jar': (jar_cur if req_ec else ''),
+                    'java_path': java_cur,
                 },
             )
             wd.add_step_to_batch_profile(app, step, parent=d)
@@ -744,8 +822,9 @@ def open_appearance_editor(app, book_or_path, parent=None):
     btn_restore.config(command=_do_restore)
     btn_adv.config(command=_toggle_adv)
 
-    for v in (mode_var, theme_var, dark_var, preview_tone_var, profile_var, size_var, lh_var, margin_var, ctrl_colors, ctrl_typo, ctrl_spacing, ctrl_margins):
-        v.trace_add('write', _render_visual_preview)
+    for v in (mode_var, theme_var, dark_var, profile_var, size_var, lh_var, margin_var, ctrl_colors, ctrl_typo, ctrl_spacing, ctrl_margins):
+        v.trace_add('write', _on_setting_changed)
+    preview_tone_var.trace_add('write', _render_visual_preview)
     chapter_cb.bind('<<ComboboxSelected>>', _render_visual_preview)
     view_cb.bind('<<ComboboxSelected>>', _apply_view_mode)
 
@@ -755,11 +834,14 @@ def open_appearance_editor(app, book_or_path, parent=None):
         'dark_var': dark_var,
         'preview_tone_var': preview_tone_var,
         'sync_scroll_var': sync_scroll_var,
+        'use_epubcheck': use_epubcheck,
         'theme_lbl': theme_lbl,
         'dark_lbl': dark_lbl,
         'elig_var': elig_var,
         'status_var': status_var,
+        'btn_apply': btn_apply,
         'do_plan': _do_plan,
+        'do_apply': _do_apply,
         'state': state,
     }
 

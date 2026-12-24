@@ -660,6 +660,8 @@ def _commit_bundle(
     backup: bool = True,
     validate_native: bool = True,
     epubcheck_jar: str = '',
+    java_path: str = 'java',
+    require_epubcheck: bool = False,
     journal_dir: Path | None = None,
     save_journal: bool = True,
     clear_journal: bool = False,
@@ -667,6 +669,15 @@ def _commit_bundle(
 ) -> AppearanceApplyResult:
     _close_open_preview(path)
     changed_paths = tuple(r.path for r in bundle.replacements)
+    jar_str = str(epubcheck_jar or '').strip()
+    java_str = str(java_path or 'java').strip() or 'java'
+    if require_epubcheck and not jar_str:
+        raise tx.IntegrityError(
+            'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
+        )
+    run_ec = bool(require_epubcheck or jar_str)
+    do_validate = bool(validate_native or run_ec)
+    val_eng = 'both' if (validate_native and run_ec) else ('epubcheck' if run_ec else 'native')
     with tx.directory_lock(path.parent):
         source_snapshot.verify()
         prot = dp.analyze_protection(path)
@@ -682,9 +693,9 @@ def _commit_bundle(
         # (all archive/XML/CSS/depth/ratio resource limits remain strictly at defaults).
         val_diag_cap = min(10000, 300 + max(0, len(bundle.replacements)) * 32)
         val_limits = _da.Limits(diagnostics=val_diag_cap)
-        if validate_native:
+        if do_validate:
             base_out = native_validation.validate_single_document(
-                path, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
+                path, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
                 limits=val_limits,
             )
             _ensure_validation_complete(base_out, 'Baseline')
@@ -695,9 +706,9 @@ def _commit_bundle(
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
 
-            if validate_native:
+            if do_validate:
                 cand_out = native_validation.validate_single_document(
-                    tmp, engine=('both' if epubcheck_jar else 'native'), epubcheck_jar=epubcheck_jar,
+                    tmp, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
                     limits=val_limits,
                 )
                 _ensure_validation_complete(cand_out, 'Candidate')
@@ -764,12 +775,19 @@ def apply_appearance(
     backup: bool = True,
     validate_native: bool = True,
     epubcheck_jar: str = '',
+    java_path: str = 'java',
+    require_epubcheck: bool = False,
+    expected_config: ea.Config | None = None,
     journal_dir: Path | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> AppearanceApplyResult:
     """Approve selected appearance proposals and commit atomically with backup & validation."""
-    if planned.config.mode == ea.Mode.PREVIEW:
+    if planned.config.mode == ea.Mode.PREVIEW or (
+        expected_config is not None and expected_config.mode == ea.Mode.PREVIEW
+    ):
         raise ea.Refused('Preview Only mode cannot modify files.')
+    if expected_config is not None and expected_config != planned.config:
+        raise ea.Conflict('Appearance settings changed since planning. Re-plan before applying.')
     planned.source_snapshot.verify()
     book = ea.read(planned.path, revision=planned.source_snapshot.digest.hex(), cancel=cancel)
     bundle = ea.approve(book, planned.plan, tuple(chosen_ids), cancel=cancel)
@@ -780,6 +798,8 @@ def apply_appearance(
         backup=backup,
         validate_native=validate_native,
         epubcheck_jar=epubcheck_jar,
+        java_path=java_path,
+        require_epubcheck=require_epubcheck,
         journal_dir=journal_dir,
         save_journal=True,
         clear_journal=False,
@@ -799,6 +819,8 @@ def restore_appearance(
     backup: bool = True,
     validate_native: bool = True,
     epubcheck_jar: str = '',
+    java_path: str = 'java',
+    require_epubcheck: bool = False,
     cancel: Callable[[], bool] | None = None,
 ) -> AppearanceApplyResult:
     """Restore exact original member bytes using the persisted host-side recovery journal."""
@@ -822,6 +844,8 @@ def restore_appearance(
         backup=backup,
         validate_native=validate_native,
         epubcheck_jar=epubcheck_jar,
+        java_path=java_path,
+        require_epubcheck=require_epubcheck,
         journal_dir=journal_dir,
         save_journal=False,
         clear_journal=True,

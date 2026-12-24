@@ -640,6 +640,17 @@ def open_content_editor_dialog(
             )
         add_step_to_batch_profile(app, step, parent=d, scope_note=scope_note)
 
+    def _invalidate_fr_plan(*_a) -> None:
+        if state['fr_plan'] is not None or state['fr_checked']:
+            state['fr_plan'] = None
+            state['fr_checked'].clear()
+            _render_fr_rows()
+            btn_fr_apply.config(state='disabled')
+            status_var.set('Search settings changed — click Plan Edits to re-plan before applying.')
+
+    for _v in (q_var, rep_var, case_var, word_var, regex_var):
+        _v.trace_add('write', _invalidate_fr_plan)
+
     fr_tv.bind('<<TreeviewSelect>>', _on_fr_select)
     fr_tv.bind('<Double-1>', lambda _e: _fr_toggle_selected())
     btn_fr_plan.config(command=_do_fr_plan)
@@ -917,6 +928,16 @@ def open_content_editor_dialog(
             _post_ui(app, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _invalidate_rm_plan(*_a) -> None:
+        if state['rm_plan'] is not None or state['rm_checked']:
+            state['rm_plan'] = None
+            state['rm_checked'].clear()
+            btn_rm_apply.config(state='disabled')
+            status_var.set('Removal target changed — click Plan Removal to re-plan before applying.')
+
+    for _v in (rm_entry_var, rm_id_var):
+        _v.trace_add('write', _invalidate_rm_plan)
 
     btn_rm_plan.config(command=_do_rm_plan)
     btn_rm_apply.config(command=_do_rm_apply)
@@ -1420,6 +1441,15 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
             enabled=True,
         )
         add_step_to_batch_profile(app, step, parent=d)
+
+    def _invalidate_opt_preview(*_a) -> None:
+        if state.get('last_report') is not None:
+            state['last_report'] = None
+            btn_apply.config(state='disabled')
+            status_var.set('Optimization settings changed — run Dry Run Preview before applying.')
+
+    for _v in (mode_var, quality_var, max_dim_var, allow_webp_var):
+        _v.trace_add('write', _invalidate_opt_preview)
 
     btn_cancel.config(command=lambda: state['cancel_event'].set() if state.get('cancel_event') else None)
     btn_analyze.config(command=_do_analyze)
