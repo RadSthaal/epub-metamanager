@@ -1541,6 +1541,24 @@ def format_epubcheck_markdown(res):
     return '\n'.join(lines) + '\n'
 
 
+def _epubcheck_verified_status(settings: dict | None, jar_override: str | None = None, java_override: str | None = None) -> tuple[str, str]:
+    """Classify local EPUBCheck setup status: ('missing'|'failed'|'verified'|'configured', detail)."""
+    st = settings or {}
+    jar_str = str((st.get('epubcheck_jar', '') if jar_override is None else jar_override) or '').strip()
+    java_str = str((st.get('java_path', '') if java_override is None else java_override) or '').strip()
+    if not jar_str:
+        return 'missing', ''
+    if not Path(jar_str).is_file():
+        return 'failed', 'Configured epubcheck.jar path was not found.'
+    if not java_str:
+        return 'configured', 'Java executable is missing.'
+    v_jar = str(st.get('epubcheck_verified_jar') or '').strip()
+    v_java = str(st.get('epubcheck_verified_java') or '').strip()
+    if v_jar and v_java and jar_str == v_jar and java_str == v_java:
+        return 'verified', str(st.get('epubcheck_verified_detail') or '').strip()
+    return 'configured', ''
+
+
 def open_epubcheck_setup(app, parent=None):
     """Shared setup dialog for optional local W3C EPUBCheck and Java detection/testing."""
     official_url = 'https://github.com/w3c/epubcheck/releases'
@@ -1554,6 +1572,13 @@ def open_epubcheck_setup(app, parent=None):
     status_var = tk.StringVar(value='Status: Not tested yet.')
     detail_var = tk.StringVar(value='')
 
+    init_st, init_det = _epubcheck_verified_status(app.settings, jar_var.get(), java_var.get())
+    verified_state = {
+        'pair': ((jar_var.get().strip(), java_var.get().strip()) if init_st == 'verified' else None),
+        'failed': False,
+        'detail': (init_det if init_st == 'verified' else ''),
+    }
+
     def _refresh_state_label():
         jp = jar_var.get().strip()
         jv = java_var.get().strip()
@@ -1562,9 +1587,27 @@ def open_epubcheck_setup(app, parent=None):
         elif not Path(jp).is_file():
             status_var.set('Status: Failed — configured epubcheck.jar path was not found.')
         elif not jv:
-            status_var.set('Status: Configured — epubcheck.jar found, but Java executable is missing.')
+            status_var.set('Status: Configured (unverified) — epubcheck.jar found, but Java executable is missing.')
+        elif verified_state['failed']:
+            status_var.set('Status: Failed')
+        elif verified_state['pair'] == (jp, jv):
+            status_var.set('Status: Available and verified')
+            if verified_state['detail']:
+                detail_var.set(verified_state['detail'])
         else:
-            status_var.set('Status: Configured — click "Test Installation" to verify Java and EPUBCheck versions.')
+            status_var.set('Status: Configured (unverified) — click "Test Installation" to verify Java and EPUBCheck versions.')
+
+    def _on_path_edit(*_a):
+        cur_pair = (jar_var.get().strip(), java_var.get().strip())
+        if verified_state['pair'] != cur_pair:
+            verified_state['pair'] = None
+            verified_state['failed'] = False
+            verified_state['detail'] = ''
+            detail_var.set('')
+        _refresh_state_label()
+
+    jar_var.trace_add('write', _on_path_edit)
+    java_var.trace_add('write', _on_path_edit)
 
     ttk.Label(
         d, wraplength=620, justify='left',
@@ -1616,8 +1659,18 @@ def open_epubcheck_setup(app, parent=None):
     btn_test.pack(side='left', padx=(0, 6))
 
     def _save_paths():
-        app.settings['epubcheck_jar'] = jar_var.get().strip()
-        app.settings['java_path'] = java_var.get().strip()
+        jp = jar_var.get().strip()
+        jv = java_var.get().strip()
+        app.settings['epubcheck_jar'] = jp
+        app.settings['java_path'] = jv
+        if verified_state['pair'] == (jp, jv) and jp and jv:
+            app.settings['epubcheck_verified_jar'] = jp
+            app.settings['epubcheck_verified_java'] = jv
+            app.settings['epubcheck_verified_detail'] = verified_state['detail']
+        else:
+            app.settings.pop('epubcheck_verified_jar', None)
+            app.settings.pop('epubcheck_verified_java', None)
+            app.settings.pop('epubcheck_verified_detail', None)
         save_settings(app.settings)
         _refresh_state_label()
 
@@ -1626,7 +1679,8 @@ def open_epubcheck_setup(app, parent=None):
         status_var.set('Testing Java and EPUBCheck…')
         detail_var.set('')
         jp = jar_var.get().strip()
-        jv = java_var.get().strip() or 'java'
+        jar_java_raw = java_var.get().strip()
+        jv = jar_java_raw or 'java'
 
         def _worker():
             java_ver = ''
@@ -1656,11 +1710,17 @@ def open_epubcheck_setup(app, parent=None):
                     return
                 btn_test.config(state='normal')
                 if err:
+                    verified_state['pair'] = None
+                    verified_state['failed'] = True
+                    verified_state['detail'] = ''
                     status_var.set('Status: Failed')
                     detail_var.set(err)
                 else:
-                    status_var.set('Status: Available and verified')
-                    detail_var.set(f'Java: {java_ver or "detected"}\nEPUBCheck: {ec_ver or "detected"}')
+                    det = f'Java: {java_ver or "detected"}\nEPUBCheck: {ec_ver or "detected"}'
+                    verified_state['pair'] = (jp, jar_java_raw)
+                    verified_state['failed'] = False
+                    verified_state['detail'] = det
+                    detail_var.set(det)
                     _save_paths()
             app._post(_done)
 
@@ -2756,10 +2816,15 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     def _update_avail():
         jf = detect_epubcheck_jar(app.settings.get('epubcheck_jar', ''))
         jv = detect_java_executable(app.settings.get('java_path', ''))
-        if jf and jv:
-            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Configured)')
+        st_code, _det = _epubcheck_verified_status(app.settings)
+        if st_code == 'verified' and jf and jv:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Available and verified)')
+        elif jf and jv:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Configured — unverified)')
         elif jf:
             avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (JAR found, Java missing)')
+        elif st_code == 'failed':
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Failed — JAR path not found)')
         else:
             avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Not configured — optional)')
 

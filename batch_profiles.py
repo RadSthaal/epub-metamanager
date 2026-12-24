@@ -1063,21 +1063,19 @@ def execute_batch_profile(
                 try:
                     if not dry_run:
                         r_doc = documents.open_document(cand_path if cand_mutated else src)
-                    else:
-                        r_doc = documents.open_document(src)
-                        if dry_rename_fields is not None:
-                            r_doc.fields = dry_rename_fields
-                    # Use src as anchor path so destination resolves in src's directory
-                    anchor_doc = copy.copy(r_doc)
-                    anchor_doc.path = src
-                    rp = renamer.preview_renames(
-                        [anchor_doc],
-                        str(rename_step.params.get('template') or '{author} - {title}'),
-                        collision_policy='skip',
-                        space_mode=str(rename_step.params.get('space_mode') or 'keep'),
-                    )[0]
-                    if rp.status == 'rename':
-                        post_planned_dest = rp.new_path.resolve(strict=False)
+                        # Use src as anchor path so destination resolves in src's directory
+                        anchor_doc = copy.copy(r_doc)
+                        anchor_doc.path = src
+                        rp = renamer.preview_renames(
+                            [anchor_doc],
+                            str(rename_step.params.get('template') or '{author} - {title}'),
+                            collision_policy='skip',
+                            space_mode=str(rename_step.params.get('space_mode') or 'keep'),
+                        )[0]
+                    elif pf.planned_dest is not None:
+                        # Use preflight's post-edit destination prediction so Dry Run matches Live semantics.
+                        post_planned_dest = pf.planned_dest.resolve(strict=False)
+                        rp = None
                         dkey = os.path.normcase(str(post_planned_dest))
                         if dkey in source_keys_all and dkey != os.path.normcase(str(src)):
                             aborted_err = f'Rename destination overlaps another batch source: {post_planned_dest.name}'
@@ -1085,12 +1083,34 @@ def execute_batch_profile(
                         elif post_planned_dest.exists() and not renamer._is_same_file(src, post_planned_dest):
                             aborted_err = f'Rename destination already exists: {post_planned_dest.name}'
                             step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
-                        else:
-                            post_rename_plan = rp
-                    elif rp.status == 'collision':
-                        post_planned_dest = rp.new_path.resolve(strict=False)
-                        aborted_err = rp.reason or f'Rename destination already exists: {post_planned_dest.name}'
-                        step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+                    else:
+                        r_doc = documents.open_document(src)
+                        if dry_rename_fields is not None:
+                            r_doc.fields = dry_rename_fields
+                        anchor_doc = copy.copy(r_doc)
+                        anchor_doc.path = src
+                        rp = renamer.preview_renames(
+                            [anchor_doc],
+                            str(rename_step.params.get('template') or '{author} - {title}'),
+                            collision_policy='skip',
+                            space_mode=str(rename_step.params.get('space_mode') or 'keep'),
+                        )[0]
+                    if rp is not None:
+                        if rp.status == 'rename':
+                            post_planned_dest = rp.new_path.resolve(strict=False)
+                            dkey = os.path.normcase(str(post_planned_dest))
+                            if dkey in source_keys_all and dkey != os.path.normcase(str(src)):
+                                aborted_err = f'Rename destination overlaps another batch source: {post_planned_dest.name}'
+                                step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+                            elif post_planned_dest.exists() and not renamer._is_same_file(src, post_planned_dest):
+                                aborted_err = f'Rename destination already exists: {post_planned_dest.name}'
+                                step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
+                            else:
+                                post_rename_plan = rp
+                        elif rp.status == 'collision':
+                            post_planned_dest = rp.new_path.resolve(strict=False)
+                            aborted_err = rp.reason or f'Rename destination already exists: {post_planned_dest.name}'
+                            step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
                 except Exception as exc:
                     aborted_err = f'Rename preflight error: {exc}'
                     step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
