@@ -1552,6 +1552,9 @@ def _epubcheck_verified_status(settings: dict | None, jar_override: str | None =
         return 'failed', 'Configured epubcheck.jar path was not found.'
     if not java_str:
         return 'configured', 'Java executable is missing.'
+    java_ok = bool(Path(java_str).is_file() or detect_java_executable(java_str))
+    if not java_ok:
+        return 'configured', 'Java executable could not be found.'
     v_jar = str(st.get('epubcheck_verified_jar') or '').strip()
     v_java = str(st.get('epubcheck_verified_java') or '').strip()
     if v_jar and v_java and jar_str == v_jar and java_str == v_java:
@@ -1713,6 +1716,15 @@ def open_epubcheck_setup(app, parent=None):
                     verified_state['pair'] = None
                     verified_state['failed'] = True
                     verified_state['detail'] = ''
+                    had_verified = any(
+                        app.settings.get(k)
+                        for k in ('epubcheck_verified_jar', 'epubcheck_verified_java', 'epubcheck_verified_detail')
+                    )
+                    app.settings['epubcheck_verified_jar'] = ''
+                    app.settings['epubcheck_verified_java'] = ''
+                    app.settings['epubcheck_verified_detail'] = ''
+                    if had_verified and em.config_path().is_file():
+                        save_settings(app.settings)
                     status_var.set('Status: Failed')
                     detail_var.set(err)
                 else:
@@ -2245,6 +2257,8 @@ def open_content_cleanup(app, initial_domain='', initial_phrase=''):
         app.start_progress('Scanning EPUB content…', total=len(epub_books), cancellable=False, lock_ops=False)
         try:
             for idx, bk in enumerate(epub_books, 1):
+                if not d.winfo_exists():
+                    return
                 app.update_progress(idx - 1, len(epub_books), 'Scanning EPUB content…')
                 try:
                     rmap = {}
@@ -2288,6 +2302,16 @@ def open_content_cleanup(app, initial_domain='', initial_phrase=''):
                 text=f'Scan complete: {n_f} matching item(s) across {ok_books} book(s) for domain(s) {", ".join(doms)}{extra}. Double-click or press Space to toggle.',
             )
             err_btn.config(state='disabled')
+        if not d.winfo_exists():
+            return
+        cur_cfg_end = content_cleanup.make_scan_config(dom_var.get(), _current_opts())
+        if cur_cfg_end != cfg:
+            _invalidate_scan()
+            status_lbl.config(
+                style='Err.TLabel',
+                text='Settings changed during scan — results discarded. Click "Scan (Preview Only)" again.',
+            )
+            return
         apply_btn.config(state='normal' if n_f else 'disabled')
         preview_btn.config(state='normal' if n_f else 'disabled')
         hover_ctrl.invalidate_cache()

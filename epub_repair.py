@@ -35,10 +35,10 @@ _VALID_CSS_AT_RULES = frozenset({
 _MAX_CSS_SNIFF_BYTES = 2 << 20
 
 AUTO_REPAIR_SCOPE_SUMMARY = (
-    'Auto-repair checks unambiguous issues only: mimetype order/compression, image and verified .css '
-    'stylesheet manifest media-type mismatches, unique case-only spine idrefs and relative links, '
+    'Auto-repair checks unambiguous issues only: mimetype order/compression, image and structurally verified '
+    '.css stylesheet manifest media-type mismatches, unique case-only spine idrefs and relative links, '
     'empty attribute-free <span> shells, and unique TOC fragment prefixes. '
-    'Adobe Page Templates (.xpgt), XML resources, ambiguous matches, editorial advisories, '
+    'Adobe Page Templates (.xpgt), XML/JSON/malformed resources, ambiguous matches, editorial advisories, '
     'and DRM/encrypted files are intentionally left untouched.'
 )
 
@@ -77,8 +77,134 @@ def _css_balanced(text: str) -> bool:
     return not stack and not quote
 
 
+_CSS_PROP_RE = re.compile(r'^(?:--|-?[a-zA-Z_])[a-zA-Z0-9_-]*$')
+
+
+def _css_tokens_have_error(tokens: Any, depth: int = 0) -> bool:
+    if depth > 24:
+        return True
+    for tok in tokens:
+        if tok.type == 'error':
+            return True
+        inner = getattr(tok, 'content', None) or getattr(tok, 'arguments', None)
+        if inner and _css_tokens_have_error(inner, depth + 1):
+            return True
+    return False
+
+
+def _valid_css_selector(prelude: Any) -> bool:
+    """Require a non-empty, error-free selector with at least one CSS selector atom."""
+    import tinycss2
+    sel = tinycss2.serialize(prelude).strip()
+    if not sel or _css_tokens_have_error(prelude):
+        return False
+    sig = [t for t in prelude if t.type not in ('whitespace', 'comment')]
+    if not sig:
+        return False
+    has_atom = False
+    i = 0
+    while i < len(sig):
+        t = sig[i]
+        if t.type in ('curly-block', 'string', 'number', 'error'):
+            return False
+        if t.type in ('ident', 'hash', 'square-block'):
+            has_atom = True
+        elif t.type == 'literal' and t.value == '*':
+            has_atom = True
+        elif t.type == 'literal' and t.value == '.':
+            if i + 1 < len(sig) and sig[i + 1].type == 'ident':
+                has_atom = True
+                i += 1
+            else:
+                return False
+        elif t.type == 'literal' and t.value == ':':
+            if i + 1 < len(sig) and sig[i + 1].type == 'literal' and sig[i + 1].value == ':':
+                i += 1
+            if i + 1 < len(sig) and sig[i + 1].type in ('ident', 'function'):
+                has_atom = True
+                i += 1
+            else:
+                return False
+        i += 1
+    return has_atom
+
+
+def _validate_css_declarations(content: Any) -> tuple[bool, int]:
+    """Require every item in a declaration block to be a valid CSS property: value pair."""
+    import tinycss2
+    count = 0
+    for item in tinycss2.parse_blocks_contents(content, skip_comments=True, skip_whitespace=True):
+        if item.type != 'declaration':
+            return False, 0
+        if not _CSS_PROP_RE.fullmatch(item.name or ''):
+            return False, 0
+        val_txt = tinycss2.serialize(item.value).strip()
+        if not val_txt or _css_tokens_have_error(item.value):
+            return False, 0
+        count += 1
+    return True, count
+
+
+def _validate_css_rules(rules: Any, *, depth: int = 0) -> tuple[bool, int, bool]:
+    """Validate parsed stylesheet rules conservatively.
+
+    Returns ``(ok, valid_declaration_count, has_valid_import)``.
+    """
+    import tinycss2
+    if depth > 16:
+        return False, 0, False
+    total_decls = 0
+    has_import = False
+    for rule in rules:
+        if rule.type == 'qualified-rule':
+            if not _valid_css_selector(rule.prelude) or rule.content is None:
+                return False, 0, False
+            ok_d, n_d = _validate_css_declarations(rule.content)
+            if not ok_d or n_d == 0:
+                return False, 0, False
+            total_decls += n_d
+        elif rule.type == 'at-rule':
+            kind = rule.lower_at_keyword
+            if kind not in _VALID_CSS_AT_RULES:
+                return False, 0, False
+            if kind in ('charset', 'namespace', 'import'):
+                if rule.content is not None or _css_tokens_have_error(rule.prelude):
+                    return False, 0, False
+                has_target = any(t.type in ('string', 'url') or (t.type == 'function' and t.lower_name == 'url') for t in rule.prelude)
+                if not has_target:
+                    return False, 0, False
+                if kind == 'import':
+                    has_import = True
+            elif kind in ('font-face', 'page'):
+                if rule.content is None:
+                    return False, 0, False
+                ok_d, n_d = _validate_css_declarations(rule.content)
+                if not ok_d or n_d == 0:
+                    return False, 0, False
+                total_decls += n_d
+            elif kind in ('media', 'supports', 'layer'):
+                if rule.content is None or _css_tokens_have_error(rule.prelude):
+                    return False, 0, False
+                if not tinycss2.serialize(rule.prelude).strip():
+                    return False, 0, False
+                nested = tinycss2.parse_stylesheet(rule.content, skip_comments=True, skip_whitespace=True)
+                ok_n, n_d, imp_n = _validate_css_rules(nested, depth=depth + 1)
+                if not ok_n:
+                    return False, 0, False
+                total_decls += n_d
+                has_import = has_import or imp_n
+        else:
+            return False, 0, False
+    return True, total_decls, has_import
+
+
 def _is_verified_css_bytes(data: bytes) -> bool:
-    """Return True only when bytes are non-XML, balanced, valid UTF-8, cleanly parsed CSS."""
+    """Conservatively verify genuine UTF-8 CSS stylesheets (rejecting XML, JSON, and malformed rules).
+
+    Supported subset: standard qualified rules with valid selector atoms and non-empty
+    property: value declarations, plus @charset, @namespace, @import, @font-face, @page,
+    @media, @supports, and @layer. Requires at least one valid declaration or @import.
+    """
     if not data or len(data) > _MAX_CSS_SNIFF_BYTES or b'\x00' in data:
         return False
     try:
@@ -86,22 +212,15 @@ def _is_verified_css_bytes(data: bytes) -> bool:
     except UnicodeDecodeError:
         return False
     stripped = text.lstrip('\ufeff').lstrip()
-    if not stripped or stripped.startswith('<') or not _css_balanced(text):
+    if not stripped or stripped.startswith(('<', '{', '[')) or not _css_balanced(text):
         return False
     try:
         import tinycss2
         rules = tinycss2.parse_stylesheet(text, skip_comments=True, skip_whitespace=True)
     except Exception:
         return False
-    has_css_construct = False
-    for rule in rules:
-        if rule.type == 'error':
-            return False
-        if rule.type == 'qualified-rule' and rule.content is not None:
-            has_css_construct = True
-        elif rule.type == 'at-rule' and rule.lower_at_keyword in _VALID_CSS_AT_RULES:
-            has_css_construct = True
-    return has_css_construct
+    ok, decl_count, has_import = _validate_css_rules(rules, depth=0)
+    return bool(ok and (decl_count >= 1 or has_import))
 
 
 def _safe_xml_parser() -> etree.XMLParser:
