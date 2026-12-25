@@ -1,15 +1,15 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:66fd4da0-563d-57ff-b372-017ccd0c9f29",
+  "serialNumber": "urn:uuid:eae434c4-99f0-53ce-825b-fe6a43594764",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-23T18:51:46Z",
+    "timestamp": "2026-12-25T14:33:28Z",
     "component": {
       "type": "application",
-      "bom-ref": "app:EPUB-MetaManager@1.0.0-dev.2",
+      "bom-ref": "app:EPUB-MetaManager@1.0.0-rc.1",
       "name": "EPUB MetaManager",
-      "version": "1.0.0-dev.2",
+      "version": "1.0.0-rc.1",
       "description": "Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, CBT, CB7, and CBR metadata.",
       "licenses": [
         {
@@ -35,7 +35,7 @@
       "type": "library",
       "bom-ref": "embedded:archive_service",
       "name": "archive_service",
-      "version": "1.0.0-dev.2",
+      "version": "1.0.0-rc.1",
       "description": "Shared bounded archive reading, security policies & lossless comic conversion",
       "scope": "required",
       "licenses": [

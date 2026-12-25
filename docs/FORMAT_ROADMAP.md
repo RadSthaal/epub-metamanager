@@ -2,7 +2,7 @@
 
 **EPUB MetaManager** uses a capability-driven document adapter architecture (`documents.py`) that separates metadata serialization from archive/compression container handling.
 
-## Currently Supported Formats (`integration/v1.0` — `1.0.0-dev.2`)
+## Currently Supported Formats (`v1.0.0-rc.1`)
 
 | Format | Container & Metadata Standard | Library & License | Cover Support | Notes & Safety Guarantees |
 |---|---|---|---|---|
@@ -16,7 +16,7 @@
 
 ## Historical Format Evaluations & Future Directions
 
-The assessments below document prior dependency, licensing, security, and write-reliability evaluations. In `1.0.0-dev.2` (`integration/v1.0`), `FB2.BZ2` and `FB2.XZ` read/write support and read-only `CB7`/`CBR` support (with lossless conversion to `CBZ`/`CBT`) are implemented; direct `CB7`/`CBR` writing, `MOBI`/`AZW3`, `CBA`, and audiobook formats remain unimplemented.
+The assessments below document prior dependency, licensing, security, and write-reliability evaluations. In `v1.0.0-rc.1`, `FB2.BZ2` and `FB2.XZ` read/write support and read-only `CB7`/`CBR` support (with lossless conversion to `CBZ`/`CBT`) are implemented; direct `CB7`/`CBR` writing, `MOBI`/`AZW3`, `CBA`, and audiobook formats remain unimplemented.
 
 ### 1. CB7 (7-Zip Comic Book Archive) — via `py7zr`
 - **Metadata standard:** `ComicInfo.xml` (can reuse `_ComicBookBase` and `_parse_comicinfo_xml` / `_build_comicinfo_xml`).

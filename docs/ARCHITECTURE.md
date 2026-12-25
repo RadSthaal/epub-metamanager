@@ -25,7 +25,7 @@ During `v1.0.0-beta.5` integration, infrastructure overlap across the codebase w
 - **Change proposals & approvals:** `mutations.py` governs disk-commit approvals (`persistence.Approval`), while `normalization.py` adapts `metadata_normalizer.Proposal` records into revision-bound, catalog-digest-bound staged updates that then pass through `mutations.py` on save.
 - **Reference Appearance Engine (deferred):** A standalone reference Appearance Engine (which reuses archive-reading patterns from `epub_audit`) was reviewed for architectural alignment and intentionally **not** integrated into `v1.0.0-beta.5`.
 
-## 3. Milestone 1 Shared Archive Infrastructure (`v1.0.0-dev.1`)
+## 3. Milestone 1 Shared Archive Infrastructure (`v1.0.0-rc.1`)
 
 The shared archive service (`archive_service/`) consolidates untrusted-container handling for comic archives (`CBZ`, `CBT`, `CB7`, `CBR`) and bounded single-stream decompression (`gzip`, `bzip2`, `xz`) while retaining the proven EPUB ZIP writer (`epub_metadata.py`) and independent `document_audit`/`epub_audit` validation readers.
 
@@ -33,7 +33,7 @@ Future shared-service work planned for later milestones (see [ROADMAP.md](../ROA
 1. **Shared Document Preview & Appearance Engine (Stage B–D):** Reusable chapter/section/comic preview, shared content search, and EPUB reading-appearance workflows built on detached read-only snapshots and `archive_service.session`.
 2. **Advanced Content Editing, Repair, Optimization & Batch Processing Profiles (Stage E–H):** Shared structured editing, conservative EPUB repair, lossless/approved image optimization, and declarative multi-step processing profiles routed through `operations.py`, `mutations.py`, and `persistence.py`.
 
-## 4. Integrated Document Workspace (`v1.0.0-dev.2`, Stages A–G)
+## 4. Integrated Document Workspace (`v1.0.0-rc.1`)
 
 - **Shared Document Foundation (`archive_service/session.py`, `document_protection.py`, `operations.py`):** Revision-pinned read-only resource sessions backed by a one-time full SHA-256 `persistence.Snapshot` plus kernel change-stamp (`os.fstat(fd).st_ctime_ns` + `lstat()` identity check), read-only protection analysis distinguishing `none`, `drm`, `unknown_encryption`, `font_obfuscation`, `password_pdf`, `signed_pdf`, `encrypted_archive`, and `inconclusive`, and a GUI-independent `OperationRegistry` shared across manual editing and batch processing.
 - **Shared Document Preview & Content Search (`document_preview.py`, `preview_widget.py`, `content_search.py`):** Offline, non-executing preview sessions (`EPUB`, `CBZ`/`CBT`/`CB7`/`CBR` via `ArchiveSession`, `FB2`, `PDF` Book Card/notice) with automatic handle release before writes/renames (`DEFAULT_PREVIEW_MANAGER.close_for_path()`), exact Unicode NFC/casefold/whitespace-collapse source-span search, and Preview "Find Selected" workflow.

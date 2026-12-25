@@ -1,6 +1,6 @@
 # Optional `libarchive` Runtime Distribution Assessment
 
-**Status:** Assessment complete (Stage A, `v1.0.0-dev.2`). **No native `libarchive` binary is bundled yet.**  
+**Status:** Assessment complete (`v1.0.0-rc.1`). **No native `libarchive` binary is bundled.**  
 Owner approval is required before bundling any new native runtime dependency into official release archives.
 
 ## 1. Current Baseline
