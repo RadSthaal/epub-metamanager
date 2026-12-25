@@ -137,6 +137,23 @@ class OptimizationItem:
     data: bytes
 
 
+def normalize_optimize_options(
+    mode: str = 'lossless',
+    quality: int = 82,
+    max_dimension: int | None = None,
+    allow_webp: bool = False,
+    approve_lossy: bool = False,
+) -> dict[str, Any]:
+    """Return canonical normalized optimizer options dict shared by GUI, registry, and service."""
+    return {
+        'mode': str(mode or 'lossless'),
+        'quality': int(quality),
+        'max_dimension': (int(max_dimension) if max_dimension is not None else None),
+        'allow_webp': bool(allow_webp),
+        'approve_lossy': bool(approve_lossy),
+    }
+
+
 @dataclass(frozen=True)
 class OptimizationReport:
     path: str
@@ -150,6 +167,7 @@ class OptimizationReport:
     committed: bool = False
     backup_path: str = ''
     validation_errors: int = 0
+    resource_keys: tuple[tuple, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -348,23 +366,21 @@ def optimize_epub_images(
     validate_native: bool = True,
     expected_snapshot: tx.Snapshot | None = None,
     expected_options: dict[str, Any] | None = None,
+    expected_resources: tuple[tuple, ...] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> OptimizationReport:
     """Plan or apply EPUB image optimization with approval gating and atomic backup commit."""
     if mode not in ('lossless', 'reader_compatible', 'modern', 'custom'):
         raise ValueError(f'Unknown optimization mode: {mode!r}')
     p = Path(epub_path).resolve()
+    cur_opts = normalize_optimize_options(mode, quality, max_dimension, allow_webp, approve_lossy)
     if not dry_run and expected_options is not None:
-        cur_opts = {
-            'mode': mode,
-            'quality': quality,
-            'max_dimension': max_dimension,
-            'allow_webp': bool(allow_webp),
-        }
-        if expected_options != cur_opts:
+        if {'approve_lossy': False, **expected_options} != cur_opts:
             raise tx.IntegrityError('Image optimization settings changed since preview. Run Dry Run Preview again.')
-    if not dry_run and expected_snapshot is not None:
-        expected_snapshot.verify()
+    if expected_snapshot is not None and tx.Snapshot.read(p) != expected_snapshot:
+        raise tx.IntegrityError('Target or revision does not match preview.')
+    if expected_resources is not None and expected_snapshot is None:
+        raise tx.IntegrityError('Reviewed resources require a bound source snapshot.')
     prot = dp.analyze_protection(p)
     if not prot.editable:
         raise tx.IntegrityError(prot.summary)
@@ -376,18 +392,26 @@ def optimize_epub_images(
         raise tx.IntegrityError('Modern (WebP) optimization is lossy and requires approve_lossy=True.')
 
     snap = tx.Snapshot.read(p)
+    if expected_snapshot is not None and expected_snapshot != snap:
+        raise tx.IntegrityError('Preview snapshot changed.')
+    keys: list[tuple] = []
+    orig_digests: dict[str, str] = {}
     proposals: list[OptimizationItem] = []
     warnings: list[str] = []
     if mode == 'modern':
         warnings.append('WebP images may not render on older dedicated e-readers.')
 
     with zipfile.ZipFile(p, 'r') as zf:
+        in_names = zf.namelist()
+        if len(in_names) != len(set(in_names)):
+            raise tx.IntegrityError('Source archive contains duplicate entry names.')
         orig_total = p.stat().st_size
         for zi in zf.infolist():
             if cancel and cancel():
                 raise tx.IntegrityError('Cancelled during image optimization scan.')
+            raw = zf.read(zi.filename)
+            orig_digests[zi.filename] = hashlib.sha256(raw).hexdigest()
             if zi.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')):
-                raw = zf.read(zi.filename)
                 opt = _optimize_one_image(
                     zi.filename, raw, mode=mode, quality=quality,
                     max_dimension=max_dimension, allow_webp=allow_webp,
@@ -396,8 +420,24 @@ def optimize_epub_images(
                 if opt is not None:
                     if opt.is_lossy and not approve_lossy:
                         raise tx.IntegrityError('Lossy transformation requires explicit approve_lossy=True.')
+                    keys.append((
+                        zi.filename, orig_digests[zi.filename],
+                        opt.new_entry, hashlib.sha256(opt.data).hexdigest(),
+                        opt.original_format, opt.new_format, opt.is_lossy,
+                    ))
                     proposals.append(opt)
 
+    snap.verify()
+    # Reject target output name collisions before staging
+    rename_map = {x.entry: x.new_entry for x in proposals if x.new_entry != x.entry}
+    if rename_map:
+        final_names = [rename_map.get(n, n) for n in orig_digests]
+        if len(final_names) != len(set(final_names)):
+            raise tx.IntegrityError('Image optimization would cause duplicate archive entry names.')
+
+    resources = tuple(keys)
+    if expected_resources is not None and resources != expected_resources:
+        raise tx.IntegrityError('Resource set or encoding changed since preview.')
     saved = sum(x.original_bytes - x.proposed_bytes for x in proposals)
     item_dicts = tuple(
         {
@@ -413,16 +453,15 @@ def optimize_epub_images(
             path=str(p), mode=mode, original_total_bytes=orig_total,
             proposed_total_bytes=max(0, orig_total - saved), bytes_saved=saved,
             changed_count=len(proposals), items=item_dicts, warnings=tuple(warnings),
-            committed=False,
+            resource_keys=resources, committed=False,
         )
 
-    rename_map = {x.entry: x.new_entry for x in proposals if x.new_entry != x.entry}
     replace_map = {x.entry: x for x in proposals}
 
     _close_open_preview(p)
     with tx.directory_lock(p.parent):
-        if expected_snapshot is not None:
-            expected_snapshot.verify()
+        if expected_snapshot is not None and tx.Snapshot.read(p) != expected_snapshot:
+            raise tx.IntegrityError('Target or revision changed before staging.')
         snap.verify()
         with tx.sibling(p, 'optimize', '.epub') as tmp:
             with zipfile.ZipFile(p, 'r') as zin:
@@ -454,24 +493,33 @@ def optimize_epub_images(
                             zout.writestr(nzi, raw)
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
+            # Independently reopen staged archive and verify exact approved resource outputs and unchanged members
+            with zipfile.ZipFile(tmp, 'r') as staged:
+                s_names = staged.namelist()
+                if len(s_names) != len(set(s_names)):
+                    raise tx.IntegrityError('Staged archive contains duplicate entry names.')
+                expected_final_names = {rename_map.get(n, n) for n in orig_digests}
+                if set(s_names) != expected_final_names:
+                    raise tx.IntegrityError('Staged archive entry set differs from reviewed plan.')
+                new_digest_by_name = {new_name: new_dig for _, _, new_name, new_dig, *_ in resources}
+                for sname, exp_dig in new_digest_by_name.items():
+                    if hashlib.sha256(staged.read(sname)).hexdigest() != exp_dig:
+                        raise tx.IntegrityError('Staged image differs from approved output.')
+                for orig_name, orig_dig in orig_digests.items():
+                    if orig_name in replace_map:
+                        continue
+                    if rename_map and (
+                        orig_name == opf_path
+                        or orig_name.lower().endswith(('.xhtml', '.html', '.svg', '.css'))
+                    ):
+                        continue
+                    if hashlib.sha256(staged.read(orig_name)).hexdigest() != orig_dig:
+                        raise tx.IntegrityError(f'Unexpected modification to unrelated resource: {orig_name}.')
             val_errs = 0
             if validate_native:
-                base = native_validation.validate_single_document(p, engine='native')
-                base_errs: Counter[tuple[str, str, str, str]] = Counter()
-                for o in base:
-                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                        raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
-                    for d in o.diagnostics:
-                        if d.severity in ('fatal', 'error'):
-                            base_errs[(o.engine, d.id, d.resource, d.message)] += 1
-                cand = native_validation.validate_single_document(tmp, engine='native')
-                cand_errs: Counter[tuple[str, str, str, str]] = Counter()
-                for o in cand:
-                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
-                    for d in o.diagnostics:
-                        if d.severity in ('fatal', 'error'):
-                            cand_errs[(o.engine, d.id, d.resource, d.message)] += 1
+                policy = native_validation.resolve_validation_policy(validate_native=True, require_epubcheck=False)
+                base_errs = native_validation.run_required_validation_gate(p, policy, stage='Baseline')
+                cand_errs = native_validation.run_required_validation_gate(tmp, policy, stage='Candidate')
                 val_errs = sum(cand_errs.values())
                 new_errs = cand_errs - base_errs
                 if new_errs:
@@ -482,6 +530,8 @@ def optimize_epub_images(
                     )
             if cancel and cancel():
                 raise tx.IntegrityError('Cancelled before publishing optimized images.')
+            cand_snap.verify()
+            snap.verify()
             saved_bak = tx.publish_backup(snap, p) if backup else None
             cand_snap.verify()
             snap.verify()
@@ -498,4 +548,5 @@ def optimize_epub_images(
         proposed_total_bytes=new_size, bytes_saved=orig_total - new_size,
         changed_count=len(proposals), items=item_dicts, warnings=tuple(warnings),
         committed=True, backup_path=(str(saved_bak) if saved_bak else ''), validation_errors=val_errs,
+        resource_keys=resources,
     )

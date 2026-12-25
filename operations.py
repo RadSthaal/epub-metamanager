@@ -134,12 +134,15 @@ class ApprovalLifecycle:
         *,
         current_config: Any,
         current_revision: str = '',
+        current_policy: tuple[bool, str, str] | None = None,
     ) -> bool:
         if self.closed or req is None:
             return False
         if self.active_request != req or req.generation != self.generation:
             return False
         if canonical_config_digest(current_config) != req.config_digest:
+            return False
+        if current_policy is not None and current_policy != req.validation_policy:
             return False
         if current_revision and req.document_revision and current_revision != req.document_revision:
             return False
@@ -148,12 +151,61 @@ class ApprovalLifecycle:
         self.active_request = None
         return True
 
+    def rebind_stronger_policy(
+        self,
+        *,
+        current_path: Path | str,
+        current_config: Any,
+        current_operation: str,
+        new_policy: tuple[bool, str, str],
+    ) -> bool:
+        """Issue a fresh generation when strictly strengthening policy on an unchanged approved plan."""
+        if self.closed or self.active_request is not None:
+            self.invalidate('policy_changed')
+            return False
+        req = self.approved_request
+        plan = self.approved_plan
+        if req is None or plan is None or req.generation != self.generation:
+            self.invalidate('policy_changed')
+            return False
+        norm_pol = (bool(new_policy[0]), str(new_policy[1] or ''), str(new_policy[2] or 'java'))
+        if not (norm_pol[0] and not req.validation_policy[0]):
+            self.invalidate('policy_changed')
+            return False
+        if current_operation != req.operation or _normalized_doc_id(current_path) != req.document_id:
+            self.invalidate('policy_changed')
+            return False
+        if canonical_config_digest(current_config) != req.config_digest:
+            self.invalidate('policy_changed')
+            return False
+        if req.document_revision:
+            try:
+                cur_rev = tx.Snapshot.read(current_path).digest.hex()
+            except Exception:
+                self.invalidate('policy_changed')
+                return False
+            if cur_rev != req.document_revision:
+                self.invalidate('policy_changed')
+                return False
+        self.generation += 1
+        self.approved_request = PlanRequest(
+            generation=self.generation,
+            operation=req.operation,
+            document_id=req.document_id,
+            document_revision=req.document_revision,
+            config_digest=req.config_digest,
+            validation_policy=norm_pol,
+        )
+        return True
+
     def verify_for_apply(
         self,
         *,
         current_path: Path | str,
         current_config: Any,
         check_disk_revision: bool = True,
+        current_policy: tuple[bool, str, str] | None = None,
+        current_operation: str | None = None,
     ) -> tuple[Any, str]:
         if self.closed:
             return None, 'Dialog is closed.'
@@ -163,6 +215,10 @@ class ApprovalLifecycle:
             return None, 'No current approved plan. Re-plan before applying.'
         if req.generation != self.generation:
             return None, 'Approved plan is superseded. Re-plan before applying.'
+        if current_operation is not None and current_operation != req.operation:
+            return None, 'Operation changed. Re-plan before applying.'
+        if current_policy is not None and current_policy != req.validation_policy:
+            return None, 'Validation policy changed. Re-plan before applying.'
         if _normalized_doc_id(current_path) != req.document_id:
             return None, 'Target document changed since planning. Re-plan before applying.'
         if canonical_config_digest(current_config) != req.config_digest:
@@ -269,6 +325,7 @@ class OperationPlan:
     notes: tuple[str, ...] = ()
     requires_confirmation: bool = False
     payload: dict[str, Any] = field(default_factory=dict)
+    reviewed_effects: tuple[Any, ...] = ()
 
     @property
     def is_noop(self) -> bool:
@@ -412,13 +469,29 @@ def _snapshot_for(doc_or_path: Any) -> tx.Snapshot | None:
     return None
 
 
-def _verify_plan_snapshot(plan: OperationPlan) -> str | None:
+def require_target(target: Path | str, expected: tx.Snapshot | None) -> tx.Snapshot:
+    """Verify target exists as a regular file matching the exact expected Snapshot identity and digest."""
+    if expected is None:
+        raise tx.IntegrityError('Reviewed source snapshot is missing.')
+    p = Path(target).resolve()
+    actual = tx.Snapshot.read(p)
+    if actual != expected:
+        raise tx.IntegrityError('Target or revision does not match reviewed plan.')
+    return actual
+
+
+def _verify_plan_snapshot(plan: OperationPlan, target_path: Path | None = None) -> str | None:
     if plan.source_snapshot is None:
         return None
     try:
-        plan.source_snapshot.verify()
+        if target_path is not None:
+            if plan.document_path.resolve() != target_path.resolve():
+                return 'Target document does not match reviewed plan.'
+            require_target(target_path, plan.source_snapshot)
+        else:
+            plan.source_snapshot.verify()
         return None
-    except tx.ExternalChange as exc:
+    except (tx.ExternalChange, tx.IntegrityError, OSError) as exc:
         return str(exc)
 
 
@@ -478,7 +551,7 @@ class MetadataEditOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'No metadata changes proposed.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -567,7 +640,7 @@ class AuthorSortOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'Author sort unchanged.', warnings=plan.notes)
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -628,7 +701,7 @@ class TitleSortOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'Title sort unchanged.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -813,7 +886,7 @@ class ArchiveConvertOperation(DocumentOperation):
         cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)
         if not cap.allowed:
             return OperationResult(self.capability.operation_id, src, 'refused', False, cap.reason)
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=src)
         if stale:
             return OperationResult(self.capability.operation_id, src, 'refused', False, stale)
         dst: Path = plan.payload['destination']
@@ -1012,7 +1085,7 @@ class AppearanceOperation(DocumentOperation):
         if plan.is_noop:
             msg = 'No appearance proposals selected.' if plan.payload.get('chosen_explicit') else 'No appearance proposals.'
             return OperationResult(self.capability.operation_id, path, 'noop', False, msg)
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1128,7 +1201,7 @@ class FindReplaceOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'No matching edits.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1211,7 +1284,7 @@ class ContentCleanupOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'No cleanup findings.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1284,7 +1357,7 @@ class EpubRepairOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'No unambiguous repairs proposed.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1321,13 +1394,22 @@ class ImageOptimizeOperation(DocumentOperation):
     def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
         import image_optimizer as iopt
         path = _doc_path(doc_or_path)
-        rep = iopt.optimize_epub_images(
-            path,
+        source = tx.Snapshot.read(path)
+        norm_opts = iopt.normalize_optimize_options(
             mode=str(params.get('mode') or 'lossless'),
             quality=int(params.get('quality', 82)),
             max_dimension=params.get('max_dimension'),
             allow_webp=bool(params.get('allow_webp', False)),
             approve_lossy=bool(params.get('approve_lossy', False)),
+        )
+        rep = iopt.optimize_epub_images(
+            path,
+            expected_snapshot=source,
+            mode=norm_opts['mode'],
+            quality=norm_opts['quality'],
+            max_dimension=norm_opts['max_dimension'],
+            allow_webp=norm_opts['allow_webp'],
+            approve_lossy=norm_opts['approve_lossy'],
             dry_run=True,
             cancel=ctx.is_cancelled,
         )
@@ -1338,8 +1420,14 @@ class ImageOptimizeOperation(DocumentOperation):
         )
         return OperationPlan(
             operation_id=self.capability.operation_id, document_path=path,
-            source_snapshot=_snapshot_for(doc_or_path), changes=changes, notes=rep.warnings,
-            payload={'params': dict(params), 'report': rep.to_dict()},
+            source_snapshot=source, changes=changes, notes=rep.warnings,
+            reviewed_effects=rep.resource_keys,
+            payload={
+                'params': dict(params),
+                'report': rep.to_dict(),
+                'resource_keys': rep.resource_keys,
+                'params_digest': canonical_config_digest(params),
+            },
         )
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
@@ -1352,7 +1440,7 @@ class ImageOptimizeOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'No beneficial image optimizations found.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1360,13 +1448,30 @@ class ImageOptimizeOperation(DocumentOperation):
                                    f'Would optimize {len(plan.changes)} image(s).', data={'report': plan.payload['report']})
         try:
             prm = plan.payload['params']
-            rep = iopt.optimize_epub_images(
-                path,
+            if (
+                plan.operation_id != self.capability.operation_id
+                or plan.source_snapshot is None
+                or plan.document_path.resolve() != path.resolve()
+                or canonical_config_digest(prm) != plan.payload.get('params_digest')
+            ):
+                raise tx.IntegrityError('Wrong image operation, target, or settings.')
+            norm_opts = iopt.normalize_optimize_options(
                 mode=str(prm.get('mode') or 'lossless'),
                 quality=int(prm.get('quality', 82)),
                 max_dimension=prm.get('max_dimension'),
                 allow_webp=bool(prm.get('allow_webp', False)),
                 approve_lossy=bool(prm.get('approve_lossy', False)),
+            )
+            rep = iopt.optimize_epub_images(
+                path,
+                expected_snapshot=plan.source_snapshot,
+                expected_options=norm_opts,
+                expected_resources=(plan.reviewed_effects or plan.payload.get('resource_keys')),
+                mode=norm_opts['mode'],
+                quality=norm_opts['quality'],
+                max_dimension=norm_opts['max_dimension'],
+                allow_webp=norm_opts['allow_webp'],
+                approve_lossy=norm_opts['approve_lossy'],
                 dry_run=False,
                 backup=ctx.backup,
                 cancel=ctx.is_cancelled,
@@ -1377,6 +1482,8 @@ class ImageOptimizeOperation(DocumentOperation):
                 backup_path=(Path(rep.backup_path) if rep.backup_path else None),
                 warnings=rep.warnings, data={'report': rep.to_dict()},
             )
+        except tx.IntegrityError as exc:
+            return OperationResult(self.capability.operation_id, path, 'refused', False, str(exc))
         except Exception as exc:
             return OperationResult(self.capability.operation_id, path, 'error', False, str(exc))
 
@@ -1425,7 +1532,7 @@ class EpubModernizeOperation(DocumentOperation):
         mplan = plan.payload['mod_plan']
         if not mplan.eligible:
             return OperationResult(self.capability.operation_id, path, 'skipped', False, mplan.reason)
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1498,7 +1605,7 @@ class MetadataNormalizeOperation(DocumentOperation):
             return OperationResult(self.capability.operation_id, path, 'refused', False, cap.reason)
         if plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False, 'No normalization proposals.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         if ctx.dry_run:
@@ -1566,7 +1673,7 @@ class FileRenameOperation(DocumentOperation):
         if plan.payload.get('status') == 'unchanged' or plan.is_noop:
             return OperationResult(self.capability.operation_id, path, 'noop', False,
                                    plan.notes[0] if plan.notes else 'Filename unchanged.')
-        stale = _verify_plan_snapshot(plan)
+        stale = _verify_plan_snapshot(plan, target_path=path)
         if stale:
             return OperationResult(self.capability.operation_id, path, 'refused', False, stale)
         rp = plan.payload['rename_plan']
