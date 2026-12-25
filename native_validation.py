@@ -9,6 +9,8 @@ incomplete, cancelled, unavailable, or unsupported checks as passed.
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import threading
@@ -994,6 +996,20 @@ def verify_validated_candidate(
         raise tx.IntegrityError('Candidate bytes changed after mandatory validation.')
 
 
+# Scoped observations of completed gates; an operation result alone is not validation evidence.
+_gate_observations: ContextVar = ContextVar("gate_observations", default=None)
+
+
+@contextmanager
+def observe_validation_gates():
+    observations = []
+    token = _gate_observations.set(observations)
+    try:
+        yield observations
+    finally:
+        _gate_observations.reset(token)
+
+
 def run_required_validation_gate(
     path: Path | str,
     policy: ValidationPolicy,
@@ -1013,6 +1029,8 @@ def run_required_validation_gate(
         )
     if not policy.enabled:
         return Counter()
+    observations = _gate_observations.get()
+    snap = tx.Snapshot.read(path) if observations is not None else None
     outcomes = validate_single_document(
         path,
         engine=policy.engine,
@@ -1021,4 +1039,10 @@ def run_required_validation_gate(
         limits=limits,
         cancel_event=cancel_event,
     )
-    return validate_gate_outcomes(outcomes, policy, stage=stage, cancel_exc_factory=cancel_exc_factory)
+    counts = validate_gate_outcomes(outcomes, policy, stage=stage, cancel_exc_factory=cancel_exc_factory)
+    if snap is not None:
+        snap.verify()
+        observations.append((stage, ValidatedCandidate(
+            snap.digest.hex(), policy, tuple(sorted(counts.items())),
+        ), limits))
+    return counts

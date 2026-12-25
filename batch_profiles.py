@@ -1157,7 +1157,8 @@ def execute_batch_profile(
                     before_cand_digest = tx.Snapshot.read(cand_path).digest if (not is_meta_op and not dry_run) else None
                     before_zip = _zip_entry_digests(cand_path) if (not is_meta_op and not dry_run) else {}
                     pl = op.plan(target_obj, step_params, ctx)
-                    rs = op.apply(target_obj, pl, ctx)
+                    with native_validation.observe_validation_gates() as gate_observations:
+                        rs = op.apply(target_obj, pl, ctx)
                 except Exception as exc:
                     aborted_err = f'{s.operation_id}: {exc}'
                     for cs in coalesced_steps:
@@ -1189,14 +1190,26 @@ def execute_batch_profile(
                                 k for k, v in after_zip.items() if before_zip.get(k) != v
                             )
                             mutated_entries.update(k for k in before_zip if k not in after_zip)
-                            # If this step internally validated untouched src -> after_cand_digest under step_pol,
-                            # record SHA-256-bound evidence so an unchanged single-step commit skips redundant re-validation.
+                            # Reuse actual completed gate evidence, never infer it from status or a post-step hash.
+                            observed_candidates = [(ev, lim) for stage, ev, lim in gate_observations if stage == 'Candidate']
+                            if observed_candidates and not any(ev.candidate_sha256 == after_cand_digest.hex() for ev, _ in observed_candidates):
+                                aborted_err = 'Candidate bytes changed after internal validation.'
+                                break
                             if step_pol is not None and is_validatable_ext and before_cand_digest == snap.digest:
-                                validated_evidence[step_pol] = native_validation.ValidatedCandidate(
-                                    candidate_sha256=after_cand_digest.hex(),
-                                    policy=step_pol,
-                                    error_counts=(),
-                                )
+                                for ev, lim in observed_candidates:
+                                    if ev.policy != step_pol or ev.candidate_sha256 != after_cand_digest.hex():
+                                        continue
+                                    base = next((b for stage, b, blim in gate_observations
+                                                 if stage == 'Baseline' and b.policy == step_pol and blim == lim
+                                                 and b.candidate_sha256 == snap.digest.hex()), None)
+                                    if base is None:
+                                        continue
+                                    if profile.policy.reject_new_errors and (ev.error_counter() - base.error_counter()):
+                                        continue
+                                    validated_evidence[step_pol] = ev
+                                    val_before_errs = max(val_before_errs, sum(base.error_counter().values()))
+                                    val_after_errs = max(val_after_errs, sum(ev.error_counter().values()))
+                                    break
                         if s.operation_id == 'epub.appearance' and isinstance(rs.data, dict) and rs.data.get('journal') is not None:
                             pending_journals.append(rs.data['journal'])
                 elif dry_run and is_meta_op and cand_doc is not None and pl.changes:
