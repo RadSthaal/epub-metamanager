@@ -1413,8 +1413,18 @@ class ImageOptimizeOperation(DocumentOperation):
             dry_run=True,
             cancel=ctx.is_cancelled,
         )
+        def _fmt_item_summary(it: dict[str, Any]) -> str:
+            base = f'{it["original_format"]}->{it["new_format"]}'
+            kind = it.get('transformation') or ('lossy' if it.get('is_lossy') else 'lossless')
+            if it.get('resized') and it.get('original_dimensions') and it.get('new_dimensions'):
+                ow, oh = it['original_dimensions']
+                nw, nh = it['new_dimensions']
+                label = 'lossy/resized' if it.get('codec_lossy') else 'resized/lossy'
+                return f'{base} ({ow}x{oh}->{nw}x{nh}, {label})'
+            return f'{base} ({kind})'
+
         changes = tuple(
-            ChangeItem(target=it['entry'], summary=f'{it["original_format"]}->{it["new_format"]}',
+            ChangeItem(target=it['entry'], summary=_fmt_item_summary(it),
                        old_value=it['original_bytes'], new_value=it['proposed_bytes'], kind='update')
             for it in rep.items
         )
@@ -1476,11 +1486,26 @@ class ImageOptimizeOperation(DocumentOperation):
                 backup=ctx.backup,
                 cancel=ctx.is_cancelled,
             )
+            item_warns: list[str] = list(rep.warnings)
+            for it in rep.items:
+                for w in (it.get('warnings') or ()):
+                    entry_w = f'{it["entry"]}: {w}'
+                    if entry_w not in item_warns:
+                        item_warns.append(entry_w)
+            resized_n = sum(1 for it in rep.items if it.get('resized'))
+            lossy_n = sum(1 for it in rep.items if it.get('is_lossy'))
+            qualifiers: list[str] = []
+            if resized_n:
+                qualifiers.append(f'{resized_n} resized/lossy')
+            elif lossy_n:
+                qualifiers.append(f'{lossy_n} lossy')
+            else:
+                qualifiers.append('lossless')
             return OperationResult(
                 self.capability.operation_id, path, 'applied', rep.committed,
-                f'Optimized {rep.changed_count} image(s), saved {rep.bytes_saved} bytes.',
+                f'Optimized {rep.changed_count} image(s) ({", ".join(qualifiers)}), saved {rep.bytes_saved} bytes.',
                 backup_path=(Path(rep.backup_path) if rep.backup_path else None),
-                warnings=rep.warnings, data={'report': rep.to_dict()},
+                warnings=tuple(item_warns), data={'report': rep.to_dict()},
             )
         except tx.IntegrityError as exc:
             return OperationResult(self.capability.operation_id, path, 'refused', False, str(exc))

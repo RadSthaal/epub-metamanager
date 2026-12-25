@@ -135,6 +135,10 @@ class OptimizationItem:
     is_lossy: bool
     warnings: tuple[str, ...]
     data: bytes
+    codec_lossy: bool = False
+    resized: bool = False
+    original_dimensions: tuple[int, int] = (0, 0)
+    new_dimensions: tuple[int, int] = (0, 0)
 
 
 def normalize_optimize_options(
@@ -201,56 +205,67 @@ def _optimize_one_image(
                 return None
             icc = im0.info.get('icc_profile')
             im = ImageOps.exif_transpose(im0)
+            orig_dims = (int(im.width), int(im.height))
             has_alpha = im.mode in ('RGBA', 'LA') or (im.mode == 'P' and 'transparency' in im.info)
+            resized = False
             if max_dimension and max(im.width, im.height) > max_dimension:
                 if not lossy_allowed:
                     return None
                 im.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+                resized = (im.size != orig_dims)
+            new_dims = (int(im.width), int(im.height))
 
             target_fmt = fmt
             new_name = name
-            is_lossy = False
+            codec_lossy = False
             warnings: list[str] = []
 
             if mode == 'lossless':
                 if fmt == 'PNG':
                     target_fmt = 'PNG'
-                    is_lossy = False
+                    codec_lossy = False
                 elif fmt == 'JPEG':
                     target_fmt = 'JPEG'
-                    is_lossy = False
+                    codec_lossy = False
                 else:
                     return None
             elif mode == 'reader_compatible':
                 if fmt == 'WEBP':
                     target_fmt = 'PNG' if has_alpha else 'JPEG'
                     new_name = str(Path(name).with_suffix('.png' if has_alpha else '.jpg')).replace('\\', '/')
-                    is_lossy = (target_fmt == 'JPEG')
+                    codec_lossy = (target_fmt == 'JPEG')
                 elif fmt == 'JPEG' and lossy_allowed:
                     target_fmt = 'JPEG'
-                    is_lossy = True
+                    codec_lossy = True
                 elif fmt == 'PNG':
                     target_fmt = 'PNG'
-                    is_lossy = False
+                    codec_lossy = False
                 else:
                     return None
             elif mode == 'modern' or (mode == 'custom' and allow_webp):
                 if allow_webp and lossy_allowed:
                     target_fmt = 'WEBP'
                     new_name = str(Path(name).with_suffix('.webp')).replace('\\', '/')
-                    is_lossy = True
+                    codec_lossy = True
                     warnings.append('WebP may not display on older dedicated e-readers.')
                 else:
                     return None
             elif mode == 'custom':
                 if fmt == 'JPEG' and lossy_allowed:
                     target_fmt = 'JPEG'
-                    is_lossy = True
+                    codec_lossy = True
                 elif fmt == 'PNG':
                     target_fmt = 'PNG'
-                    is_lossy = False
+                    codec_lossy = False
                 else:
                     return None
+
+            is_lossy = bool(codec_lossy or resized)
+            if resized:
+                warnings.append(
+                    f'Resized from {orig_dims[0]}x{orig_dims[1]} to {new_dims[0]}x{new_dims[1]} '
+                    '(resolution reduced; discards pixels).'
+                )
 
             buf = io.BytesIO()
             save_kw: dict[str, Any] = {}
@@ -277,7 +292,7 @@ def _optimize_one_image(
                 return None
             if target_fmt == fmt and (saved_bytes / max(1, len(raw))) < _MIN_SAVINGS_RATIO:
                 return None
-            if not is_lossy and target_fmt == 'PNG':
+            if not codec_lossy and target_fmt == 'PNG':
                 with Image.open(io.BytesIO(candidate)) as check_im:
                     check_t = ImageOps.exif_transpose(check_im)
                     if (
@@ -295,6 +310,10 @@ def _optimize_one_image(
                 is_lossy=is_lossy,
                 warnings=tuple(warnings),
                 data=candidate,
+                codec_lossy=codec_lossy,
+                resized=resized,
+                original_dimensions=orig_dims,
+                new_dimensions=new_dims,
             )
     except Exception:
         return None
@@ -439,12 +458,31 @@ def optimize_epub_images(
     if expected_resources is not None and resources != expected_resources:
         raise tx.IntegrityError('Resource set or encoding changed since preview.')
     saved = sum(x.original_bytes - x.proposed_bytes for x in proposals)
+
+    def _transform_kind(x: OptimizationItem) -> str:
+        if x.codec_lossy and x.resized:
+            return 'lossy_resized'
+        if x.resized:
+            return 'resized'
+        if x.codec_lossy:
+            return 'lossy'
+        return 'lossless'
+
+    resized_cnt = sum(1 for x in proposals if x.resized)
+    if resized_cnt:
+        warnings.append(f'{resized_cnt} image(s) resized (resolution reduced; discards pixels).')
     item_dicts = tuple(
         {
             'entry': x.entry, 'new_entry': x.new_entry,
             'original_format': x.original_format, 'new_format': x.new_format,
             'original_bytes': x.original_bytes, 'proposed_bytes': x.proposed_bytes,
-            'is_lossy': x.is_lossy, 'warnings': list(x.warnings),
+            'is_lossy': x.is_lossy,
+            'codec_lossy': x.codec_lossy,
+            'resized': x.resized,
+            'original_dimensions': list(x.original_dimensions),
+            'new_dimensions': list(x.new_dimensions),
+            'transformation': _transform_kind(x),
+            'warnings': list(x.warnings),
         }
         for x in proposals
     )
