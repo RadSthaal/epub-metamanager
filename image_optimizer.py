@@ -71,7 +71,8 @@ class ResourceAnalysis:
 
 def analyze_epub_resources(epub_path: Path | str) -> ResourceAnalysis:
     """Trace resource reachability across OPF, XHTML, CSS url(), SVG, and SMIL plus exact duplicates."""
-    p = Path(epub_path).resolve()
+    raw_p = Path(epub_path).absolute()
+    p = raw_p.parent.resolve() / raw_p.name
     with zipfile.ZipFile(p, 'r') as zf:
         names = [n for n in zf.namelist() if not n.endswith('/')]
         name_set = set(names)
@@ -391,7 +392,8 @@ def optimize_epub_images(
     """Plan or apply EPUB image optimization with approval gating and atomic backup commit."""
     if mode not in ('lossless', 'reader_compatible', 'modern', 'custom'):
         raise ValueError(f'Unknown optimization mode: {mode!r}')
-    p = Path(epub_path).resolve()
+    raw_p = Path(epub_path).absolute()
+    p = raw_p.parent.resolve() / raw_p.name
     cur_opts = normalize_optimize_options(mode, quality, max_dimension, allow_webp, approve_lossy)
     if not dry_run and expected_options is not None:
         if {'approve_lossy': False, **expected_options} != cur_opts:

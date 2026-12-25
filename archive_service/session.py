@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import tarfile
 import threading
 import zipfile
@@ -109,8 +110,9 @@ class ArchiveSession:
                 raise tx.ExternalChange('Archive file changed on disk while pinning session.')
             stamp = _kernel_stamp(fst)
             self._kernel_stamp = stamp
-            # Enable fast kernel-stamp verification only when fstat provides a positive ctime_ns.
-            self._fast_verify_supported = stamp[4] > 0
+            # On Windows Python < 3.12, fstat().st_ctime_ns reports CreationTime rather than NTFS ChangeTime,
+            # so same-size in-place overwrites with restored mtime would not advance it; fall back to full SHA-256.
+            self._fast_verify_supported = stamp[4] > 0 and not (os.name == 'nt' and sys.version_info < (3, 12))
 
             end = self.path.lstat()
             if not stat.S_ISREG(end.st_mode) or tx._identity(end) != self.snapshot.identity:

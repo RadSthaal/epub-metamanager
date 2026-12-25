@@ -172,15 +172,24 @@ def test_archive_session_cbz_and_cbt_warm_reads_avoid_full_rehash(tmp_path):
                 assert sess.read_bytes(name) == expected
             assert sess.stats.cache_misses == len(pages)
             assert sess.stats.cache_hits == 0
-            assert sess.stats.full_hash_verifications == 0
-            # Warm repeated reads must hit cache without full-archive SHA-256 re-hashing
-            for name, expected in pages.items():
-                assert sess.read_bytes(name) == expected
-            assert sess.stats.cache_hits == len(pages)
-            assert sess.stats.full_hash_verifications == 0
-            assert sess.stats.pinned_verifications >= len(pages) * 2
-            sess.verify_full()
-            assert sess.stats.full_hash_verifications == 1
+            if sess._fast_verify_supported:
+                assert sess.stats.full_hash_verifications == 0
+                # Warm repeated reads must hit cache without full-archive SHA-256 re-hashing
+                for name, expected in pages.items():
+                    assert sess.read_bytes(name) == expected
+                assert sess.stats.cache_hits == len(pages)
+                assert sess.stats.full_hash_verifications == 0
+                assert sess.stats.pinned_verifications >= len(pages) * 2
+                sess.verify_full()
+                assert sess.stats.full_hash_verifications == 1
+            else:
+                for name, expected in pages.items():
+                    assert sess.read_bytes(name) == expected
+                assert sess.stats.cache_hits == len(pages)
+                before_full = sess.stats.full_hash_verifications
+                assert before_full >= len(pages) * 2
+                sess.verify_full()
+                assert sess.stats.full_hash_verifications == before_full + 1
 
 
 def test_archive_session_respects_cache_bounds_and_evicts(tmp_path):
@@ -214,7 +223,7 @@ def test_archive_session_detects_replacement_and_same_size_restored_mtime_overwr
     else:
         with archive_service.open_archive_session(cbz, cache=cache) as sess:
             assert sess.read_bytes('001.jpg') == pages['001.jpg']
-            assert sess.stats.pinned_verifications >= 2
+            assert (sess.stats.pinned_verifications >= 2 if sess._fast_verify_supported else sess.stats.full_hash_verifications >= 2)
         replacement = _make_cbz(tmp_path / 'rep.cbz', {'001.jpg': b'Z' * 4096, '002.jpg': b'Y' * 4096})
         os.replace(replacement, cbz)
         with archive_service.open_archive_session(cbz, cache=cache) as sess2:

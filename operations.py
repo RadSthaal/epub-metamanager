@@ -1393,7 +1393,8 @@ class ImageOptimizeOperation(DocumentOperation):
 
     def plan(self, doc_or_path: Any, params: dict[str, Any], ctx: OperationContext) -> OperationPlan:
         import image_optimizer as iopt
-        path = _doc_path(doc_or_path)
+        raw_p = _doc_path(doc_or_path).absolute()
+        path = raw_p.parent.resolve() / raw_p.name
         source = tx.Snapshot.read(path)
         norm_opts = iopt.normalize_optimize_options(
             mode=str(params.get('mode') or 'lossless'),
@@ -1442,7 +1443,8 @@ class ImageOptimizeOperation(DocumentOperation):
 
     def apply(self, doc_or_path: Any, plan: OperationPlan, ctx: OperationContext) -> OperationResult:
         import image_optimizer as iopt
-        path = _doc_path(doc_or_path)
+        raw_p = _doc_path(doc_or_path).absolute()
+        path = raw_p.parent.resolve() / raw_p.name
         if ctx.is_cancelled():
             return OperationResult(self.capability.operation_id, path, 'cancelled', False, 'Cancelled.')
         cap = self.check_capability(doc_or_path, allow_signed_pdf=ctx.allow_signed_pdf)

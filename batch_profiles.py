@@ -592,7 +592,7 @@ def _predict_post_edit_doc_for_rename(
 
     # Candidate path: run ordered metadata and file-level metadata-affecting steps on a private temp copy
     with tempfile.TemporaryDirectory(prefix='epubmm-preflight-') as td:
-        cand = Path(td) / src.name
+        cand = Path(td).resolve() / src.name
         shutil.copyfile(src, cand)
         cand_doc = None
         meta_dirty = False
@@ -865,7 +865,7 @@ def execute_batch_profile(
 
         # Run all compatible steps in configured order against ONE private candidate copy
         with tempfile.TemporaryDirectory(prefix='epubmm-batch-') as td:
-            cand_path = Path(td) / src.name
+            cand_path = Path(td).resolve() / src.name
             shutil.copyfile(src, cand_path)
             cand_mutated = False
             meta_dirty = False
