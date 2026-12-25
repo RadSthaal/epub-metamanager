@@ -394,6 +394,42 @@ def _validation_error_counts(outcomes) -> Counter[tuple[str, str, str, str]]:
     return counts
 
 
+def _extract_step_mandatory_policy(
+    step: ProfileStep,
+    profile_policy: ProfilePolicy,
+    settings: dict[str, Any] | None,
+) -> tuple[native_validation.ValidationPolicy | None, str]:
+    """Return (ValidationPolicy | None, error_message) for a validation or mutating step."""
+    if step.operation_id == 'validation.native':
+        eng = str(step.params.get('engine') or 'native').strip().lower()
+        if eng not in ('native', 'epubcheck', 'both'):
+            return None, f'Unknown validation engine: {eng!r}'
+        jar = str(step.params.get('epubcheck_jar') or profile_policy.epubcheck_jar or '').strip()
+        java = str(step.params.get('java_path') or profile_policy.java_path or 'java').strip() or 'java'
+        req_ec = eng in ('epubcheck', 'both')
+        return native_validation.ValidationPolicy(
+            validate_native=(eng in ('native', 'both')),
+            require_epubcheck=req_ec,
+            epubcheck_jar=(jar if req_ec else ''),
+            java_path=java,
+        ), ''
+    req_ec = bool(step.params.get('require_epubcheck', False))
+    raw_jar = str(step.params.get('epubcheck_jar') or '').strip()
+    if not req_ec and not raw_jar:
+        return None, ''
+    explicit_jar = 'epubcheck_jar' in step.params
+    java = str(step.params.get('java_path') or profile_policy.java_path or 'java').strip() or 'java'
+    pol = native_validation.resolve_validation_policy(
+        validate_native=bool(step.params.get('validate_native', True)),
+        require_epubcheck=req_ec,
+        epubcheck_jar=raw_jar,
+        java_path=java,
+        settings=settings,
+        explicit_jar_key=explicit_jar,
+    )
+    return pol, ''
+
+
 def _check_validation_outcomes(outcomes, requested_engine: str) -> tuple[bool, str, bool]:
     """Return (ok, error_message, was_cancelled) verifying exact requested engines completed cleanly."""
     expected = ('native', 'epubcheck') if requested_engine == 'both' else (requested_engine,)
@@ -798,9 +834,8 @@ def execute_batch_profile(
         snap = tx.Snapshot.read(src)
         step_outcomes: list[StepOutcome] = []
         rename_step = None
-        val_steps: list[ProfileStep] = []
-        mut_steps: list[ProfileStep] = []
         read_steps: list[ProfileStep] = []
+        exec_steps: list[ProfileStep] = []
 
         step_check_map = {sid: (ok, reason) for sid, _oid, ok, reason in pf.step_checks}
         for s in enabled_steps:
@@ -811,14 +846,14 @@ def execute_batch_profile(
             if s.operation_id == 'file.rename':
                 rename_step = s
             elif s.operation_id == 'validation.native':
-                val_steps.append(s)
+                exec_steps.append(s)
             elif (
                 not reg.get(s.operation_id).capability.mutates_document
                 or (s.operation_id == 'epub.appearance' and str(s.params.get('mode', 'preview')).lower() == 'preview')
             ):
                 read_steps.append(s)
             else:
-                mut_steps.append(s)
+                exec_steps.append(s)
 
         # Read-only pre-steps
         for s in read_steps:
@@ -828,7 +863,7 @@ def execute_batch_profile(
             rs = op.apply(src, pl, ctx)
             step_outcomes.append(StepOutcome(s.step_id, s.operation_id, rs.status, rs.summary, rs.warnings))
 
-        # Run all compatible mutating steps against ONE private candidate copy
+        # Run all compatible steps in configured order against ONE private candidate copy
         with tempfile.TemporaryDirectory(prefix='epubmm-batch-') as td:
             cand_path = Path(td) / src.name
             shutil.copyfile(src, cand_path)
@@ -843,51 +878,164 @@ def execute_batch_profile(
             mutating_op_ids: set[str] = set()
             dry_rename_fields: dict[str, Any] | None = None
             source_keys_all = {os.path.normcase(str(pf_i.path)) for pf_i in preflights}
-
-            # Build complete list of requested validation runs (never silently downgrading EPUBCheck!)
-            val_requests: list[tuple[ProfileStep | None, str, str, str]] = []
-            for vs in val_steps:
-                eng = str(vs.params.get('engine') or 'native').strip().lower()
-                if eng not in ('native', 'epubcheck', 'both'):
-                    aborted_err = f'Unknown validation engine: {eng!r}'
-                    step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'refused', aborted_err))
-                    break
-                jar = str(vs.params.get('epubcheck_jar') or profile.policy.epubcheck_jar or '').strip()
-                java = str(vs.params.get('java_path') or profile.policy.java_path or 'java').strip()
-                val_requests.append((vs, eng, jar, java))
-
-            # Run baseline validation per requested engine (or native default when reject_new_errors=True)
-            base_counts_by_req: dict[int, Counter[tuple[str, str, str, str]]] = {}
             is_validatable_ext = src.name.lower().endswith(('.epub', '.fb2', '.cbz', '.cbt'))
-            if not aborted_err and is_validatable_ext:
-                reqs_for_base = val_requests if val_requests else (
-                    [(None, 'native', '', profile.policy.java_path)] if profile.policy.reject_new_errors else []
-                )
-                for r_i, (vs, eng, jar, java) in enumerate(reqs_for_base):
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancelled_all = True
-                        aborted_cancelled = True
-                        aborted_err = 'Cancelled before baseline validation.'
-                        break
-                    base_val = native_validation.validate_single_document(
-                        src, engine=eng, epubcheck_jar=jar, java_path=java, cancel_event=cancel_event,
-                    )
-                    ok_v, err_v, was_c = _check_validation_outcomes(base_val, eng)
-                    if not ok_v:
-                        aborted_err = err_v
-                        aborted_cancelled = was_c
+
+            # Track active mandatory validation policies & SHA-256-bound validation evidence
+            active_mandatory_policies: list[native_validation.ValidationPolicy] = []
+            baseline_by_policy: dict[native_validation.ValidationPolicy, Counter[tuple[str, str, str, str]]] = {}
+            validated_evidence: dict[native_validation.ValidationPolicy, native_validation.ValidatedCandidate] = {}
+
+            def _register_policy(pol: native_validation.ValidationPolicy) -> None:
+                if pol.enabled and pol not in active_mandatory_policies:
+                    active_mandatory_policies.append(pol)
+
+            def _flush_meta_if_dirty() -> str:
+                nonlocal meta_dirty, cand_doc, cand_mutated, dry_rename_fields
+                if not meta_dirty or cand_doc is None:
+                    return ''
+                if not dry_run:
+                    try:
+                        before_meta_zip = _zip_entry_digests(cand_path)
+                        if getattr(cand_doc, 'is_signed', False):
+                            cand_doc.save(backup=False, allow_signed=profile.policy.allow_signed_pdf)
+                        else:
+                            cand_doc.save(backup=False)
+                        after_meta_zip = _zip_entry_digests(cand_path)
+                        mutated_entries.update(
+                            k for k, v in after_meta_zip.items() if before_meta_zip.get(k) != v
+                        )
+                        mutated_entries.update(k for k in before_meta_zip if k not in after_meta_zip)
+                        mutated_entries.add('__metadata__')
+                        mutating_op_ids.add('metadata.flush')
+                        cand_mutated = True
+                    except Exception as exc:
+                        return f'Metadata save failed on candidate: {exc}'
+                else:
+                    dry_rename_fields = copy.deepcopy(cand_doc.fields)
+                    mutated_entries.add('__metadata__')
+                meta_dirty = False
+                cand_doc = None
+                return ''
+
+            def _ensure_validated(
+                target_file: Path,
+                pol: native_validation.ValidationPolicy,
+                *,
+                is_mutated: bool,
+                step_for_outcome: ProfileStep | None = None,
+            ) -> tuple[bool, str, bool, int]:
+                nonlocal cancelled_all, val_before_errs, val_after_errs
+                if not pol.enabled:
+                    return True, '', False, 0
+                cur_snap = tx.Snapshot.read(target_file)
+                existing_ev = validated_evidence.get(pol)
+                if (
+                    existing_ev is not None
+                    and existing_ev.candidate_sha256 == cur_snap.digest.hex()
+                    and existing_ev.policy == pol
+                ):
+                    cur_errs = sum(existing_ev.error_counter().values())
+                    if step_for_outcome is not None:
+                        step_outcomes.append(StepOutcome(
+                            step_for_outcome.step_id, step_for_outcome.operation_id,
+                            'applied' if not dry_run else 'dry_run',
+                            f'Validation complete ({pol.engine}): {cur_errs} error(s).',
+                        ))
+                    return True, '', False, cur_errs
+
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_all = True
+                    msg = 'Cancelled before validation.'
+                    if step_for_outcome is not None:
+                        step_outcomes.append(StepOutcome(step_for_outcome.step_id, step_for_outcome.operation_id, 'cancelled', msg))
+                    return False, msg, True, 0
+
+                if pol not in baseline_by_policy:
+                    try:
+                        base_cnt = native_validation.run_required_validation_gate(
+                            src, pol, stage='Baseline', cancel_event=cancel_event,
+                        )
+                    except tx.IntegrityError as exc:
+                        msg = str(exc)
+                        was_c = 'cancelled' in msg.lower()
                         if was_c:
                             cancelled_all = True
-                        if vs is not None:
-                            step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled' if was_c else 'refused', err_v))
+                        if step_for_outcome is not None:
+                            step_outcomes.append(StepOutcome(
+                                step_for_outcome.step_id, step_for_outcome.operation_id,
+                                'cancelled' if was_c else 'refused', msg,
+                            ))
+                        return False, msg, was_c, 0
+                    baseline_by_policy[pol] = base_cnt
+                    val_before_errs = max(val_before_errs, sum(base_cnt.values()))
+
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_all = True
+                    msg = 'Cancelled before candidate validation.'
+                    if step_for_outcome is not None:
+                        step_outcomes.append(StepOutcome(step_for_outcome.step_id, step_for_outcome.operation_id, 'cancelled', msg))
+                    return False, msg, True, 0
+
+                try:
+                    ev = native_validation.validate_candidate_with_evidence(
+                        target_file, pol, stage='Candidate', cancel_event=cancel_event,
+                    )
+                except tx.IntegrityError as exc:
+                    msg = str(exc)
+                    was_c = 'cancelled' in msg.lower()
+                    if was_c:
+                        cancelled_all = True
+                    if step_for_outcome is not None:
+                        step_outcomes.append(StepOutcome(
+                            step_for_outcome.step_id, step_for_outcome.operation_id,
+                            'cancelled' if was_c else 'refused', msg,
+                        ))
+                    return False, msg, was_c, 0
+
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_all = True
+                    msg = 'Cancelled after candidate validation.'
+                    if step_for_outcome is not None:
+                        step_outcomes.append(StepOutcome(step_for_outcome.step_id, step_for_outcome.operation_id, 'cancelled', msg))
+                    return False, msg, True, 0
+
+                cand_counts = ev.error_counter()
+                cur_errs = sum(cand_counts.values())
+                val_after_errs = max(val_after_errs, cur_errs)
+                if step_for_outcome is not None:
+                    step_outcomes.append(StepOutcome(
+                        step_for_outcome.step_id, step_for_outcome.operation_id,
+                        'applied' if not dry_run else 'dry_run',
+                        f'Validation complete ({pol.engine}): {cur_errs} error(s).',
+                    ))
+                base_counts = baseline_by_policy.get(pol, Counter())
+                if is_mutated and profile.policy.reject_new_errors and (cand_counts - base_counts):
+                    sample = sorted((cand_counts - base_counts).keys())[0]
+                    return False, f'Validation regression refused ({sample[0]}): {sample[1]} ({sample[3]})', False, cur_errs
+                validated_evidence[pol] = ev
+                return True, '', False, cur_errs
+
+            # Pre-register all mandatory policies from configured validation/mutating steps on validatable docs
+            if is_validatable_ext:
+                for st in exec_steps:
+                    pol, pol_err = _extract_step_mandatory_policy(st, profile.policy, settings)
+                    if pol_err:
+                        aborted_err = pol_err
+                        step_outcomes.append(StepOutcome(st.step_id, st.operation_id, 'refused', pol_err))
                         break
-                    cnt = _validation_error_counts(base_val)
-                    base_counts_by_req[r_i] = cnt
-                    val_before_errs = max(val_before_errs, sum(cnt.values()))
+                    if pol is not None:
+                        _register_policy(pol)
+
+            # Fail fast if any explicit validation.native step is unconfigured/unavailable before mutating
+            if not aborted_err and is_validatable_ext:
+                for pol in active_mandatory_policies:
+                    if pol.require_epubcheck and not pol.epubcheck_jar:
+                        aborted_err = 'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
+                        break
 
             mutated_entries: set[str] = set()
             consumed_step_ids: set[str] = set()
-            for s_idx, s in enumerate(mut_steps):
+            for s_idx, s in enumerate(exec_steps):
                 if aborted_err:
                     break
                 if s.step_id in consumed_step_ids:
@@ -898,26 +1046,36 @@ def execute_batch_profile(
                     aborted_err = 'Cancelled.'
                     step_outcomes.append(StepOutcome(s.step_id, s.operation_id, 'cancelled', 'Cancelled.'))
                     break
+                if s.operation_id == 'validation.native':
+                    if is_validatable_ext:
+                        ferr = _flush_meta_if_dirty()
+                        if ferr:
+                            aborted_err = ferr
+                            break
+                        pol, _ = _extract_step_mandatory_policy(s, profile.policy, settings)
+                        if pol is not None:
+                            target_val = cand_path if (cand_mutated and not dry_run) else src
+                            ok_v, err_v, was_c, _ = _ensure_validated(
+                                target_val, pol, is_mutated=cand_mutated, step_for_outcome=s,
+                            )
+                            if not ok_v:
+                                aborted_err = err_v
+                                aborted_cancelled = was_c
+                                break
+                    else:
+                        step_outcomes.append(StepOutcome(
+                            s.step_id, s.operation_id, 'skipped', 'Validation not applicable for this format.',
+                        ))
+                    continue
+
                 op = reg.get(s.operation_id)
                 is_meta_op = s.operation_id in _METADATA_OP_IDS
                 # Flush staged metadata before non-metadata file operations run on cand_path
-                if not is_meta_op and meta_dirty and cand_doc is not None:
-                    if not dry_run:
-                        before_meta_zip = _zip_entry_digests(cand_path)
-                        cand_doc.save(backup=False)
-                        after_meta_zip = _zip_entry_digests(cand_path)
-                        mutated_entries.update(
-                            k for k, v in after_meta_zip.items() if before_meta_zip.get(k) != v
-                        )
-                        mutated_entries.update(k for k in before_meta_zip if k not in after_meta_zip)
-                        mutated_entries.add('__metadata__')
-                        mutating_op_ids.add('metadata.flush')
-                        cand_mutated = True
-                    else:
-                        dry_rename_fields = copy.deepcopy(cand_doc.fields)
-                        mutated_entries.add('__metadata__')
-                    meta_dirty = False
-                    cand_doc = None
+                if not is_meta_op:
+                    ferr = _flush_meta_if_dirty()
+                    if ferr:
+                        aborted_err = ferr
+                        break
 
                 step_params = dict(s.params)
                 coalesced_steps: list[ProfileStep] = [s]
@@ -951,7 +1109,7 @@ def execute_batch_profile(
                             step_outcomes.append(StepOutcome(s.step_id, s.operation_id, 'refused', aborted_err))
                             break
                         # Look ahead through consecutive cleanup/metadata steps sharing the same ScanConfig
-                        for nxt in mut_steps[s_idx + 1:]:
+                        for nxt in exec_steps[s_idx + 1:]:
                             if nxt.operation_id != 'content.cleanup':
                                 break
                             if nxt.params.get('approved_ids') is None:
@@ -990,6 +1148,7 @@ def execute_batch_profile(
                 else:
                     target_obj = cand_path
 
+                step_pol, _ = _extract_step_mandatory_policy(s, profile.policy, settings)
                 ctx = ops.OperationContext(
                     dry_run=dry_run, backup=False, allow_signed_pdf=profile.policy.allow_signed_pdf,
                     cancel_event=cancel_event, settings=(settings or {}),
@@ -1030,6 +1189,14 @@ def execute_batch_profile(
                                 k for k, v in after_zip.items() if before_zip.get(k) != v
                             )
                             mutated_entries.update(k for k in before_zip if k not in after_zip)
+                            # If this step internally validated untouched src -> after_cand_digest under step_pol,
+                            # record SHA-256-bound evidence so an unchanged single-step commit skips redundant re-validation.
+                            if step_pol is not None and is_validatable_ext and before_cand_digest == snap.digest:
+                                validated_evidence[step_pol] = native_validation.ValidatedCandidate(
+                                    candidate_sha256=after_cand_digest.hex(),
+                                    policy=step_pol,
+                                    error_counts=(),
+                                )
                         if s.operation_id == 'epub.appearance' and isinstance(rs.data, dict) and rs.data.get('journal') is not None:
                             pending_journals.append(rs.data['journal'])
                 elif dry_run and is_meta_op and cand_doc is not None and pl.changes:
@@ -1045,19 +1212,10 @@ def execute_batch_profile(
                         pass
 
             # Flush any trailing staged metadata ONCE into the candidate
-            if not aborted_err and meta_dirty and cand_doc is not None:
-                if not dry_run:
-                    try:
-                        if getattr(cand_doc, 'is_signed', False):
-                            cand_doc.save(backup=False, allow_signed=profile.policy.allow_signed_pdf)
-                        else:
-                            cand_doc.save(backup=False)
-                        mutating_op_ids.add('metadata.flush')
-                        cand_mutated = True
-                    except Exception as exc:
-                        aborted_err = f'Metadata save failed on candidate: {exc}'
-                else:
-                    dry_rename_fields = copy.deepcopy(cand_doc.fields)
+            if not aborted_err:
+                ferr = _flush_meta_if_dirty()
+                if ferr:
+                    aborted_err = ferr
 
             # D10: Compute post-edit rename destination and check collisions BEFORE validation/commit!
             post_rename_plan = None
@@ -1118,51 +1276,24 @@ def execute_batch_profile(
                     aborted_err = f'Rename preflight error: {exc}'
                     step_outcomes.append(StepOutcome(rename_step.step_id, rename_step.operation_id, 'refused', aborted_err))
 
-            # Validation step / regression gate on the single combined candidate (D04)
-            if not aborted_err and (val_requests or (cand_mutated and profile.policy.reject_new_errors)):
+            # Final mandatory validation gate on the combined candidate (R3-F)
+            if not aborted_err and is_validatable_ext:
+                if cand_mutated and profile.policy.reject_new_errors and not any(
+                    pol.validate_native for pol in active_mandatory_policies
+                ):
+                    _register_policy(native_validation.ValidationPolicy(
+                        validate_native=True, require_epubcheck=False,
+                        epubcheck_jar='', java_path=profile.policy.java_path or 'java',
+                    ))
                 target_val = cand_path if (cand_mutated and not dry_run) else src
-                if is_validatable_ext:
-                    reqs_for_cand = val_requests if val_requests else [(None, 'native', '', profile.policy.java_path)]
-                    for r_i, (vs, eng, jar, java) in enumerate(reqs_for_cand):
-                        if cancel_event is not None and cancel_event.is_set():
-                            cancelled_all = True
-                            aborted_cancelled = True
-                            aborted_err = 'Cancelled before candidate validation.'
-                            if vs is not None:
-                                step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled', aborted_err))
-                            break
-                        cand_val = native_validation.validate_single_document(
-                            target_val, engine=eng, epubcheck_jar=jar, java_path=java, cancel_event=cancel_event,
-                        )
-                        if cancel_event is not None and cancel_event.is_set():
-                            cancelled_all = True
-                            aborted_cancelled = True
-                            aborted_err = 'Cancelled after candidate validation.'
-                            if vs is not None:
-                                step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled', aborted_err))
-                            break
-                        ok_v, err_v, was_c = _check_validation_outcomes(cand_val, eng)
-                        if not ok_v:
-                            aborted_err = err_v
-                            aborted_cancelled = was_c
-                            if was_c:
-                                cancelled_all = True
-                            if vs is not None:
-                                step_outcomes.append(StepOutcome(vs.step_id, vs.operation_id, 'cancelled' if was_c else 'refused', err_v))
-                            break
-                        cand_counts = _validation_error_counts(cand_val)
-                        cur_errs = sum(cand_counts.values())
-                        val_after_errs = max(val_after_errs, cur_errs)
-                        if vs is not None:
-                            step_outcomes.append(StepOutcome(
-                                vs.step_id, vs.operation_id, 'applied' if not dry_run else 'dry_run',
-                                f'Validation complete ({eng}): {cur_errs} error(s).',
-                            ))
-                        base_counts = base_counts_by_req.get(r_i, Counter())
-                        if cand_mutated and profile.policy.reject_new_errors and (cand_counts - base_counts):
-                            sample = sorted((cand_counts - base_counts).keys())[0]
-                            aborted_err = f'Validation regression refused ({sample[0]}): {sample[1]} ({sample[3]})'
-                            break
+                for pol in active_mandatory_policies:
+                    ok_v, err_v, was_c, _ = _ensure_validated(
+                        target_val, pol, is_mutated=cand_mutated,
+                    )
+                    if not ok_v:
+                        aborted_err = err_v
+                        aborted_cancelled = was_c
+                        break
 
             # Compute dry-run rename summary (using preflight post-edit destination so Dry Run matches Live)
             if dry_run:
@@ -1218,6 +1349,18 @@ def execute_batch_profile(
                         shutil.copyfile(cand_path, stage_tmp)
                         tx._sync(stage_tmp)
                         stage_snap = tx.Snapshot.read(stage_tmp)
+                        if is_validatable_ext:
+                            try:
+                                for pol in active_mandatory_policies:
+                                    native_validation.verify_validated_candidate(
+                                        validated_evidence.get(pol), stage_snap, pol,
+                                    )
+                            except tx.IntegrityError as exc:
+                                outcomes.append(DocumentOutcome(
+                                    src, src, 'refused', False, None, tuple(step_outcomes),
+                                    str(exc), val_before_errs, val_after_errs,
+                                ))
+                                continue
                         if cancel_event is not None and cancel_event.is_set():
                             cancelled_all = True
                             outcomes.append(DocumentOutcome(

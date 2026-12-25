@@ -940,6 +940,60 @@ def validate_gate_outcomes(
     return errors
 
 
+@dataclass(frozen=True)
+class ValidatedCandidate:
+    """Immutable SHA-256-bound evidence tying a completed validation run to one policy."""
+    candidate_sha256: str
+    policy: ValidationPolicy
+    error_counts: tuple[tuple[tuple[str, str, str, str], int], ...] = ()
+
+    def error_counter(self):
+        from collections import Counter
+        return Counter(dict(self.error_counts))
+
+
+def validate_candidate_with_evidence(
+    path: Path | str,
+    policy: ValidationPolicy,
+    *,
+    stage: str,
+    limits: document_audit.Limits | None = None,
+    cancel_event: threading.Event | None = None,
+    cancel_exc_factory: Callable[[str], Exception] | None = None,
+) -> ValidatedCandidate:
+    """Validate path under policy and return evidence bound to its exact SHA-256 digest."""
+    import persistence as tx
+
+    p = Path(path).resolve()
+    snap = tx.Snapshot.read(p)
+    errs = run_required_validation_gate(
+        p, policy, stage=stage, limits=limits,
+        cancel_event=cancel_event, cancel_exc_factory=cancel_exc_factory,
+    )
+    snap.verify()
+    return ValidatedCandidate(
+        candidate_sha256=snap.digest.hex(),
+        policy=policy,
+        error_counts=tuple(sorted(errs.items())),
+    )
+
+
+def verify_validated_candidate(
+    evidence: ValidatedCandidate | None,
+    candidate_snapshot: Any,
+    required_policy: ValidationPolicy,
+) -> None:
+    """Fail closed unless evidence matches both the exact staged bytes and required policy."""
+    import persistence as tx
+
+    if evidence is None:
+        raise tx.IntegrityError('Missing required final-candidate validation evidence.')
+    if evidence.policy != required_policy:
+        raise tx.IntegrityError('Validation evidence does not match the required validation policy.')
+    if evidence.candidate_sha256 != candidate_snapshot.digest.hex():
+        raise tx.IntegrityError('Candidate bytes changed after mandatory validation.')
+
+
 def run_required_validation_gate(
     path: Path | str,
     policy: ValidationPolicy,
