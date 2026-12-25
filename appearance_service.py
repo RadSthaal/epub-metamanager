@@ -669,15 +669,17 @@ def _commit_bundle(
 ) -> AppearanceApplyResult:
     _close_open_preview(path)
     changed_paths = tuple(r.path for r in bundle.replacements)
-    jar_str = str(epubcheck_jar or '').strip()
-    java_str = str(java_path or 'java').strip() or 'java'
-    if require_epubcheck and not jar_str:
+    policy = native_validation.resolve_validation_policy(
+        validate_native=validate_native,
+        require_epubcheck=require_epubcheck,
+        epubcheck_jar=epubcheck_jar,
+        java_path=java_path,
+        explicit_jar_key=True,
+    )
+    if policy.require_epubcheck and not policy.epubcheck_jar:
         raise tx.IntegrityError(
             'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
         )
-    run_ec = bool(require_epubcheck or jar_str)
-    do_validate = bool(validate_native or run_ec)
-    val_eng = 'both' if (validate_native and run_ec) else ('epubcheck' if run_ec else 'native')
     with tx.directory_lock(path.parent):
         source_snapshot.verify()
         prot = dp.analyze_protection(path)
@@ -693,26 +695,20 @@ def _commit_bundle(
         # (all archive/XML/CSS/depth/ratio resource limits remain strictly at defaults).
         val_diag_cap = min(10000, 300 + max(0, len(bundle.replacements)) * 32)
         val_limits = _da.Limits(diagnostics=val_diag_cap)
-        if do_validate:
-            base_out = native_validation.validate_single_document(
-                path, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
-                limits=val_limits,
+        if policy.enabled:
+            base_errors = native_validation.run_required_validation_gate(
+                path, policy, stage='Baseline', limits=val_limits, cancel_exc_factory=ea.Cancelled,
             )
-            _ensure_validation_complete(base_out, 'Baseline')
-            base_errors = _validation_error_counts(base_out)
 
         with tx.sibling(path, 'appearance', '.epub') as tmp:
             _write_candidate_zip(path, tmp, bundle.replacements)
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
 
-            if do_validate:
-                cand_out = native_validation.validate_single_document(
-                    tmp, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
-                    limits=val_limits,
+            if policy.enabled:
+                cand_errors = native_validation.run_required_validation_gate(
+                    tmp, policy, stage='Candidate', limits=val_limits, cancel_exc_factory=ea.Cancelled,
                 )
-                _ensure_validation_complete(cand_out, 'Candidate')
-                cand_errors = _validation_error_counts(cand_out)
                 new_errors = cand_errors - base_errors
                 if new_errors:
                     sample = sorted(new_errors.keys())[0]

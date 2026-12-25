@@ -8,9 +8,12 @@ and protection-aware operation contract with zero Tkinter dependencies.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
+import os
 import threading
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,6 +22,159 @@ import batch
 import document_protection as dp
 import native_validation
 import persistence as tx
+
+
+def _canonicalize_for_digest(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return _canonicalize_for_digest(asdict(value))
+    if isinstance(value, dict):
+        return {str(k): _canonicalize_for_digest(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_for_digest(v) for v in value]
+    if isinstance(value, set):
+        return sorted((_canonicalize_for_digest(v) for v in value), key=lambda x: json.dumps(x, sort_keys=True, default=str))
+    if isinstance(value, Path):
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def canonical_config_digest(config: Any) -> str:
+    """Return a deterministic SHA-256 hex digest of a write-affecting configuration."""
+    payload = json.dumps(_canonicalize_for_digest(config), sort_keys=True, separators=(',', ':'), ensure_ascii=True, default=str)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _normalized_doc_id(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
+
+
+@dataclass(frozen=True)
+class PlanRequest:
+    """Immutable identity binding a planning calculation to one document, config, and generation."""
+    generation: int
+    operation: str
+    document_id: str
+    document_revision: str
+    config_digest: str
+    validation_policy: tuple[bool, str, str] = (False, '', 'java')
+
+
+class ApprovalLifecycle:
+    """Generation-bound approval lifecycle guarding async planning and publication boundaries.
+
+    Every invalidation, cancellation, closure, or new planning request unconditionally
+    advances ``generation`` so late/out-of-order worker results can never reinstate
+    stale proposals or enable Apply for superseded settings.
+    """
+
+    def __init__(self) -> None:
+        self.generation: int = 0
+        self.active_request: PlanRequest | None = None
+        self.approved_request: PlanRequest | None = None
+        self.approved_plan: Any = None
+        self.closed: bool = False
+
+    def begin(
+        self,
+        operation: str,
+        path: Path | str,
+        config: Any,
+        validation_policy: tuple[bool, str, str] = (False, '', 'java'),
+        *,
+        revision: str = '',
+    ) -> PlanRequest:
+        self.generation += 1
+        self.approved_request = None
+        self.approved_plan = None
+        doc_rev = str(revision or '')
+        if not doc_rev:
+            try:
+                p = Path(path)
+                if p.is_file():
+                    doc_rev = tx.Snapshot.read(p).digest.hex()
+            except Exception:
+                doc_rev = ''
+        req = PlanRequest(
+            generation=self.generation,
+            operation=str(operation),
+            document_id=_normalized_doc_id(path),
+            document_revision=doc_rev,
+            config_digest=canonical_config_digest(config),
+            validation_policy=(
+                bool(validation_policy[0]),
+                str(validation_policy[1] or ''),
+                str(validation_policy[2] or 'java'),
+            ),
+        )
+        self.active_request = req
+        return req
+
+    def invalidate(self, reason: str = '') -> bool:
+        del reason
+        had_state = (self.active_request is not None) or (self.approved_plan is not None)
+        self.generation += 1
+        self.active_request = None
+        self.approved_request = None
+        self.approved_plan = None
+        return had_state
+
+    def cancel(self) -> bool:
+        return self.invalidate('cancelled')
+
+    def close(self) -> None:
+        self.closed = True
+        self.invalidate('closed')
+
+    def accept(
+        self,
+        req: PlanRequest | None,
+        plan: Any,
+        *,
+        current_config: Any,
+        current_revision: str = '',
+    ) -> bool:
+        if self.closed or req is None:
+            return False
+        if self.active_request != req or req.generation != self.generation:
+            return False
+        if canonical_config_digest(current_config) != req.config_digest:
+            return False
+        if current_revision and req.document_revision and current_revision != req.document_revision:
+            return False
+        self.approved_request = req
+        self.approved_plan = plan
+        self.active_request = None
+        return True
+
+    def verify_for_apply(
+        self,
+        *,
+        current_path: Path | str,
+        current_config: Any,
+        check_disk_revision: bool = True,
+    ) -> tuple[Any, str]:
+        if self.closed:
+            return None, 'Dialog is closed.'
+        req = self.approved_request
+        plan = self.approved_plan
+        if req is None or plan is None:
+            return None, 'No current approved plan. Re-plan before applying.'
+        if req.generation != self.generation:
+            return None, 'Approved plan is superseded. Re-plan before applying.'
+        if _normalized_doc_id(current_path) != req.document_id:
+            return None, 'Target document changed since planning. Re-plan before applying.'
+        if canonical_config_digest(current_config) != req.config_digest:
+            return None, 'Settings changed since planning. Re-plan before applying.'
+        if check_disk_revision and req.document_revision:
+            try:
+                cur_rev = tx.Snapshot.read(current_path).digest.hex()
+            except Exception as exc:
+                return None, f'Could not verify document revision: {exc}'
+            if cur_rev != req.document_revision:
+                return None, 'Document changed on disk since planning. Re-plan before applying.'
+        return plan, ''
 
 MUTATING_BLOCKED_STATUSES = frozenset({
     dp.PROTECTION_DRM,

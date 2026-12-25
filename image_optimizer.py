@@ -346,12 +346,25 @@ def optimize_epub_images(
     dry_run: bool = True,
     backup: bool = True,
     validate_native: bool = True,
+    expected_snapshot: tx.Snapshot | None = None,
+    expected_options: dict[str, Any] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> OptimizationReport:
     """Plan or apply EPUB image optimization with approval gating and atomic backup commit."""
     if mode not in ('lossless', 'reader_compatible', 'modern', 'custom'):
         raise ValueError(f'Unknown optimization mode: {mode!r}')
     p = Path(epub_path).resolve()
+    if not dry_run and expected_options is not None:
+        cur_opts = {
+            'mode': mode,
+            'quality': quality,
+            'max_dimension': max_dimension,
+            'allow_webp': bool(allow_webp),
+        }
+        if expected_options != cur_opts:
+            raise tx.IntegrityError('Image optimization settings changed since preview. Run Dry Run Preview again.')
+    if not dry_run and expected_snapshot is not None:
+        expected_snapshot.verify()
     prot = dp.analyze_protection(p)
     if not prot.editable:
         raise tx.IntegrityError(prot.summary)
@@ -408,6 +421,8 @@ def optimize_epub_images(
 
     _close_open_preview(p)
     with tx.directory_lock(p.parent):
+        if expected_snapshot is not None:
+            expected_snapshot.verify()
         snap.verify()
         with tx.sibling(p, 'optimize', '.epub') as tmp:
             with zipfile.ZipFile(p, 'r') as zin:

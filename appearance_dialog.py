@@ -15,6 +15,7 @@ import appearance_service as appsvc
 import batch_profiles as bp
 import document_preview as dprev
 import epub_appearance as ea
+import operations as ops
 from preview_widget import SafeXhtmlPane
 
 _MODE_EXPLANATIONS = {
@@ -109,6 +110,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
         'last_eligibility': None,
         'last_mode_css': '',
     }
+    plan_lc = ops.ApprovalLifecycle()
 
     def _close_session() -> None:
         sess = state.get('session')
@@ -574,7 +576,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
             )
 
     def _invalidate_plan(reason: str = '') -> None:
-        had_plan = state['planned'] is not None or bool(state['prop_vars'])
+        had_plan = plan_lc.invalidate(reason) or state['planned'] is not None or bool(state['prop_vars'])
         state['planned'] = None
         state['prop_vars'].clear()
         for w in prop_inner.winfo_children():
@@ -612,6 +614,15 @@ def open_appearance_editor(app, book_or_path, parent=None):
                 status_var.set('Preview updated (read-only; no file changes).')
                 return
             planned = appsvc.plan_appearance(target_path, cfg, journal_dir=journal_dir)
+            req = plan_lc.begin(
+                'epub.appearance',
+                target_path,
+                cfg,
+                revision=planned.source_snapshot.digest.hex(),
+            )
+            if not plan_lc.accept(req, planned, current_config=_build_cfg()):
+                _invalidate_plan('Appearance settings changed while planning — please re-plan.')
+                return
             state['planned'] = planned
             props = planned.plan.proposals
             elig = planned.eligibility
@@ -688,6 +699,13 @@ def open_appearance_editor(app, book_or_path, parent=None):
         if cur_cfg != planned.config:
             _invalidate_plan('Appearance settings changed since planning — click Plan Changes to re-plan.')
             return
+        verified_plan, stale_err = plan_lc.verify_for_apply(
+            current_path=target_path, current_config=cur_cfg,
+        )
+        if stale_err or verified_plan is None:
+            _invalidate_plan(stale_err or 'Plan is no longer current — click Plan Changes to re-plan.')
+            return
+        planned = verified_plan
         chosen = [pid for pid, v in state['prop_vars'].items() if v.get()]
         if not chosen:
             messagebox.showinfo('Appearance Editor', 'Select at least one change to apply.', parent=d)
@@ -737,6 +755,13 @@ def open_appearance_editor(app, book_or_path, parent=None):
         if not appsvc.has_recovery_journal(target_path, journal_dir):
             messagebox.showinfo('Restore Appearance', 'No appearance recovery journal exists for this EPUB.', parent=d)
             return
+        req_ec = bool(use_epubcheck.get())
+        jar_cur, java_cur = _ec_paths()
+        if req_ec and not jar_cur:
+            msg = 'Official EPUBCheck validation is required but epubcheck.jar is not configured or not found.'
+            status_var.set(f'Restore refused: {msg}')
+            messagebox.showerror('Restore Appearance Refused', msg, parent=d)
+            return
         if not messagebox.askyesno(
             'Restore Original Appearance',
             f'Restore original appearance for {target_path.name} using the saved recovery journal?',
@@ -745,12 +770,22 @@ def open_appearance_editor(app, book_or_path, parent=None):
             return
         _close_session()
         try:
-            res = appsvc.restore_appearance(target_path, journal_dir, backup=True, validate_native=True)
+            res = appsvc.restore_appearance(
+                target_path,
+                journal_dir,
+                backup=bool(getattr(app, 'settings', {}).get('backup', True)),
+                validate_native=True,
+                epubcheck_jar=(jar_cur if req_ec else ''),
+                java_path=java_cur,
+                require_epubcheck=req_ec,
+            )
             status_var.set(f'Restored {len(res.changed_paths)} resource(s).')
             messagebox.showinfo('Appearance Restored', f'Restored {len(res.changed_paths)} resource(s).', parent=d)
+            _invalidate_plan()
             _reload_if_supported(app, target_path)
             _render_visual_preview()
         except Exception as exc:
+            status_var.set(f'Restore refused/failed: {exc}')
             messagebox.showerror('Restore Appearance Error', str(exc), parent=d)
 
     def _do_batch():
@@ -848,6 +883,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
     def _on_destroy(ev):
         if ev.widget is d:
             state['closed'] = True
+            plan_lc.close()
             _close_session()
 
     d.bind('<Destroy>', _on_destroy, add='+')

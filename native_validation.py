@@ -856,3 +856,96 @@ def summarize_validation_report(
         "top_findings": top_findings,
         "text": "\n".join(lines),
     }
+
+
+@dataclass(frozen=True)
+class ValidationPolicy:
+    """Shared pre-publication validation policy across mutations and restorations."""
+    validate_native: bool = True
+    require_epubcheck: bool = False
+    epubcheck_jar: str = ""
+    java_path: str = "java"
+
+    @property
+    def run_epubcheck(self) -> bool:
+        return bool(self.require_epubcheck or self.epubcheck_jar)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.validate_native or self.run_epubcheck)
+
+    @property
+    def engine(self) -> str:
+        if self.validate_native and self.run_epubcheck:
+            return "both"
+        return "epubcheck" if self.run_epubcheck else "native"
+
+
+def resolve_validation_policy(
+    *,
+    validate_native: bool = True,
+    require_epubcheck: bool = False,
+    epubcheck_jar: str = "",
+    java_path: str = "java",
+    settings: dict[str, Any] | None = None,
+    explicit_jar_key: bool = True,
+) -> ValidationPolicy:
+    """Resolve validation policy without ever silently downgrading required EPUBCheck."""
+    req_ec = bool(require_epubcheck)
+    jar_str = str(epubcheck_jar or "").strip()
+    if req_ec and not jar_str and not explicit_jar_key and settings:
+        jar_str = str(settings.get("epubcheck_jar") or "").strip()
+    java_str = str(java_path or "").strip()
+    if not java_str and settings:
+        java_str = str(settings.get("java_path") or "").strip()
+    java_str = java_str or "java"
+    return ValidationPolicy(
+        validate_native=bool(validate_native),
+        require_epubcheck=req_ec,
+        epubcheck_jar=jar_str,
+        java_path=java_str,
+    )
+
+
+def run_required_validation_gate(
+    path: Path | str,
+    policy: ValidationPolicy,
+    *,
+    stage: str,
+    limits: document_audit.Limits | None = None,
+    cancel_event: threading.Event | None = None,
+    cancel_exc_factory: Callable[[str], Exception] | None = None,
+):
+    """Run baseline or candidate validation under policy; raise IntegrityError on any failure."""
+    from collections import Counter
+    import persistence as tx
+
+    if policy.require_epubcheck and not policy.epubcheck_jar:
+        raise tx.IntegrityError(
+            f"{stage} validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.)."
+        )
+    if not policy.enabled:
+        return Counter()
+    outcomes = validate_single_document(
+        path,
+        engine=policy.engine,
+        epubcheck_jar=policy.epubcheck_jar,
+        java_path=policy.java_path,
+        limits=limits,
+        cancel_event=cancel_event,
+    )
+    errors: Counter[tuple[str, str, str, str]] = Counter()
+    for o in outcomes:
+        if o.cancelled:
+            msg = f"{stage} validation cancelled ({o.engine})."
+            if cancel_exc_factory is not None:
+                raise cancel_exc_factory(msg)
+            raise tx.IntegrityError(msg)
+        if not o.complete or o.status not in ("completed", "completed_with_findings"):
+            raise tx.IntegrityError(
+                f"{stage} validation did not complete ({o.engine}: {o.status} - {o.summary})."
+            )
+        for d in o.diagnostics:
+            if d.severity in ("fatal", "error"):
+                errors[(o.engine, d.id, d.resource, d.message)] += 1
+    return errors

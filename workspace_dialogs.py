@@ -23,6 +23,8 @@ import content_search as csearch
 import epub_modernizer as emod
 import epub_repair as erep
 import image_optimizer as iopt
+import operations as ops
+import persistence as tx
 
 
 def _resolve_epub_path(app: Any, book_or_path: Any, title: str, parent: Any) -> Path | None:
@@ -249,6 +251,8 @@ def open_content_editor_dialog(
         'rm_checked': set(),
         'rm_items': {},
     }
+    fr_lc = ops.ApprovalLifecycle()
+    rm_lc = ops.ApprovalLifecycle()
 
     # Bottom status & close bar reserved BEFORE expandable content
     bt = ttk.Frame(d)
@@ -260,6 +264,8 @@ def open_content_editor_dialog(
     ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
 
     def _cancel_task() -> None:
+        fr_lc.cancel()
+        rm_lc.cancel()
         ev = state.get('cancel_event')
         if ev is not None:
             ev.set()
@@ -389,8 +395,8 @@ def open_content_editor_dialog(
             btn_fr_apply.config(state='disabled')
             btn_rm_apply.config(state='disabled')
         else:
-            btn_fr_apply.config(state=('normal' if state['fr_checked'] else 'disabled'))
-            btn_rm_apply.config(state=('normal' if state['rm_checked'] else 'disabled'))
+            btn_fr_apply.config(state=('normal' if (fr_lc.approved_plan is not None and state['fr_checked']) else 'disabled'))
+            btn_rm_apply.config(state=('normal' if (rm_lc.approved_plan is not None and state['rm_checked']) else 'disabled'))
 
     def _update_fr_counts() -> None:
         pl = state['fr_plan']
@@ -489,6 +495,37 @@ def open_content_editor_dialog(
         _render_fr_rows()
         status_var.set('Cleared approved changes.')
 
+    def _fr_cfg() -> dict[str, Any]:
+        pol = _build_policy()
+        return {
+            'kind': 'find_replace',
+            'query': q_var.get(),
+            'replacement': rep_var.get(),
+            'case_sensitive': bool(case_var.get()),
+            'whole_word': bool(word_var.get()),
+            'regex': bool(regex_var.get()),
+            'policy': {
+                'protect_copyright': pol.protect_copyright,
+                'protect_attribution': pol.protect_attribution,
+                'protect_publisher': pol.protect_publisher,
+                'protect_legal': pol.protect_legal,
+            },
+        }
+
+    def _rm_cfg() -> dict[str, Any]:
+        pol = _build_policy()
+        return {
+            'kind': 'remove_element',
+            'entry_path': rm_entry_var.get().strip(),
+            'element_id': rm_id_var.get().strip(),
+            'policy': {
+                'protect_copyright': pol.protect_copyright,
+                'protect_attribution': pol.protect_attribution,
+                'protect_publisher': pol.protect_publisher,
+                'protect_legal': pol.protect_legal,
+            },
+        }
+
     def _do_fr_plan() -> None:
         if state['running']:
             return
@@ -503,8 +540,12 @@ def open_content_editor_dialog(
         )
         pol = _build_policy()
         repl = rep_var.get()
+        cfg = _fr_cfg()
+        req = fr_lc.begin('content.find_replace', target_path, cfg)
         cev = threading.Event()
         state['cancel_event'] = cev
+        state['fr_plan'] = None
+        state['fr_checked'].clear()
         _set_running(True)
         status_var.set('Planning structured edits…')
 
@@ -518,10 +559,18 @@ def open_content_editor_dialog(
             def _done() -> None:
                 if not _ui_alive(app, d):
                     return
-                _set_running(False)
                 if err:
+                    if req.generation == fr_lc.generation:
+                        fr_lc.invalidate('error')
+                    _set_running(False)
                     status_var.set(f'Plan failed: {err}')
                     messagebox.showerror('Plan Edits Error', err, parent=d)
+                    return
+                accepted = fr_lc.accept(req, pl, current_config=_fr_cfg())
+                _set_running(False)
+                if not accepted:
+                    btn_fr_apply.config(state='disabled')
+                    status_var.set('Search settings changed while planning — outdated results discarded.')
                     return
                 state['fr_plan'] = pl
                 state['fr_checked'] = {
@@ -536,9 +585,15 @@ def open_content_editor_dialog(
         threading.Thread(target=_worker, daemon=True).start()
 
     def _do_fr_apply() -> None:
-        if state['running'] or state['fr_plan'] is None:
+        if state['running']:
             return
-        chosen = [it.edit_id for it in state['fr_plan'].items if it.edit_id in state['fr_checked']]
+        cur_cfg = _fr_cfg()
+        pl, stale_err = fr_lc.verify_for_apply(current_path=target_path, current_config=cur_cfg)
+        if stale_err or pl is None:
+            _invalidate_fr_plan()
+            status_var.set(stale_err or 'Re-plan edits before applying.')
+            return
+        chosen = [it.edit_id for it in pl.items if it.edit_id in state['fr_checked']]
         if not chosen:
             messagebox.showinfo('Find & Replace', 'Select at least one proposed edit.', parent=d)
             return
@@ -552,7 +607,6 @@ def open_content_editor_dialog(
         jar = jar_found if req_ec else ''
         do_override = bool(override_ed.get())
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
-        pl = state['fr_plan']
         cev = threading.Event()
         state['cancel_event'] = cev
         _set_running(True)
@@ -563,7 +617,7 @@ def open_content_editor_dialog(
                 res = cedit.apply_content_edits(
                     pl, chosen, backup=do_backup, validate_native=True,
                     epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
-                    override_editorial=do_override, cancel=cev.is_set,
+                    override_editorial=do_override, expected_params=cur_cfg, cancel=cev.is_set,
                 )
                 err = ''
             except Exception as exc:
@@ -583,6 +637,7 @@ def open_content_editor_dialog(
                 if res.warning:
                     msg += f'\nWarning: {res.warning}'
                 status_var.set(msg.replace('\n', ' | '))
+                fr_lc.invalidate('applied')
                 state['fr_plan'] = None
                 state['fr_checked'].clear()
                 _render_fr_rows()
@@ -641,14 +696,16 @@ def open_content_editor_dialog(
         add_step_to_batch_profile(app, step, parent=d, scope_note=scope_note)
 
     def _invalidate_fr_plan(*_a) -> None:
-        if state['fr_plan'] is not None or state['fr_checked']:
-            state['fr_plan'] = None
-            state['fr_checked'].clear()
+        had = fr_lc.invalidate('settings_changed') or state['fr_plan'] is not None or bool(state['fr_checked'])
+        state['fr_plan'] = None
+        state['fr_checked'].clear()
+        btn_fr_apply.config(state='disabled')
+        if had:
             _render_fr_rows()
             btn_fr_apply.config(state='disabled')
             status_var.set('Search settings changed — click Plan Edits to re-plan before applying.')
 
-    for _v in (q_var, rep_var, case_var, word_var, regex_var):
+    for _v in (q_var, rep_var, case_var, word_var, regex_var, prot_copy, prot_attr, prot_pub, prot_legal):
         _v.trace_add('write', _invalidate_fr_plan)
 
     fr_tv.bind('<<TreeviewSelect>>', _on_fr_select)
@@ -838,6 +895,10 @@ def open_content_editor_dialog(
             messagebox.showinfo('Safe Element Removal', 'Enter both Entry path and Element id.', parent=d)
             return
         pol = _build_policy()
+        cfg = _rm_cfg()
+        req = rm_lc.begin('content.remove_element', target_path, cfg)
+        state['rm_plan'] = None
+        state['rm_checked'].clear()
         _set_running(True)
         status_var.set('Planning safe element removal…')
 
@@ -851,10 +912,18 @@ def open_content_editor_dialog(
             def _done() -> None:
                 if not _ui_alive(app, d):
                     return
-                _set_running(False)
                 if err:
+                    if req.generation == rm_lc.generation:
+                        rm_lc.invalidate('error')
+                    _set_running(False)
                     status_var.set(f'Removal plan failed: {err}')
                     messagebox.showerror('Removal Plan Error', err, parent=d)
+                    return
+                accepted = rm_lc.accept(req, pl, current_config=_rm_cfg())
+                _set_running(False)
+                if not accepted:
+                    btn_rm_apply.config(state='disabled')
+                    status_var.set('Removal target changed while planning — outdated results discarded.')
                     return
                 state['rm_plan'] = pl
                 state['rm_checked'] = {
@@ -877,7 +946,13 @@ def open_content_editor_dialog(
         threading.Thread(target=_worker, daemon=True).start()
 
     def _do_rm_apply() -> None:
-        if state['running'] or state['rm_plan'] is None:
+        if state['running']:
+            return
+        cur_cfg = _rm_cfg()
+        pl, stale_err = rm_lc.verify_for_apply(current_path=target_path, current_config=cur_cfg)
+        if stale_err or pl is None:
+            _invalidate_rm_plan()
+            status_var.set(stale_err or 'Re-plan removal before applying.')
             return
         chosen = sorted(state['rm_checked'])
         if not chosen:
@@ -892,7 +967,6 @@ def open_content_editor_dialog(
         jar = jar_found if req_ec else ''
         do_override = bool(override_ed.get())
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
-        pl = state['rm_plan']
         _set_running(True)
         status_var.set('Applying element removal…')
 
@@ -901,7 +975,7 @@ def open_content_editor_dialog(
                 res = cedit.apply_content_edits(
                     pl, chosen, backup=do_backup, validate_native=True,
                     epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
-                    override_editorial=do_override,
+                    override_editorial=do_override, expected_params=cur_cfg,
                 )
                 err = ''
             except Exception as exc:
@@ -918,6 +992,7 @@ def open_content_editor_dialog(
                 msg = f'Removed {res.applied_count} element(s).'
                 if res.backup_path:
                     msg += f'\nBackup: {res.backup_path.name}'
+                rm_lc.invalidate('applied')
                 state['rm_plan'] = None
                 state['rm_checked'].clear()
                 btn_rm_apply.config(state='disabled')
@@ -930,15 +1005,22 @@ def open_content_editor_dialog(
         threading.Thread(target=_worker, daemon=True).start()
 
     def _invalidate_rm_plan(*_a) -> None:
-        if state['rm_plan'] is not None or state['rm_checked']:
-            state['rm_plan'] = None
-            state['rm_checked'].clear()
-            btn_rm_apply.config(state='disabled')
+        had = rm_lc.invalidate('settings_changed') or state['rm_plan'] is not None or bool(state['rm_checked'])
+        state['rm_plan'] = None
+        state['rm_checked'].clear()
+        btn_rm_apply.config(state='disabled')
+        if had:
             status_var.set('Removal target changed — click Plan Removal to re-plan before applying.')
 
-    for _v in (rm_entry_var, rm_id_var):
+    for _v in (rm_entry_var, rm_id_var, prot_copy, prot_attr, prot_pub, prot_legal):
         _v.trace_add('write', _invalidate_rm_plan)
 
+    def _on_ced_destroy(ev: Any) -> None:
+        if ev.widget is d:
+            fr_lc.close()
+            rm_lc.close()
+
+    d.bind('<Destroy>', _on_ced_destroy, add='+')
     btn_rm_plan.config(command=_do_rm_plan)
     btn_rm_apply.config(command=_do_rm_apply)
 
@@ -963,6 +1045,7 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
     d.minsize(680, 460)
 
     state: dict[str, Any] = {'plan': None, 'checked': set(), 'props': {}, 'running': False, 'cancel_event': None}
+    rep_lc = ops.ApprovalLifecycle()
     jar_found, _java_found = _epubcheck_config(app)
     use_epubcheck = tk.BooleanVar(value=False)
 
@@ -1077,6 +1160,9 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
     def _do_scan() -> None:
         if state['running']:
             return
+        req = rep_lc.begin('epub.repair', target_path, {'op': 'epub.repair'})
+        state['plan'] = None
+        state['checked'].clear()
         state['running'] = True
         btn_scan.config(state='disabled')
         btn_apply.config(state='disabled')
@@ -1095,8 +1181,14 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
                 state['running'] = False
                 btn_scan.config(state='normal')
                 if err:
+                    if req.generation == rep_lc.generation:
+                        rep_lc.invalidate('error')
                     status_var.set(f'Scan failed: {err}')
                     messagebox.showerror('EPUB Repair Error', err, parent=d)
+                    return
+                if not rep_lc.accept(req, pl, current_config={'op': 'epub.repair'}):
+                    btn_apply.config(state='disabled')
+                    status_var.set('Repair scan superseded or cancelled — results discarded.')
                     return
                 state['plan'] = pl
                 state['checked'] = {p.repair_id for p in pl.proposals}
@@ -1110,9 +1202,17 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _do_apply() -> None:
-        if state['running'] or state['plan'] is None:
+        if state['running']:
             return
-        chosen = [p.repair_id for p in state['plan'].proposals if p.repair_id in state['checked']]
+        pl, stale_err = rep_lc.verify_for_apply(current_path=target_path, current_config={'op': 'epub.repair'})
+        if stale_err or pl is None:
+            rep_lc.invalidate('stale')
+            state['plan'] = None
+            state['checked'].clear()
+            _render_rows()
+            status_var.set(stale_err or 'Re-scan EPUB before applying repairs.')
+            return
+        chosen = [p.repair_id for p in pl.proposals if p.repair_id in state['checked']]
         if not chosen:
             return
         if not messagebox.askyesno(
@@ -1124,7 +1224,6 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
         req_ec = bool(use_epubcheck.get())
         jar = jar_found if req_ec else ''
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
-        pl = state['plan']
         cev = threading.Event()
         state['cancel_event'] = cev
         state['running'] = True
@@ -1152,7 +1251,7 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
                 btn_cancel_task.config(state='disabled')
                 if err:
                     status_var.set(f'Repair refused/failed: {err}')
-                    btn_apply.config(state=('normal' if state['checked'] else 'disabled'))
+                    btn_apply.config(state=('normal' if (rep_lc.approved_plan is not None and state['checked']) else 'disabled'))
                     messagebox.showerror('EPUB Repair Error', err, parent=d)
                     return
                 msg = (
@@ -1163,6 +1262,7 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
                     msg += f'\nBackup: {res.backup_path.name}'
                 if res.warning:
                     msg += f'\nWarning: {res.warning}'
+                rep_lc.invalidate('applied')
                 state['plan'] = None
                 state['checked'].clear()
                 _render_rows()
@@ -1173,7 +1273,13 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    btn_cancel_task.config(command=lambda: state['cancel_event'].set() if state.get('cancel_event') else None)
+    def _cancel_rep() -> None:
+        rep_lc.cancel()
+        if state.get('cancel_event'):
+            state['cancel_event'].set()
+
+    btn_cancel_task.config(command=_cancel_rep)
+    d.bind('<Destroy>', lambda e: rep_lc.close() if e.widget is d else None, add='+')
     btn_scan.config(command=_do_scan)
     btn_toggle.config(command=_toggle)
     btn_apply.config(command=_do_apply)
@@ -1211,6 +1317,7 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
     )
     d.minsize(700, 480)
     state: dict[str, Any] = {'running': False, 'cancel_event': None, 'last_report': None}
+    opt_lc = ops.ApprovalLifecycle()
 
     bt = ttk.Frame(d)
     bt.pack(side='bottom', fill='x', padx=10, pady=(4, 8))
@@ -1342,8 +1449,22 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         if opt_err or opts is None:
             messagebox.showwarning('Invalid Settings', opt_err, parent=d)
             return
+        opts_key = {
+            'mode': opts['mode'],
+            'quality': opts['quality'],
+            'max_dimension': opts['max_dimension'],
+            'allow_webp': bool(opts['allow_webp']),
+        }
+        exp_snap = None
+        exp_opts = None
+        req = None
         if not dry_run:
-            last = state.get('last_report')
+            approved, stale_err = opt_lc.verify_for_apply(current_path=target_path, current_config=opts_key)
+            if stale_err or approved is None:
+                _invalidate_opt_preview()
+                status_var.set(stale_err or 'Run Dry Run Preview before applying optimizations.')
+                return
+            last, exp_snap, exp_opts = approved
             has_lossy = bool(last and any(it.get('is_lossy') for it in last.items))
             if has_lossy and not opts['approve_lossy']:
                 messagebox.showwarning(
@@ -1358,6 +1479,14 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                 parent=d,
             ):
                 return
+        else:
+            try:
+                exp_snap = tx.Snapshot.read(target_path)
+            except Exception as exc:
+                messagebox.showerror('Image Optimization Error', str(exc), parent=d)
+                return
+            req = opt_lc.begin('epub.optimize_images', target_path, opts_key, revision=exp_snap.digest.hex())
+            state['last_report'] = None
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         cev = threading.Event()
         state['cancel_event'] = cev
@@ -1379,6 +1508,8 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                     dry_run=dry_run,
                     backup=do_backup,
                     validate_native=True,
+                    expected_snapshot=(exp_snap if not dry_run else None),
+                    expected_options=(exp_opts if not dry_run else None),
                     cancel=cev.is_set,
                 )
                 err = ''
@@ -1392,9 +1523,27 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                 btn_dry.config(state='normal')
                 btn_cancel.config(state='disabled')
                 if err:
+                    if dry_run and req is not None and req.generation == opt_lc.generation:
+                        opt_lc.invalidate('error')
                     status_var.set(f'Optimization refused/failed: {err}')
                     messagebox.showerror('Image Optimization Error', err, parent=d)
                     return
+                if dry_run:
+                    cur_opts, cur_err = _read_opts()
+                    cur_key = (
+                        {
+                            'mode': cur_opts['mode'],
+                            'quality': cur_opts['quality'],
+                            'max_dimension': cur_opts['max_dimension'],
+                            'allow_webp': bool(cur_opts['allow_webp']),
+                        }
+                        if not cur_err and cur_opts is not None else None
+                    )
+                    if cur_key is None or not opt_lc.accept(req, (rep, exp_snap, opts_key), current_config=cur_key):
+                        state['last_report'] = None
+                        btn_apply.config(state='disabled')
+                        status_var.set('Optimization settings changed during preview — outdated results discarded.')
+                        return
                 state['last_report'] = rep
                 tv.delete(*tv.get_children())
                 for it in rep.items:
@@ -1415,6 +1564,8 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                         f'Dry Run: {len(rep.items)} image(s), estimated savings {_format_bytes(rep.bytes_saved)}{extra}'
                     )
                 else:
+                    opt_lc.invalidate('applied')
+                    state['last_report'] = None
                     btn_apply.config(state='disabled')
                     msg = f'Optimized {rep.changed_count} image(s), saved {_format_bytes(rep.bytes_saved)}.'
                     if rep.backup_path:
@@ -1443,15 +1594,22 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         add_step_to_batch_profile(app, step, parent=d)
 
     def _invalidate_opt_preview(*_a) -> None:
-        if state.get('last_report') is not None:
-            state['last_report'] = None
-            btn_apply.config(state='disabled')
+        had = opt_lc.invalidate('settings_changed') or state.get('last_report') is not None
+        state['last_report'] = None
+        btn_apply.config(state='disabled')
+        if had:
             status_var.set('Optimization settings changed — run Dry Run Preview before applying.')
 
     for _v in (mode_var, quality_var, max_dim_var, allow_webp_var):
         _v.trace_add('write', _invalidate_opt_preview)
 
-    btn_cancel.config(command=lambda: state['cancel_event'].set() if state.get('cancel_event') else None)
+    def _cancel_opt() -> None:
+        opt_lc.cancel()
+        if state.get('cancel_event'):
+            state['cancel_event'].set()
+
+    btn_cancel.config(command=_cancel_opt)
+    d.bind('<Destroy>', lambda e: opt_lc.close() if e.widget is d else None, add='+')
     btn_analyze.config(command=_do_analyze)
     btn_dry.config(command=lambda: _run_optimize(True))
     btn_apply.config(command=lambda: _run_optimize(False))
@@ -1472,6 +1630,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
     )
     d.minsize(640, 420)
     state: dict[str, Any] = {'plan': None, 'running': False, 'cancel_event': None}
+    mod_lc = ops.ApprovalLifecycle()
     jar_found, java_found = _epubcheck_config(app)
     use_epubcheck = tk.BooleanVar(value=bool(jar_found))
 
@@ -1507,6 +1666,8 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
     def _do_eval() -> None:
         if state['running']:
             return
+        req = mod_lc.begin('epub.modernize', target_path, {'op': 'epub.modernize'})
+        state['plan'] = None
         state['running'] = True
         btn_eval.config(state='disabled')
         btn_mod.config(state='disabled')
@@ -1525,8 +1686,14 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                 state['running'] = False
                 btn_eval.config(state='normal')
                 if err:
+                    if req.generation == mod_lc.generation:
+                        mod_lc.invalidate('error')
                     status_var.set(f'Evaluation failed: {err}')
                     _set_text_readonly(det_txt, err)
+                    return
+                if not mod_lc.accept(req, pl, current_config={'op': 'epub.modernize'}):
+                    btn_mod.config(state='disabled')
+                    status_var.set('Modernization evaluation superseded or cancelled — results discarded.')
                     return
                 state['plan'] = pl
                 lines = [
@@ -1550,7 +1717,15 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         threading.Thread(target=_worker, daemon=True).start()
 
     def _do_modernize() -> None:
-        if state['running'] or state['plan'] is None or not state['plan'].eligible:
+        if state['running']:
+            return
+        pl, stale_err = mod_lc.verify_for_apply(current_path=target_path, current_config={'op': 'epub.modernize'})
+        if stale_err or pl is None or not pl.eligible:
+            mod_lc.invalidate('stale')
+            state['plan'] = None
+            btn_mod.config(state='disabled')
+            if stale_err:
+                status_var.set(stale_err)
             return
         if not messagebox.askyesno(
             'Modernize EPUB 2 to EPUB 3',
@@ -1562,7 +1737,6 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         req_ec = bool(use_epubcheck.get())
         jar = jar_found if req_ec else ''
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
-        pl = state['plan']
         cev = threading.Event()
         state['cancel_event'] = cev
         state['running'] = True
@@ -1597,6 +1771,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                     msg += f'\nBackup: {res.backup_path.name}'
                 if res.warning:
                     msg += f'\nWarning: {res.warning}'
+                mod_lc.invalidate('applied')
                 state['plan'] = None
                 _set_text_readonly(det_txt, msg)
                 _reload_if_supported(app, target_path)
@@ -1606,7 +1781,13 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    btn_cancel.config(command=lambda: state['cancel_event'].set() if state.get('cancel_event') else None)
+    def _cancel_mod() -> None:
+        mod_lc.cancel()
+        if state.get('cancel_event'):
+            state['cancel_event'].set()
+        btn_mod.config(state='disabled')
+
+    btn_cancel.config(command=_cancel_mod)
     btn_eval.config(command=_do_eval)
     btn_mod.config(command=_do_modernize)
     btn_batch.config(command=lambda: add_step_to_batch_profile(
@@ -1627,4 +1808,5 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         parent=d,
     ))
     d.bind('<Escape>', lambda _e: d.destroy())
+    d.bind('<Destroy>', lambda e: mod_lc.close() if e.widget is d else None, add='+')
     return d

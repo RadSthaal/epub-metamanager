@@ -92,6 +92,7 @@ class ContentEditPlan:
     policy: EditorialProtectionPolicy
     items: tuple[ContentEditItem, ...]
     description: str = ''
+    request_params: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -305,12 +306,27 @@ def plan_find_replace(
                 element_tag=_localname(blk),
                 span_texts=tuple(span_texts),
             ))
+    req_params = {
+        'kind': 'find_replace',
+        'query': query,
+        'replacement': replacement,
+        'case_sensitive': bool((options or cs.SearchOptions()).case_sensitive),
+        'whole_word': bool((options or cs.SearchOptions()).whole_word),
+        'regex': bool((options or cs.SearchOptions()).regex),
+        'policy': {
+            'protect_copyright': pol.protect_copyright,
+            'protect_attribution': pol.protect_attribution,
+            'protect_publisher': pol.protect_publisher,
+            'protect_legal': pol.protect_legal,
+        },
+    }
     return ContentEditPlan(
         path=p,
         source_snapshot=snap,
         policy=pol,
         items=tuple(items),
         description=f'Replace {query!r} with {replacement!r}',
+        request_params=req_params,
     )
 
 
@@ -355,9 +371,21 @@ def plan_remove_element(
             technical_block=tech_block,
             element_tag=ln,
         ))
+    req_params = {
+        'kind': 'remove_element',
+        'entry_path': entry_path,
+        'element_id': element_id,
+        'policy': {
+            'protect_copyright': pol.protect_copyright,
+            'protect_attribution': pol.protect_attribution,
+            'protect_publisher': pol.protect_publisher,
+            'protect_legal': pol.protect_legal,
+        },
+    }
     return ContentEditPlan(
         path=p, source_snapshot=snap, policy=pol, items=tuple(items),
         description=f'Remove element #{element_id} in {entry_path}',
+        request_params=req_params,
     )
 
 
@@ -572,9 +600,12 @@ def apply_content_edits(
     java_path: str = 'java',
     require_epubcheck: bool = False,
     override_editorial: bool = False,
+    expected_params: dict[str, Any] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> ContentEditResult:
     """Validate approvals and commit selected structured edits atomically with backup."""
+    if expected_params is not None and plan.request_params is not None and expected_params != plan.request_params:
+        raise tx.IntegrityError('Content edit settings changed since planning. Re-plan before applying.')
     if not approved_ids:
         return ContentEditResult(plan.path, committed=False, applied_count=0)
     if len(set(approved_ids)) != len(approved_ids):
