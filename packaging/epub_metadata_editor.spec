@@ -19,9 +19,14 @@ if sys.platform == 'win32':
     from win_version_info import generate_win_version_file
     win_ver_file = generate_win_version_file(ROOT / 'build' / 'win_version_info.txt')
 
-datas = [
-    (str(ROOT / 'assets'), 'assets'),
-]
+_runtime_assets = [ROOT / 'assets' / 'app_icon.png']
+if sys.platform == 'win32':
+    _runtime_assets.append(ROOT / 'assets' / 'app_icon.ico')
+datas = []
+for _asset in _runtime_assets:
+    if not _asset.is_file() or not _asset.read_bytes().strip():
+        raise FileNotFoundError(f'Required runtime asset missing or empty: {_asset}')
+    datas.append((str(_asset), 'assets'))
 _REQUIRED_LICENSES = (
     'MIT-EPUB-MetaManager.txt',
     'BSD-2-Clause-FictionBook.txt',
