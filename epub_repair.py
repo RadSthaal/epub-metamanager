@@ -93,40 +93,43 @@ def _css_tokens_have_error(tokens: Any, depth: int = 0) -> bool:
 
 
 def _valid_css_selector(prelude: Any) -> bool:
-    """Require a non-empty, error-free selector with at least one CSS selector atom."""
-    import tinycss2
-    sel = tinycss2.serialize(prelude).strip()
-    if not sel or _css_tokens_have_error(prelude):
-        return False
-    sig = [t for t in prelude if t.type not in ('whitespace', 'comment')]
-    if not sig:
-        return False
-    has_atom = False
+    """Deliberately narrow repair eligibility: consume every token in prelude."""
+    t = list(prelude)
     i = 0
-    while i < len(sig):
-        t = sig[i]
-        if t.type in ('curly-block', 'string', 'number', 'error'):
+
+    def literal(chars: str) -> bool:
+        return i < len(t) and t[i].type == 'literal' and t[i].value in tuple(chars)
+
+    def spaces() -> bool:
+        nonlocal i
+        begin = i
+        while i < len(t) and t[i].type == 'whitespace':
+            i += 1
+        return i != begin
+
+    spaces()
+    while i < len(t):
+        begin = i
+        if t[i].type == 'ident' or literal('*'):
+            i += 1
+        while i < len(t):
+            if t[i].type == 'hash' and t[i].is_identifier:
+                i += 1
+            elif literal('.') and i + 1 < len(t) and t[i + 1].type == 'ident':
+                i += 2
+            else:
+                break
+        if i == begin:
             return False
-        if t.type in ('ident', 'hash', 'square-block'):
-            has_atom = True
-        elif t.type == 'literal' and t.value == '*':
-            has_atom = True
-        elif t.type == 'literal' and t.value == '.':
-            if i + 1 < len(sig) and sig[i + 1].type == 'ident':
-                has_atom = True
-                i += 1
-            else:
-                return False
-        elif t.type == 'literal' and t.value == ':':
-            if i + 1 < len(sig) and sig[i + 1].type == 'literal' and sig[i + 1].value == ':':
-                i += 1
-            if i + 1 < len(sig) and sig[i + 1].type in ('ident', 'function'):
-                has_atom = True
-                i += 1
-            else:
-                return False
-        i += 1
-    return has_atom
+        space = spaces()
+        if i == len(t):
+            return True
+        if literal(',>+~'):
+            i += 1
+            spaces()
+        elif not space:
+            return False
+    return False
 
 
 def _validate_css_declarations(content: Any) -> tuple[bool, int]:
@@ -632,46 +635,27 @@ def apply_epub_repairs(
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before repair.')
         pre_errs = 0
-        base_counts: Counter[tuple[str, str, str, str]] = Counter()
-        jar_str = str(epubcheck_jar or '').strip()
-        java_str = str(java_path or 'java').strip() or 'java'
-        if require_epubcheck and not jar_str:
-            raise tx.IntegrityError(
-                'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
-            )
-        if validate_native or require_epubcheck or jar_str:
-            val_eng = 'both' if (validate_native and (jar_str or require_epubcheck)) else ('epubcheck' if (jar_str or require_epubcheck) else 'native')
-            base = native_validation.validate_single_document(
-                plan.path, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
-            )
-            for o in base:
-                if o.cancelled:
-                    raise tx.IntegrityError(f'Baseline validation cancelled ({o.engine}).')
-                if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                    raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
-                for d in o.diagnostics:
-                    if d.severity in ('fatal', 'error'):
-                        base_counts[(o.engine, d.id, d.resource, d.message)] += 1
-            pre_errs = sum(base_counts.values())
+        policy = native_validation.resolve_validation_policy(
+            validate_native=validate_native,
+            require_epubcheck=require_epubcheck,
+            epubcheck_jar=epubcheck_jar,
+            java_path=java_path,
+            explicit_jar_key=True,
+        )
+        base_counts = native_validation.run_required_validation_gate(
+            plan.path, policy, stage='Baseline',
+        )
+        pre_errs = sum(base_counts.values())
 
         with tx.sibling(plan.path, 'repair', '.epub') as tmp:
             changed = apply_repairs_to_zip(plan.path, tmp, selected)
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
             post_errs = 0
-            if validate_native or require_epubcheck or jar_str:
-                cand = native_validation.validate_single_document(
-                    tmp, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
+            if policy.enabled:
+                cand_counts = native_validation.run_required_validation_gate(
+                    tmp, policy, stage='Candidate',
                 )
-                cand_counts: Counter[tuple[str, str, str, str]] = Counter()
-                for o in cand:
-                    if o.cancelled:
-                        raise tx.IntegrityError(f'Candidate validation cancelled ({o.engine}).')
-                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
-                    for d in o.diagnostics:
-                        if d.severity in ('fatal', 'error'):
-                            cand_counts[(o.engine, d.id, d.resource, d.message)] += 1
                 post_errs = sum(cand_counts.values())
                 new_errs = cand_counts - base_counts
                 if new_errs:

@@ -160,10 +160,52 @@ def _deserialize_config(d: dict[str, Any]) -> ea.Config:
     )
 
 
-def _save_journal(journal_path: Path, post_digest_hex: str, journal: ea.Journal) -> None:
+_MAX_JOURNAL_BYTES = 8 << 20
+_STREAM_CHUNK = 64 * 1024
+
+
+def _doc_key(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
+
+
+def _sha256_zip_member(zf: zipfile.ZipFile, name: str) -> str:
+    h = hashlib.sha256()
+    with zf.open(name, 'r') as fh:
+        while True:
+            chunk = fh.read(_STREAM_CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _zip_members_equal(zf_a: zipfile.ZipFile, name_a: str, zf_b: zipfile.ZipFile, name_b: str) -> bool:
+    with zf_a.open(name_a, 'r') as fa, zf_b.open(name_b, 'r') as fb:
+        while True:
+            ca = fa.read(_STREAM_CHUNK)
+            cb = fb.read(_STREAM_CHUNK)
+            if ca != cb:
+                return False
+            if not ca:
+                return True
+
+
+def _save_journal(
+    journal_path: Path,
+    post_digest_hex: str,
+    journal: ea.Journal,
+    *,
+    document_key: str = '',
+    origin_sha256: str = '',
+    origin_backup_name: str = '',
+) -> None:
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
+        'version': 2,
+        'document_key': document_key,
         'post_commit_sha256': post_digest_hex,
+        'origin_sha256': origin_sha256,
+        'origin_backup_name': origin_backup_name,
         'expected': journal.expected,
         'originals': [
             [p, base64.b64encode(data).decode('ascii')]
@@ -177,10 +219,18 @@ def _save_journal(journal_path: Path, post_digest_hex: str, journal: ea.Journal)
     os.replace(tmp, journal_path)
 
 
-def _load_journal(journal_path: Path) -> tuple[str, ea.Journal] | None:
+def _load_journal_record(journal_path: Path) -> tuple[str, str, str, str, ea.Journal] | None:
+    """Bounded single-pass parse returning (post_sha256, origin_sha256, backup_name, doc_key, journal)."""
     if not journal_path.is_file():
         return None
-    raw = json.loads(journal_path.read_text(encoding='utf-8'))
+    if journal_path.stat().st_size > _MAX_JOURNAL_BYTES:
+        raise tx.IntegrityError('Recovery journal exceeds maximum supported size.')
+    raw_bytes = journal_path.read_bytes()
+    if len(raw_bytes) > _MAX_JOURNAL_BYTES:
+        raise tx.IntegrityError('Recovery journal exceeds maximum supported size.')
+    raw = json.loads(raw_bytes.decode('utf-8'))
+    if not isinstance(raw, dict):
+        return None
     originals = tuple((p, base64.b64decode(b64.encode('ascii'))) for p, b64 in raw['originals'])
     cfg = _deserialize_config(raw['config'])
     steps = tuple((str(rev), tuple(str(i) for i in ids)) for rev, ids in raw['steps'])
@@ -190,7 +240,20 @@ def _load_journal(journal_path: Path) -> tuple[str, ea.Journal] | None:
         steps=steps,
         config=cfg,
     )
-    return raw.get('post_commit_sha256', ''), j
+    return (
+        str(raw.get('post_commit_sha256') or ''),
+        str(raw.get('origin_sha256') or ''),
+        str(raw.get('origin_backup_name') or ''),
+        str(raw.get('document_key') or ''),
+        j,
+    )
+
+
+def _load_journal(journal_path: Path) -> tuple[str, ea.Journal] | None:
+    rec = _load_journal_record(journal_path)
+    if rec is None:
+        return None
+    return rec[0], rec[4]
 
 
 def _write_candidate_zip(src_path: Path, dst_tmp: Path, replacements: tuple[Any, ...]) -> None:
@@ -665,6 +728,9 @@ def _commit_bundle(
     journal_dir: Path | None = None,
     save_journal: bool = True,
     clear_journal: bool = False,
+    exact_source: tx.Snapshot | None = None,
+    origin_digest: str = '',
+    journal_snapshot: tx.Snapshot | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> AppearanceApplyResult:
     _close_open_preview(path)
@@ -701,9 +767,43 @@ def _commit_bundle(
             )
 
         with tx.sibling(path, 'appearance', '.epub') as tmp:
-            _write_candidate_zip(path, tmp, bundle.replacements)
+            if clear_journal:
+                if journal_snapshot is None or not origin_digest:
+                    raise tx.IntegrityError('No verified original archive identity.')
+                journal_snapshot.verify()
+            if exact_source is not None:
+                import shutil
+                exact_source.verify()
+                shutil.copyfile(exact_source.path, tmp)
+                exact_source.verify()
+            else:
+                _write_candidate_zip(path, tmp, bundle.replacements)
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
+            if clear_journal:
+                if cand_snap.digest.hex() != origin_digest:
+                    raise tx.IntegrityError('Recovery could not reproduce original bytes.')
+                changes = {r.path: r for r in bundle.replacements}
+                with zipfile.ZipFile(path, 'r') as old_zf, zipfile.ZipFile(tmp, 'r') as new_zf:
+                    names = old_zf.namelist()
+                    new_names = new_zf.namelist()
+                    if (
+                        len(set(names)) != len(names)
+                        or len(set(new_names)) != len(new_names)
+                        or sorted(new_names) != sorted(names)
+                        or not set(changes).issubset(names)
+                    ):
+                        raise tx.IntegrityError('Unexpected recovery members.')
+                    for name in names:
+                        if name in changes:
+                            if _sha256_zip_member(old_zf, name) != changes[name].before_sha256:
+                                raise tx.IntegrityError('Stale recovery member.')
+                            want_hex = hashlib.sha256(changes[name].data).hexdigest()
+                            if _sha256_zip_member(new_zf, name) != want_hex:
+                                raise tx.IntegrityError('Unexpected recovery change.')
+                        else:
+                            if not _zip_members_equal(old_zf, name, new_zf, name):
+                                raise tx.IntegrityError('Unexpected recovery change.')
 
             if policy.enabled:
                 cand_errors = native_validation.run_required_validation_gate(
@@ -722,7 +822,11 @@ def _commit_bundle(
             if cancel and cancel():
                 raise ea.Cancelled('Cancelled before publishing appearance change.')
 
+            if journal_snapshot is not None:
+                journal_snapshot.verify()
             saved_backup = tx.publish_backup(source_snapshot, path) if backup else None
+            if journal_snapshot is not None:
+                journal_snapshot.verify()
             cand_snap.verify()
             source_snapshot.verify()
             if cancel and cancel():
@@ -742,12 +846,50 @@ def _commit_bundle(
         if jp is not None:
             if clear_journal and jp.is_file():
                 try:
+                    if journal_snapshot is not None:
+                        journal_snapshot.verify()
                     jp.unlink()
-                except OSError:
-                    pass
+                except Exception:
+                    warning = (warning + ' Recovery journal could not be cleared.').strip()
             elif save_journal and bundle.journal is not None:
                 try:
-                    _save_journal(jp, cand_snap.digest.hex(), bundle.journal)
+                    cur_key = _doc_key(path)
+                    orig_hex = source_snapshot.digest.hex()
+                    bak_name = saved_backup.name if saved_backup else ''
+                    # Preserve verified root provenance across contiguous Appearance-only chains.
+                    if jp.is_file():
+                        try:
+                            prev = _load_journal_record(jp)
+                        except Exception:
+                            prev = None
+                        if prev is not None:
+                            p_post, p_orig, p_bak, p_key, _p_j = prev
+                            if (
+                                p_post == source_snapshot.digest.hex()
+                                and p_orig
+                                and (not p_key or p_key == cur_key)
+                            ):
+                                chain_ok = True
+                                if p_bak:
+                                    import re as _re
+                                    if not _re.fullmatch(_re.escape(path.name) + r'\.bak(?:[1-9][0-9]{0,4})?', p_bak):
+                                        chain_ok = False
+                                    else:
+                                        pb = path.with_name(p_bak)
+                                        try:
+                                            if pb.is_symlink() or not pb.is_file() or tx.Snapshot.read(pb).digest.hex() != p_orig:
+                                                chain_ok = False
+                                        except Exception:
+                                            chain_ok = False
+                                if chain_ok:
+                                    orig_hex = p_orig
+                                    bak_name = p_bak
+                    _save_journal(
+                        jp, cand_snap.digest.hex(), bundle.journal,
+                        document_key=cur_key,
+                        origin_sha256=orig_hex,
+                        origin_backup_name=bak_name,
+                    )
                     j_saved = True
                 except Exception:
                     warning = (warning + ' Recovery journal could not be persisted.').strip()
@@ -819,16 +961,43 @@ def restore_appearance(
     require_epubcheck: bool = False,
     cancel: Callable[[], bool] | None = None,
 ) -> AppearanceApplyResult:
-    """Restore exact original member bytes using the persisted host-side recovery journal."""
+    """Restore exact original archive bytes using verified host-side recovery provenance."""
+    import re
     p = Path(path).resolve()
     jp = _journal_path_for(p, journal_dir)
     if jp is None or not jp.is_file():
         raise tx.IntegrityError('No appearance recovery journal found for this EPUB.')
-    loaded = _load_journal(jp)
-    if loaded is None:
+    journal_snapshot = tx.Snapshot.read(jp)
+    try:
+        rec = _load_journal_record(jp)
+    except tx.IntegrityError:
+        raise
+    except Exception as exc:
+        raise tx.IntegrityError(f'Recovery journal unreadable: {exc}') from exc
+    journal_snapshot.verify()
+    if rec is None:
         raise tx.IntegrityError('Recovery journal unreadable.')
-    _post_hex, journal = loaded
+    post_hex, origin_digest, backup_name, doc_key, journal = rec
+    if doc_key and doc_key != _doc_key(p):
+        raise tx.IntegrityError('Recovery journal does not belong to this document.')
     snap = tx.Snapshot.read(p)
+    if snap.digest.hex() != post_hex:
+        raise tx.IntegrityError('Document changed since appearance application.')
+    if not origin_digest:
+        raise tx.IntegrityError('No verified original archive identity. Use explicit Restore Backup if desired.')
+    exact = None
+    if backup_name:
+        if not re.fullmatch(re.escape(p.name) + r'\.bak(?:[1-9][0-9]{0,4})?', backup_name):
+            raise tx.IntegrityError('Invalid recovery backup name.')
+        bak_path = p.with_name(backup_name)
+        if bak_path.is_symlink():
+            raise tx.IntegrityError('Recovery backup cannot be a symbolic link.')
+        try:
+            exact = tx.Snapshot.read(bak_path)
+        except OSError as exc:
+            raise tx.IntegrityError(f'Recovery backup file is missing or unreadable: {backup_name}') from exc
+        if exact.digest.hex() != origin_digest:
+            raise tx.IntegrityError('Recovery backup changed.')
     book = ea.read(p, revision=snap.digest.hex(), cancel=cancel)
     rest_plan = ea.restore(book, journal, cancel=cancel)
     all_ids = tuple(prop.id for prop in rest_plan.proposals)
@@ -845,5 +1014,8 @@ def restore_appearance(
         journal_dir=journal_dir,
         save_journal=False,
         clear_journal=True,
+        exact_source=exact,
+        origin_digest=origin_digest,
+        journal_snapshot=journal_snapshot,
         cancel=cancel,
     )
