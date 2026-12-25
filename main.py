@@ -1,5 +1,10 @@
 import argparse, sys
 
+# Handle isolated archive worker subprocess BEFORE importing GUI/tkinter or app_logging.
+if len(sys.argv) >= 2 and sys.argv[1] == '--archive-worker':
+    from archive_service._la_worker import main as _archive_worker_main
+    raise SystemExit(_archive_worker_main(sys.argv[2:]))
+
 if sys.platform == 'win32':
     try:
         import ctypes

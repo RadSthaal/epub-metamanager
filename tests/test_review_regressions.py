@@ -620,9 +620,9 @@ def test_p0_p1_gui_windows_menu_errors_review_and_comic_labels(tmp_path):
                 app._menu_buttons[0].event_generate('<Button-1>', x=5, y=5)
                 app.update()
                 assert app._menubar_open_idx == 0 and app._themed_popup.winfo_viewable()
-                app._menu_buttons[4].event_generate('<Enter>')
+                app._menu_buttons[5].event_generate('<Enter>')
                 app.update()
-                assert app._menubar_open_idx == 4
+                assert app._menubar_open_idx == 5
                 app.settings['theme'] = 'dark'
                 app.apply_theme()
                 light_row = next(r for r in app._themed_popup._rows if 'Light' in r['lbl'].cget('text'))
@@ -631,7 +631,7 @@ def test_p0_p1_gui_windows_menu_errors_review_and_comic_labels(tmp_path):
                 assert app.settings['theme'] == 'light' and app._menubar_open_idx is None
                 app.event_generate('<Alt-h>')
                 app.update()
-                assert app._menubar_open_idx == 5
+                assert app._menubar_open_idx == 6
                 app.event_generate('<Escape>')
                 app.update()
                 assert app._menubar_open_idx is None

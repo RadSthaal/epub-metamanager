@@ -3,10 +3,10 @@
 </p>
 
 <h1 align="center">EPUB MetaManager</h1>
-<h3 align="center">Cross-platform EPUB, PDF, FB2, CBZ, and CBT metadata editor</h3>
+<h3 align="center">Cross-platform EPUB, PDF, FB2, and Comic Book metadata editor</h3>
 
 <p align="center">
-  A lightweight, open-source desktop utility for viewing, editing, cleaning, validating, normalizing, batch-processing, and renaming EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT files offline without a separate library database.
+  A lightweight, open-source desktop utility for viewing, editing, previewing, cleaning, validating, normalizing, repairing, optimizing, batch-processing, and renaming EPUB, PDF, FB2 (`.fb2`, `.fb2.zip`, `.fbz`, `.fb2.gz`, `.fb2.bz2`, `.fb2.xz`), CBZ, and CBT files — plus read-only CB7/CBR inspection and conversion — offline without a separate library database.
 </p>
 
 <p align="center">
@@ -31,9 +31,21 @@ Standalone portable archives for the **`v1.0.0-beta.5` public prerelease** are a
 
 *Verification files: `SHA256SUMS.txt`, per-archive `.sha256` sidecars, and CycloneDX SBOM files (`sbom-*.cdx.json`) on the release page are optional verification resources for integrity and supply-chain checks — they are not required to run the application.*
 
+*Release candidate note: **`v1.0.0-rc.1`** (Integrated Document Workspace) is being prepared on the [GitHub Releases page](https://github.com/RadSthaal/epub-metamanager/releases). The direct download links above remain pinned to the latest publicly released prerelease (`v1.0.0-beta.5`) until `v1.0.0-rc.1` is published.*
+
 *Important notes: `v1.0.0-beta.5` is an unsigned public beta prerelease. Windows SmartScreen or macOS Gatekeeper may display a warning on first launch (see [Installation & Running](#installation--running) below). Linux x64 builds target Ubuntu 22.04 (`GLIBC <= 2.35`) and use the target system `libstdc++.so.6`. Interactive desktop testing has been completed on Windows 11 and Linux WSLg; bare-metal Linux and native macOS interactive desktop testing remain ongoing, while all four platforms pass automated CI tests and packaged build checks.*
 
 ---
+
+## What's New in `v1.0.0-rc.1` (Release Candidate)
+
+`v1.0.0-rc.1` introduces the **Integrated Document Workspace** on top of `v1.0.0-beta.5`:
+
+- **Shared Archive Service & Additional Formats:** Unified container signature validation, path/limit/stream security policies, lossless **CBZ ↔ CBT** conversion, read/write **FB2.BZ2** / **FB2.XZ**, and read-only **CB7** / **CBR** support (via optional OS `libarchive`/`bsdtar`; no GPL/LGPL native binaries bundled).
+- **Offline Document Preview & Content Search:** Non-executing preview for EPUB, comic archives, FB2, and PDF (Book Card/notice) with chapter title fallbacks, collapsible technical details, exact Unicode source-span search, and Preview-to-Edit handoffs.
+- **EPUB Appearance Editor:** `Preview Only`, `Reader Controlled`, `Adaptive Theme`, and `Forced Theme` modes with live offline Before/After chapter preview and reversible host-side recovery journals.
+- **Advanced Content Editing, Repair, Optimization & Modernization:** Structured XML Find & Replace, repeated-content detection, safe paragraph/section removal, conservative EPUB repair (including verified CSS media-type repair), reference-safe image optimization (explicit lossy and resize disclosure), and semantic EPUB 2 → EPUB 3 modernization retaining `toc.ncx` with optional official W3C EPUBCheck gating.
+- **Batch Processing Profiles & Consolidated GUI:** Declarative ordered multi-step workflows combining compatible edits into one verified candidate and backup per document with authentic SHA-256-bound validation evidence checks, unified validation with shared optional EPUBCheck setup, consolidated 7-menu bar (`File`, `Edit`, `Metadata`, `Document`, `Batch`, `View`, `Help`), and platform-scoped runtime icon asset allowlists.
 
 ## What's New in `v1.0.0-beta.5`
 
@@ -140,8 +152,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the complete version history.
 |---|---|---|---|
 | **EPUB 2 / EPUB 3** | All Basic & Advanced fields (Title, Sort, Authors, Tags, Series, ISBN, ASIN, Description, Publisher, Date, Language, Contributors, Translators, Rights, etc.) | Preview, Replace, Online Cover Browser | DRM/encrypted EPUBs are refused. Unmodified archive entries retain their original uncompressed content. |
 | **PDF** | Title, Author(s), Genre/Tags, Description, Date, Language, Publisher, ISBN, Rights (synced between Document Info & XMP) | Disabled (page 1 is document content, not an EPUB cover) | Encrypted PDFs refused; digitally signed PDFs require explicit confirmation before saving. Native validation unsupported. |
-| **FB2 / FB2.ZIP / FBZ / FB2.GZ** | Title, Author(s), Genre/Tags, Series & Index, Language, Publisher, Date, Description, ISBN, Translators | Preview, Replace, Online Cover Browser | Validates actual file signature; preserves body text, custom XML namespaces, unrelated binary assets, and unrelated ZIP entries. Refuses ambiguous multi-FB2 archives and enforces bounded GZIP decompression. |
-| **CBZ / CBT** | Title, Author(s)/Writers, Genre/Tags, Series & Index, Language, Publisher, Date, Description, Contributors (`ComicInfo.xml`) | Read-only preview (first comic page); replacement disabled | Validates actual ZIP/TAR signature; preserves all comic page images byte-for-byte, archive ordering, and unrelated entries; refuses TAR symlinks/hard links/devices/FIFOs. `ComicInfo.xml` created only when saving edits. |
+| **FB2 / FB2.ZIP / FBZ / FB2.GZ / FB2.BZ2 / FB2.XZ** | Title, Author(s), Genre/Tags, Series & Index, Language, Publisher, Date, Description, ISBN, Translators | Preview, Replace, Online Cover Browser | Validates actual file signature; preserves body text, custom XML namespaces, unrelated binary assets, and unrelated ZIP entries. Refuses ambiguous multi-FB2 archives and enforces bounded decompression. |
+| **CBZ / CBT** | Title, Author(s)/Writers, Genre/Tags, Series & Index, Language, Publisher, Date, Description, Contributors (`ComicInfo.xml`) | Read-only preview (first comic page); replacement disabled | Validates actual ZIP/TAR signature; preserves all comic page images byte-for-byte, archive ordering, and unrelated entries; refuses TAR symlinks/hard links/devices/FIFOs. Losslessly convertible between CBZ and CBT. `ComicInfo.xml` created only when saving edits. |
+| **CB7 / CBR *(read-only)*** | Read-only `ComicInfo.xml` metadata inspection | Read-only preview (first comic page) | Requires optional OS-provided `libarchive` / `bsdtar` (never bundled); refuses encrypted/multi-volume RAR archives; losslessly convertible to editable CBZ or CBT. |
 
 See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for the feasibility analysis of additional formats (`CB7`, `CBR`, `FB2.BZ2`, `FB2.XZ`, `MOBI`, `AZW3`, `M4B/MP3`).
 
@@ -149,11 +162,11 @@ See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for the feasibility analysi
 
 ## Testing, Verification & Security Notes
 
-- **Automated test suite:** **506 tests across 36 test modules** pass across GitHub Actions CI (Ubuntu, Windows, and macOS, including synthetic W3C EPUBCheck `v5.4.0` validation), both CodeQL analysis jobs (`0` open alerts), Windows 11, and Ubuntu WSL2 / WSLg.
+- **Automated test suite:** **750 passed, 8 skipped** locally on Windows 11 (`Python 3.13.17`, including real official W3C EPUBCheck `v5.4.0` combined-profile, image-optimization, and content-cleanup tests) and **745 passed, 13 skipped** locally on Ubuntu WSL2/Xvfb (`Python 3.14.4`), verified across the 6-job GitHub Actions CI matrix (Ubuntu, Windows, and macOS, including synthetic W3C EPUBCheck `v5.4.0` validation and `ubuntu-22.04` `libarchive.ctypes` + GUI smoke test) and both CodeQL analysis jobs (`0` open alerts).
 - **Large-scale multi-format & EPUBCheck compatibility testing:** Verified in read-only, disposable-copy test runs across EPUB 2/3, PDF, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT documents with original SHA-256 preservation, pixel-verified cover replacement, byte-identical backup restoration, W3C EPUBCheck `v5.4.0` and official FictionBook 2.0 / ComicInfo v2.0 XSD checks, and safe refusal of unsupported future formats.
-- **Upstream Pillow `13.0.0` advisory (`CVE-2026-137940`):** Pillow `13.0.0` has a medium-severity upstream advisory (`GHSA-rr9w-vmjp-9cg9`) affecting integer division/modulo inside `PIL.ImageMath` with no patched PyPI release yet. Static transitive dependency inspection and runtime import verification confirm `PIL.ImageMath` is unreachable in EPUB MetaManager workflows. Dependabot tracking remains open, and CI applies a temporary scoped `--ignore-vuln CVE-2026-137940` `pip-audit` exception that will be removed once an official patched Pillow release is published. See [SECURITY.md](SECURITY.md) for the full assessment.
+- **Upstream Pillow `13.0.0` advisory (`CVE-2026-137940`):** Pillow `13.0.0` has a medium-severity upstream advisory (`GHSA-rr9w-vmjp-9cg9`) affecting integer division/modulo inside `PIL.ImageMath` with no patched PyPI release yet. Static transitive dependency inspection and runtime import verification confirm `PIL.ImageMath` is unreachable in EPUB MetaManager workflows (including image optimization). Dependabot tracking remains open, and CI applies a temporary scoped `--ignore-vuln CVE-2026-137940` `pip-audit` exception that will be removed once an official patched Pillow release is published. See [SECURITY.md](SECURITY.md) for the full assessment.
 
-See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix and known limitations, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) for technical architecture and persistence guarantees, and [ROADMAP.md](ROADMAP.md) for planned work (including **`v1.0.0-beta.6`**, focusing on shared archive infrastructure).
+See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) for the complete verification matrix and known limitations, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) for technical architecture and persistence guarantees, and [ROADMAP.md](ROADMAP.md) for post-`v1.0.0-rc.1` plans.
 
 ---
 
@@ -237,7 +250,7 @@ pip-audit --ignore-vuln CVE-2026-137940
 - [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md) — Detailed feature verification matrix, test suite overview, and known limitations
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Modular monolith architecture and verification boundaries
 - [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) — Shared single-file transaction and persistence contract
-- [ROADMAP.md](ROADMAP.md) — Completed milestones, next planned version (`v1.0.0-beta.6`), and future directions
+- [ROADMAP.md](ROADMAP.md) — Completed milestones (`v1.0.0-rc.1`) and future post-RC1 directions
 - [LICENSE](LICENSE) — MIT License (`Copyright (c) 2026 RadSthaal`)
 - [PRIVACY.md](PRIVACY.md) — Offline/online data flows, credential security, and local file locations
 - [SECURITY.md](SECURITY.md) — Threat model, hardening controls, upstream advisories, and vulnerability reporting

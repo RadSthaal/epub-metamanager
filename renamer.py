@@ -127,7 +127,7 @@ def render_filename(fields, template, author_sep=' & ', space_mode='keep', direc
     ext_clean = (ext or '.epub').strip().lower()
     if not ext_clean.startswith('.'):
         ext_clean = '.' + ext_clean
-    for suf in (ext_clean, '.fb2.zip', '.fb2.gz', '.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt'):
+    for suf in (ext_clean, '.fb2.zip', '.fb2.gz', '.fb2.bz2', '.fb2.xz', '.epub', '.pdf', '.fb2', '.fbz', '.cbz', '.cbt', '.cb7', '.cbr'):
         if tpl.lower().endswith(suf):
             tpl = tpl[:-len(suf)].strip()
             break

@@ -21,7 +21,8 @@ _LOG = logging.getLogger('epub_editor.gui')
 
 COVER_BOX = (130, 185)
 BOOK_FILTERS = (
-    'All books', 'EPUB only', 'PDF only', 'FB2 only', 'CBZ only', 'CBT only', 'Missing genres', 'Missing ISBN',
+    'All books', 'EPUB only', 'PDF only', 'FB2 only', 'CBZ only', 'CBT only',
+    'CB7 / CBR (read-only)', 'Missing genres', 'Missing ISBN',
     'Missing author sort', 'Missing title sort',
     'Missing description', 'Missing cover', 'Modified books', 'Lookup failed', 'Ambiguous lookup',
     'Possible duplicates',
@@ -1325,7 +1326,7 @@ class App(tk.Tk):
             parent_for_menus = mb
 
         m_file = tk.Menu(parent_for_menus, tearoff=0)
-        m_file.add_command(label='Add Files (EPUB / PDF / FB2 / CBZ / CBT)…', accelerator=f'{acc}+O', command=self.add_files)
+        m_file.add_command(label='Add Files (EPUB / PDF / FB2 / CBZ / CBT / CB7 / CBR)…', accelerator=f'{acc}+O', command=self.add_files)
         m_file.add_command(label='Add Folder…', command=self.add_folder)
         self.recent_menu = tk.Menu(m_file, tearoff=0)
         m_file.add_cascade(label='Recent Folders', menu=self.recent_menu)
@@ -1333,10 +1334,15 @@ class App(tk.Tk):
         m_file.add_separator()
         m_file.add_command(label='Save Current', accelerator=f'{acc}+S', command=self.save_current)
         m_file.add_command(label='Save All', accelerator=f'{acc}+Shift+S', command=self.save_all)
+        m_file.add_command(label='Save As (Convert Copy)…', command=lambda: dialogs.open_convert_archive_dialog(self, [self.cur] if self.cur else None, save_as_mode=True))
         m_file.add_command(label='Review All Staged Changes…', command=lambda: dialogs.open_review_all_changes(self))
         m_file.add_separator()
         m_file.add_command(label='Settings…', command=self.settings_dialog)
+        m_file.add_command(label='Configure EPUBCheck…', command=lambda: dialogs.open_epubcheck_setup(self))
         m_file.add_command(label='Export / Import Settings…', command=lambda: dialogs.open_export_import_settings(self))
+        m_file.add_separator()
+        m_file.add_command(label='Lock Credentials', command=self.lock_credentials)
+        m_file.add_command(label='Unlock Credentials…', command=self.prompt_unlock)
         m_file.add_separator()
         m_file.add_command(label='Quit', command=self.on_close)
 
@@ -1357,26 +1363,34 @@ class App(tk.Tk):
         m_meta.add_separator()
         m_meta.add_command(label='Find Covers (Cover Browser)…', command=lambda: dialogs.open_cover_browser(self, self.cur) if self.cur else None)
         m_meta.add_command(label='Batch Metadata Lookup…', command=lambda: dialogs.open_extended_batch_lookup(self))
+        m_meta.add_separator()
+        m_meta.add_command(label='Metadata Audit…', command=lambda: dialogs.open_audit_dialog(self))
+        m_meta.add_command(label='Normalize Metadata…', command=lambda: dialogs.open_normalize_metadata(self))
+        m_meta.add_command(label='Collection Consistency Analysis…', command=lambda: dialogs.open_collection_consistency(self))
+        m_meta.add_command(label='Detect Duplicate Books…', command=lambda: dialogs.open_duplicates_dialog(self))
+        m_meta.add_separator()
         m_meta.add_command(label='Cleanup Profiles…', command=lambda: dialogs.open_cleanup_profiles(self))
 
-        m_tools = tk.Menu(parent_for_menus, tearoff=0)
-        m_tools.add_command(label='Batch Edit Rules…', command=self.batch_dialog)
-        m_tools.add_command(label='Smart Batch Workflows…', command=lambda: dialogs.open_smart_batch_dialog(self))
-        m_tools.add_command(label='Rename Files…', command=self.rename_dialog)
-        m_tools.add_separator()
-        m_tools.add_command(label='Content Cleanup (EPUB)…', command=lambda: dialogs.open_content_cleanup(self))
-        m_tools.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
-        m_tools.add_separator()
-        m_tools.add_command(label='Metadata Audit…', command=lambda: dialogs.open_audit_dialog(self))
-        m_tools.add_command(label='Collection Consistency Analysis…', command=lambda: dialogs.open_collection_consistency(self))
-        m_tools.add_command(label='Normalize Metadata…', command=lambda: dialogs.open_normalize_metadata(self))
-        m_tools.add_command(label='Detect Duplicate Books…', command=lambda: dialogs.open_duplicates_dialog(self))
-        m_tools.add_command(label='Validate Documents…', command=lambda: dialogs.open_validate_documents(self))
-        m_tools.add_command(label='Validate Current Document…', command=lambda: dialogs.open_validate_epub(self))
-        m_tools.add_command(label='Validate EPUB with EPUBCheck…', command=lambda: dialogs.open_epubcheck_dialog(self))
-        m_tools.add_separator()
-        m_tools.add_command(label='Lock Credentials', command=self.lock_credentials)
-        m_tools.add_command(label='Unlock Credentials…', command=self.prompt_unlock)
+        m_doc = tk.Menu(parent_for_menus, tearoff=0)
+        m_doc.add_command(label='Document Preview…', command=lambda: __import__('preview_widget').open_document_preview(self, self.cur) if self.cur else None)
+        m_doc.add_separator()
+        m_doc.add_command(label='Appearance Editor (EPUB)…', command=lambda: __import__('appearance_dialog').open_appearance_editor(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Advanced Content Editor (EPUB)…', command=lambda: __import__('workspace_dialogs').open_content_editor_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Content Cleanup (EPUB)…', command=lambda: dialogs.open_content_cleanup(self))
+        m_doc.add_separator()
+        m_doc.add_command(label='Validate Documents…', command=lambda: dialogs.open_validate_documents(self))
+        m_doc.add_command(label='EPUB Repair…', command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Optimize Images & Resources (EPUB)…', command=lambda: __import__('workspace_dialogs').open_image_optimizer_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_command(label='Modernize EPUB 2 to EPUB 3…', command=lambda: __import__('workspace_dialogs').open_epub_modernizer_dialog(self, self.cur) if self.cur else None)
+        m_doc.add_separator()
+        m_doc.add_command(label='Convert Archive (CBZ / CBT)…', command=lambda: dialogs.open_convert_archive_dialog(self))
+        m_doc.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
+
+        m_batch = tk.Menu(parent_for_menus, tearoff=0)
+        m_batch.add_command(label='Batch Processing Profiles…', command=lambda: __import__('batch_profile_dialog').open_batch_profiles_dialog(self))
+        m_batch.add_command(label='Batch Edit Rules…', command=self.batch_dialog)
+        m_batch.add_command(label='Smart Batch Workflows…', command=lambda: dialogs.open_smart_batch_dialog(self))
+        m_batch.add_command(label='Rename Files…', command=self.rename_dialog)
 
         m_view = tk.Menu(parent_for_menus, tearoff=0)
         for th, lbl in (('system', 'System Theme'), ('light', 'Light Mode'), ('dark', 'Dark Mode')):
@@ -1395,7 +1409,7 @@ class App(tk.Tk):
 
         top_menus = [
             ('File', 'f', m_file), ('Edit', 'e', m_edit), ('Metadata', 'm', m_meta),
-            ('Tools', 't', m_tools), ('View', 'v', m_view), ('Help', 'h', m_help),
+            ('Document', 'd', m_doc), ('Batch', 'b', m_batch), ('View', 'v', m_view), ('Help', 'h', m_help),
         ]
         self._menu_widgets = [m for _, _, m in top_menus] + [self.recent_menu]
         self._refresh_recent_menu()
@@ -1805,6 +1819,7 @@ class App(tk.Tk):
         )
         self.empty_lbl._is_drop_overlay = True
         self.tree.bind('<<TreeviewSelect>>', self.on_select)
+        self.tree.bind('<Button-3>', self._show_book_context_menu)
 
         right = ttk.Frame(pw)
         pw.add(right, weight=3)
@@ -1832,6 +1847,9 @@ class App(tk.Tk):
             ttk.Label(inf, text=name + ':').grid(row=rr, column=cc, sticky='w', padx=(4, 2), pady=1)
             self.info[name] = ttk.Label(inf, text='—', wraplength=210)
             self.info[name].grid(row=rr, column=cc + 1, sticky='w', padx=(0, 8), pady=1)
+        ttk.Label(inf, text='Protection:').grid(row=2, column=0, sticky='w', padx=(4, 2), pady=1)
+        self.info['Protection'] = ttk.Label(inf, text='—', wraplength=440)
+        self.info['Protection'].grid(row=2, column=1, columnspan=3, sticky='w', padx=(0, 8), pady=1)
         self.fmt_banner = ttk.Label(right, text='', style='Warn.TLabel', wraplength=680)
         self.change_legend = ttk.Label(
             right, style='Muted.TLabel', font=('TkDefaultFont', 8),
@@ -2316,6 +2334,9 @@ class App(tk.Tk):
     def on_genres_changed(self, selected, suggested):
         if self.loading or not self.cur:
             return
+        if getattr(getattr(self.cur, 'capabilities', None), 'is_read_only', False):
+            self._refresh_genre_widget(self.cur)
+            return
         before = self.history.snapshot([self.cur])
         self.cur.fields['tags'] = list(selected)
         self.shown['tags'] = list(selected)
@@ -2336,10 +2357,13 @@ class App(tk.Tk):
         s_orig_tags = self._ensure_session_orig(b).get('tags') or []
         extra = list(b.orig.get('tags') or []) + list(s_orig_tags)
         self.genre_sel.set_state(b.fields['tags'], extra, st['suggested'],
-                                 st['unmatched'], st['status'], st['busy'])
+                                 st['unmatched'], st['status'],
+                                 st['busy'] or getattr(getattr(b, 'capabilities', None), 'is_read_only', False))
 
     def changed(self, *_):
         if self.loading or not self.cur:
+            return
+        if getattr(getattr(self.cur, 'capabilities', None), 'is_read_only', False):
             return
         st = self._sugg_state(self.cur)
         before = None
@@ -2361,7 +2385,7 @@ class App(tk.Tk):
 
     def _format_family(self, b):
         fid = getattr(b, 'format_id', 'epub')
-        if fid in ('cbz', 'cbt'):
+        if fid in ('cbz', 'cbt', 'cb7', 'cbr'):
             return 'comic'
         if fid in ('fb2', 'pdf', 'epub'):
             return fid
@@ -2425,7 +2449,7 @@ class App(tk.Tk):
             'series_index': 'Issue Number',
             'format': 'Volume (integer)',
             'description': 'Summary',
-        } if fmt_lbl in ('CBZ', 'CBT') else {}
+        } if fmt_lbl in ('CBZ', 'CBT', 'CB7', 'CBR') else {}
         for k, lbl_w in self.field_lbls.items():
             try:
                 lbl_w.config(text=comic_labels.get(k, self._default_field_labels.get(k, k)))
@@ -2434,12 +2458,20 @@ class App(tk.Tk):
         notes = []
         if fmt_lbl == 'PDF':
             notes.append('PDF mode: edits synchronize Document Info + XMP metadata. Cover editing and EPUB-only fields are disabled.')
-        elif fmt_lbl in ('FB2', 'FB2.ZIP', 'FBZ', 'FB2.GZ'):
+        elif fmt_lbl in ('FB2', 'FB2.ZIP', 'FBZ', 'FB2.GZ', 'FB2.BZ2', 'FB2.XZ'):
             notes.append(f'{fmt_lbl} mode: edits FictionBook title-info, publish-info, and cover image while preserving book body and unrelated XML.')
         elif fmt_lbl in ('CBZ', 'CBT'):
             notes.append(f'{fmt_lbl} mode: edits ComicInfo.xml metadata while preserving all comic pages byte-for-byte. Cover preview is read-only (first page).')
+        elif fmt_lbl in ('CB7', 'CBR'):
+            notes.append(f'{fmt_lbl} mode (Read-only): convert losslessly to CBZ or CBT via Tools -> Convert Archive (or File -> Save As) to edit ComicInfo.xml.')
         if getattr(b, 'is_signed', False):
             notes.append('⚠ Digitally signed PDF: saving metadata changes will invalidate existing digital signatures.')
+        else:
+            prot = getattr(b, 'protection', None)
+            if prot is not None and getattr(prot, 'status', '') == 'font_obfuscation':
+                notes.append('Standard EPUB font obfuscation detected (not DRM); obfuscated fonts are preserved unchanged.')
+            elif prot is not None and getattr(prot, 'status', '') == 'inconclusive':
+                notes.append(prot.summary)
         if notes:
             self.fmt_banner.config(text='  '.join(notes))
             if not self.fmt_banner.winfo_ismapped():
@@ -2471,8 +2503,12 @@ class App(tk.Tk):
         self._update_change_indicators(b)
         fmt_lbl = getattr(b, 'format_label', 'EPUB')
         ver_str = f'{fmt_lbl} {b.version}' + (' (Signed)' if getattr(b, 'is_signed', False) else '')
-        for n, v in zip(self.info, (ver_str, b.info['modified'], b.info['primary'], b.info['uuid'])):
+        for n, v in zip(('Format / Version', 'Modified', 'Primary identifier', 'UUID'),
+                        (ver_str, b.info['modified'], b.info['primary'], b.info['uuid'])):
             self.info[n].config(text=v or '—')
+        prot = getattr(b, 'protection', None)
+        if 'Protection' in self.info:
+            self.info['Protection'].config(text=(prot.summary if prot is not None else '—'))
         lines = [('• ' if rem else '• [protected] ') + lab for lab, rem in b.unknown] or ['(none)']
         if b.strip:
             lines.insert(0, '>> Removal of unrecognized metadata is staged for the next save <<')
@@ -2507,6 +2543,75 @@ class App(tk.Tk):
             self.cover_lbl.config(image='', text='No cover')
 
     # ---------- online genre suggestions & full metadata enrichment
+    def _show_book_context_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+                self.on_select()
+        book = self.cur
+        if not book:
+            return
+        fmt = str(getattr(book, 'format_id', '') or '').lower()
+        is_epub = (fmt == 'epub')
+        is_comic = fmt in ('cbz', 'cbt', 'cb7', 'cbr')
+        epub_state = 'normal' if is_epub else 'disabled'
+        comic_state = 'normal' if is_comic else 'disabled'
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(
+            label='Preview Document…',
+            command=lambda: __import__('preview_widget').open_document_preview(self, book),
+        )
+        m.add_command(
+            label='Validate Document…',
+            command=lambda: dialogs.open_validate_documents(self, initial_scope='current'),
+        )
+        m.add_separator()
+        m.add_command(
+            label='Appearance Editor (EPUB only)…' if not is_epub else 'Appearance Editor…',
+            state=epub_state,
+            command=lambda: __import__('appearance_dialog').open_appearance_editor(self, book),
+        )
+        m.add_command(
+            label='Advanced Content Editor (EPUB only)…' if not is_epub else 'Advanced Content Editor…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_content_editor_dialog(self, book),
+        )
+        m.add_command(
+            label='Content Cleanup (EPUB only)…' if not is_epub else 'Content Cleanup…',
+            state=epub_state,
+            command=lambda: dialogs.open_content_cleanup(self),
+        )
+        m.add_command(
+            label='EPUB Repair (EPUB only)…' if not is_epub else 'EPUB Repair…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(self, book),
+        )
+        m.add_command(
+            label='Optimize Images (EPUB only)…' if not is_epub else 'Optimize Images…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_image_optimizer_dialog(self, book),
+        )
+        m.add_command(
+            label='Modernize EPUB 2 → 3 (EPUB only)…' if not is_epub else 'Modernize EPUB 2 → 3…',
+            state=epub_state,
+            command=lambda: __import__('workspace_dialogs').open_epub_modernizer_dialog(self, book),
+        )
+        m.add_command(
+            label='Convert Archive (comics only)…' if not is_comic else 'Convert Archive (CBZ / CBT)…',
+            state=comic_state,
+            command=lambda: dialogs.open_convert_archive_dialog(self, [book]),
+        )
+        m.add_separator()
+        m.add_command(label='Save Current', command=self.save_current)
+        m.add_command(label='Rename Selected…', command=self.rename_dialog)
+        m.add_command(label='Restore Backup…', command=lambda: dialogs.open_restore_backup(self))
+        m.add_command(label='Remove Selected', command=self.remove_sel)
+        try:
+            m.tk_popup(event.x_root, event.y_root)
+        finally:
+            m.grab_release()
+
     def _ui_alive(self):
         return not self.closing.is_set() and bool(self.winfo_exists())
 
@@ -2536,6 +2641,14 @@ class App(tk.Tk):
     def fetch_metadata(self, book=None, automatic=False, genres_only=False, custom_query=None, force_refresh=False):
         b = book or self.cur
         if not b or self.closing.is_set():
+            return
+        if getattr(getattr(b, 'capabilities', None), 'is_read_only', False):
+            if not automatic:
+                messagebox.showinfo(
+                    'Read-only format',
+                    f'{getattr(b, "format_label", "This format")} is read-only.\n\n'
+                    'Convert it losslessly to CBZ or CBT (Tools -> Convert Archive) before editing metadata.',
+                )
             return
         if not automatic and self.provider.needs_unlock():
             self.prompt_unlock(reason='Unlock stored credentials to use authenticated providers (Cancel to use Open Library only).')
@@ -2964,6 +3077,8 @@ class App(tk.Tk):
             return getattr(b, 'format_id', 'epub') == 'cbz'
         if f == 'CBT only':
             return getattr(b, 'format_id', 'epub') == 'cbt'
+        if f == 'CB7 / CBR (read-only)':
+            return getattr(b, 'format_id', 'epub') in ('cb7', 'cbr')
         if f == 'Missing genres':
             return not b.fields['tags']
         if f == 'Missing ISBN':
@@ -3085,11 +3200,17 @@ class App(tk.Tk):
         ps = filedialog.askopenfilenames(
             initialdir=self._initial_dir_for('last_file_dir'),
             filetypes=[
-                ('Supported Ebooks (EPUB, PDF, FB2, CBZ, CBT)', '*.epub *.pdf *.fb2 *.fb2.zip *.fbz *.fb2.gz *.cbz *.cbt'),
+                (
+                    'Supported Ebooks (EPUB, PDF, FB2, CBZ, CBT, CB7, CBR)',
+                    '*.epub *.pdf *.fb2 *.fb2.zip *.fbz *.fb2.gz *.fb2.bz2 *.fb2.xz *.cbz *.cbt *.cb7 *.cbr',
+                ),
                 ('EPUB files', '*.epub'),
                 ('PDF files', '*.pdf'),
-                ('FictionBook files (FB2 / FB2.ZIP / FBZ / FB2.GZ)', '*.fb2 *.fb2.zip *.fbz *.fb2.gz'),
-                ('Comic Book archives (CBZ / CBT)', '*.cbz *.cbt'),
+                (
+                    'FictionBook files (FB2 / ZIP / FBZ / GZ / BZ2 / XZ)',
+                    '*.fb2 *.fb2.zip *.fbz *.fb2.gz *.fb2.bz2 *.fb2.xz',
+                ),
+                ('Comic Book archives (CBZ / CBT / CB7 / CBR)', '*.cbz *.cbt *.cb7 *.cbr'),
                 ('All files', '*.*'),
             ],
         )
@@ -3310,6 +3431,16 @@ class App(tk.Tk):
     # ---------- saving
     def save_current(self):
         if self.cur:
+            caps = getattr(self.cur, 'capabilities', None)
+            if getattr(caps, 'is_read_only', False):
+                ans = messagebox.askyesno(
+                    'Read-only archive',
+                    f'{self.cur.format_label} archives are read-only and cannot be saved directly.\n\n'
+                    'Would you like to convert it losslessly to CBZ or CBT now?',
+                )
+                if ans:
+                    dialogs.open_convert_archive_dialog(self, [self.cur], save_as_mode=True)
+                return
             saved = self.save_books([self.cur])
             if saved and self.settings.get('auto_next_after_save'):
                 self.nav(1)
@@ -3472,9 +3603,15 @@ class App(tk.Tk):
                             'Unchecked ISBN, ASIN and other secondary identifiers can be removed. Nothing is written until you save.', prev)
         if sc:
             km = self.keep_map()
+            skipped_ro = []
             for b in self.scope_books(sc):
+                if getattr(getattr(b, 'capabilities', None), 'is_read_only', False):
+                    skipped_ro.append(b.path.name)
+                    continue
                 clear_unchecked(b, km)
             self.refresh_all()
+            if skipped_ro:
+                self.status_var.set(f'Skipped {len(skipped_ro)} read-only document(s).')
 
     def reset_cur(self):
         if self.cur and self.cur.dirty:
@@ -4100,6 +4237,7 @@ class App(tk.Tk):
         gb_row = ttk.Frame(gen); gb_row.pack(fill='x', padx=12, pady=6)
         ttk.Button(gb_row, text='Manage Genres…', command=lambda: self.manage_genres_dialog(d)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Provider Setup Wizard…', command=lambda: self.setup_wizard_dialog(d)).pack(side='left', padx=2)
+        ttk.Button(gb_row, text='Configure EPUBCheck…', command=lambda: dialogs.open_epubcheck_setup(self, parent=d)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Export / Import Settings…', command=lambda: dialogs.open_export_import_settings(self)).pack(side='left', padx=2)
         ttk.Button(gb_row, text='Clear Recent Locations',
                    command=lambda: (self.clear_recent_locations(), messagebox.showinfo('Recent Locations', 'Saved recent folders and last-opened paths have been cleared.', parent=d))).pack(side='left', padx=2)

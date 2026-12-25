@@ -199,6 +199,10 @@ def commit(
     path = source.path
     if not plan.changes:
         raise IntegrityError("No changes approved")
+    import sys as _sys
+    _dprev = _sys.modules.get("document_preview")
+    if _dprev is not None and hasattr(_dprev, "DEFAULT_PREVIEW_MANAGER"):
+        _dprev.DEFAULT_PREVIEW_MANAGER.close_for_path(path)
     with directory_lock(path.parent):
         source.verify()
         if check:

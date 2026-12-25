@@ -12,7 +12,7 @@ EXCLUDED_DIRS = {
     '.vscode', '.idea', 'data', '.tools', '.ruff_cache', '.epubcheck_reports',
     '.vt_reports',
 }
-REQUIRED_PACKAGES = ('document_audit', 'epub_audit', 'metadata_normalizer')
+REQUIRED_PACKAGES = ('archive_service', 'document_audit', 'epub_appearance', 'epub_audit', 'metadata_normalizer')
 REQUIRED_NOTICES = (
     'LICENSE',
     'PRIVACY.md',
@@ -20,12 +20,14 @@ REQUIRED_NOTICES = (
     'LICENSES/MIT-EPUB-MetaManager.txt',
     'LICENSES/BSD-2-Clause-FictionBook.txt',
     'LICENSES/MIT-Anansi-ComicInfo.txt',
+    'LICENSES/LICENSE-tinycss2.txt',
+    'LICENSES/LICENSE-webencodings.txt',
 )
 EXCLUDED_FILES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',
     'metadata_cache.db', 'portable.flag', 'real.epub',
 }
-EXCLUDED_SUFFIXES = {'.epub', '.pdf', '.bak', '.tmp', '.log', '.pyc', '.pyo', '.db'}
+EXCLUDED_SUFFIXES = {'.epub', '.pdf', '.bak', '.tmp', '.log', '.pyc', '.pyo', '.db', '.cb7', '.cbr'}
 SECRET_RX = re.compile(r'(AIza[0-9A-Za-z_\-]{20,}|ghp_[0-9A-Za-z]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY)', re.I)
 
 
@@ -38,7 +40,9 @@ def allowed_review_path(rel):
                 rel.name.startswith('requirements') and rel.suffix == '.txt' or
                 rel.suffix in ('.md','.py','.sh','.bat','.command'))
     allowed = {
+        'archive_service': {'.py'},
         'document_audit': {'.py'},
+        'epub_appearance': {'.py'},
         'epub_audit': {'.py'},
         'metadata_normalizer': {'.py'},
         'LICENSES': {'.txt'},
@@ -96,7 +100,7 @@ def build_review_package(extra_files=None):
         rel_set = {n.split('/', 1)[1] if '/' in n else n for n in names}
         for n in names:
             low = n.lower()
-            if any(low.endswith(s) for s in ('.epub', '.pdf', '.fb2', '.cbz', '.cbt', '.bak', 'credentials.enc', 'credentials.json', 'settings.json')):
+            if any(low.endswith(s) for s in ('.epub', '.pdf', '.fb2', '.fb2.bz2', '.fb2.xz', '.cbz', '.cbt', '.cb7', '.cbr', '.bak', 'credentials.enc', 'credentials.json', 'settings.json')):
                 raise ValueError(f'Forbidden file found in review ZIP: {n}')
             if '/.venv/' in low or '/build/' in low or '/dist/' in low or '/.dev_tmp/' in low or '/.epubcheck_reports/' in low:
                 raise ValueError(f'Forbidden directory found in review ZIP: {n}')

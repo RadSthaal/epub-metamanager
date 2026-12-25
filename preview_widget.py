@@ -687,3 +687,359 @@ def open_cleanup_preview_window(app, parent, preview_data: dict, title_suffix: s
     ttk.Button(bt, text='Close', command=d.destroy).pack(side='right')
     d.bind('<Escape>', lambda _e: d.destroy())
     return d
+
+
+def open_document_preview(app, book_or_path, parent=None):
+    """Open the reusable offline Document Preview dialog (EPUB, CBZ, CBT, CB7, CBR, FB2, PDF)."""
+    import document_preview as dprev
+    from PIL import Image
+    from gui import make_tk_photo
+
+    target_path = book_or_path.path if hasattr(book_or_path, 'path') else book_or_path
+    session = dprev.DEFAULT_PREVIEW_MANAGER.register(dprev.DocumentPreviewSession(target_path))
+    card = session.book_card()
+    title_name = card.title if card else session.path.name
+    d = app.create_dialog(
+        f'Document Preview — {title_name}', 1020, 680,
+        parent=(parent or app), modal=False, resizable=True,
+    )
+    pal = getattr(app, '_palette', None) or {
+        'bg': '#f5f6f8', 'fg': '#1a1a1a', 'entry_bg': '#ffffff', 'entry_fg': '#1a1a1a', 'muted': '#666666',
+    }
+    state = {'idx': 0, 'closed': False, 'cover_photo': None, 'page_photo': None, 'search_hits': [], 'hit_idx': -1}
+
+    # Book Card header
+    hdr = ttk.LabelFrame(d, text='Book Card')
+    hdr.pack(fill='x', padx=8, pady=(6, 4))
+    cov_lbl = ttk.Label(hdr, text='No cover', width=10, anchor='center')
+    cov_lbl.pack(side='left', padx=8, pady=4)
+    if card and card.cover_bytes:
+        try:
+            with Image.open(io.BytesIO(card.cover_bytes)) as raw_im:
+                raw_im.load()
+                im = raw_im.copy()
+            im.thumbnail((72, 100))
+            state['cover_photo'] = make_tk_photo(d, im)
+            cov_lbl.config(image=state['cover_photo'], text='')
+        except Exception:
+            pass
+    info_box = ttk.Frame(hdr)
+    info_box.pack(side='left', fill='x', expand=True, padx=4, pady=4)
+    if card:
+        auth = ', '.join(card.authors) if card.authors else '—'
+        ttk.Label(info_box, text=card.title, font=('TkDefaultFont', 11, 'bold')).pack(anchor='w')
+        ttk.Label(
+            info_box,
+            text=f'Author(s): {auth}   |   Format: {card.format_label}   |   Sections/Pages: {card.page_or_section_count}',
+        ).pack(anchor='w')
+        ttk.Label(info_box, text=f'Protection: {card.protection_summary}', style='Muted.TLabel').pack(anchor='w')
+    else:
+        ttk.Label(info_box, text=session.init_error or session.path.name).pack(anchor='w')
+
+    # Optional search bar placeholder slot (wired when content_search is available)
+    search_bar = ttk.Frame(d)
+    search_bar.pack(fill='x', padx=8, pady=(0, 4))
+    search_var = tk.StringVar()
+    case_var = tk.BooleanVar(value=False)
+    regex_var = tk.BooleanVar(value=False)
+    ttk.Label(search_bar, text='Find:').pack(side='left', padx=(0, 4))
+    search_entry = ttk.Entry(search_bar, textvariable=search_var, width=28)
+    search_entry.pack(side='left', padx=(0, 4))
+    ttk.Checkbutton(search_bar, text='Case', variable=case_var).pack(side='left', padx=2)
+    ttk.Checkbutton(search_bar, text='Regex', variable=regex_var).pack(side='left', padx=2)
+    search_status = ttk.Label(search_bar, text='', style='Muted.TLabel')
+    btn_search = ttk.Button(search_bar, text='Search')
+    btn_find_sel = ttk.Button(search_bar, text='Find Selected')
+    btn_prev_hit = ttk.Button(search_bar, text='◀ Prev Match')
+    btn_next_hit = ttk.Button(search_bar, text='Next Match ▶')
+    btn_search.pack(side='left', padx=2)
+    btn_find_sel.pack(side='left', padx=2)
+    btn_prev_hit.pack(side='left', padx=2)
+    btn_next_hit.pack(side='left', padx=2)
+    search_status.pack(side='left', padx=(8, 0))
+
+    # Main split pane: navigation list on left, rendered content on right
+    split = ttk.PanedWindow(d, orient='horizontal')
+    split.pack(fill='both', expand=True, padx=8, pady=4)
+
+    nav_frame = ttk.Frame(split, width=230)
+    nav_list = tk.Listbox(
+        nav_frame, exportselection=False,
+        bg=pal.get('entry_bg', '#ffffff'), fg=pal.get('entry_fg', '#1a1a1a'),
+        width=28,
+    )
+    nav_vs = ttk.Scrollbar(nav_frame, orient='vertical', command=nav_list.yview)
+    nav_list.config(yscrollcommand=nav_vs.set)
+    nav_list.pack(side='left', fill='both', expand=True)
+    nav_vs.pack(side='right', fill='y')
+    split.add(nav_frame, weight=1)
+
+    content_frame = ttk.Frame(split)
+    split.add(content_frame, weight=4)
+
+    text_pane = SafeXhtmlPane(content_frame, 'Preview', palette=pal, compact=False)
+    try:
+        text_pane.text.config(padx=14, pady=10, spacing2=3)
+        text_pane.text.tag_configure('active_hit_hl', background='#ff9800', foreground='#111111')
+    except Exception:
+        pass
+    image_lbl = ttk.Label(content_frame, anchor='center')
+    text_pane.pack(fill='both', expand=True)
+
+    for sec in session.sections:
+        nav_list.insert('end', f'{sec.index + 1}. {sec.title}')
+
+    tech_state = {'open': False}
+    tech_frame = ttk.LabelFrame(d, text='Technical Details (Internal Resource & Security Containment)')
+    status_lbl = ttk.Label(tech_frame, text=dprev.PREVIEW_LIMITATIONS_NOTE, style='Muted.TLabel', wraplength=960, justify='left')
+    status_lbl.pack(fill='x', padx=8, pady=4)
+
+    def _render_index(idx: int, highlight_query: str = '', focus_occ: int = 1):
+        if state['closed'] or session.is_closed:
+            return
+        if not session.sections:
+            text_pane.render_plain(session.init_error or 'No previewable content.')
+            return
+        idx = max(0, min(idx, len(session.sections) - 1))
+        state['idx'] = idx
+        nav_list.selection_clear(0, 'end')
+        nav_list.selection_set(idx)
+        nav_list.see(idx)
+
+        try:
+            res = session.render_section(idx)
+        except Exception as exc:
+            image_lbl.pack_forget()
+            text_pane.pack(fill='both', expand=True)
+            text_pane.render_plain(f'Preview error: {exc}')
+            return
+
+        if res.section.kind == 'comic_page':
+            text_pane.pack_forget()
+            image_lbl.pack(fill='both', expand=True)
+            pimg = res.images[0] if res.images else None
+            if pimg and pimg.data:
+                try:
+                    with Image.open(io.BytesIO(pimg.data)) as raw_im:
+                        raw_im.load()
+                        im = raw_im.copy()
+                    im.thumbnail((760, 560))
+                    state['page_photo'] = make_tk_photo(d, im)
+                    image_lbl.config(image=state['page_photo'], text='')
+                except Exception as exc:
+                    state['page_photo'] = None
+                    image_lbl.config(image='', text=f'Unable to decode image: {exc}')
+            else:
+                state['page_photo'] = None
+                image_lbl.config(image='', text=(pimg.blocked_reason if pimg else 'Image unavailable'))
+        else:
+            image_lbl.pack_forget()
+            text_pane.pack(fill='both', expand=True)
+            text_pane._photos.clear()
+            text_pane.text.config(state='normal')
+            text_pane.text.delete('1.0', 'end')
+            img_map = {im.src: im.data for im in res.images if im.data}
+            for kind, payload, tags in res.runs:
+                if kind in ('text', 'newline', 'hr'):
+                    text_pane.text.insert('end', payload, tags)
+                elif kind == 'image':
+                    src, alt = payload
+                    raw_b = img_map.get(src)
+                    if raw_b:
+                        try:
+                            with Image.open(io.BytesIO(raw_b)) as raw_im:
+                                raw_im.load()
+                                im = raw_im.copy()
+                            im.thumbnail((240, 240))
+                            ph = make_tk_photo(text_pane, im)
+                            text_pane._photos.append(ph)
+                            text_pane.text.image_create('end', image=ph)
+                            text_pane.text.insert('end', '\n', tags)
+                            continue
+                        except Exception:
+                            pass
+                    label = f'[Image: {alt or src}]' if (alt or src) else '[Image]'
+                    text_pane.text.insert('end', label + '\n', ('muted',))
+            if res.truncated:
+                text_pane.text.insert('end', '\n[Preview truncated at safe display limit]\n', ('muted',))
+            if highlight_query:
+                q_norm = ' '.join(highlight_query.split())
+                if q_norm:
+                    pos = '1.0'
+                    first_idx = None
+                    focus_idx = None
+                    occ = 0
+                    while True:
+                        found = text_pane.text.search(q_norm, pos, stopindex='end', nocase=(not case_var.get()))
+                        if not found:
+                            break
+                        occ += 1
+                        end_idx = f'{found}+{len(q_norm)}c'
+                        text_pane.text.tag_add('link_unwrap_hl', found, end_idx)
+                        if first_idx is None:
+                            first_idx = found
+                        if occ == focus_occ:
+                            focus_idx = found
+                        pos = end_idx
+                    if focus_idx or first_idx:
+                        target_idx = focus_idx or first_idx
+                        try:
+                            text_pane.text.tag_add('active_hit_hl', target_idx, f'{target_idx}+{len(q_norm)}c')
+                        except Exception:
+                            pass
+                        text_pane.text.see(target_idx)
+            text_pane.text.config(state='disabled')
+
+        hz = f'\nBlocked hazards: {", ".join(res.hazards_blocked)}' if res.hazards_blocked else ''
+        wn = f'\nWarning: {res.warnings[0]}' if res.warnings else ''
+        status_lbl.config(
+            text=f'Chapter {idx + 1}/{len(session.sections)}: {res.section.title}\n'
+                 f'Internal resource: {res.section.resource_path}{hz}{wn}\n'
+                 f'{dprev.PREVIEW_LIMITATIONS_NOTE}'
+        )
+
+    def _on_select(_ev=None):
+        sel = nav_list.curselection()
+        if sel:
+            _render_index(sel[0])
+
+    def _jump_hit(delta: int):
+        hits = state['search_hits']
+        if not hits:
+            return
+        state['hit_idx'] = (state['hit_idx'] + delta) % len(hits)
+        h = hits[state['hit_idx']]
+        sec_idx = 0
+        for s in session.sections:
+            if s.resource_path == h.entry:
+                sec_idx = s.index
+                break
+        _render_index(sec_idx, highlight_query=h.matched_text or search_var.get())
+        search_status.config(text=f'Match {state["hit_idx"] + 1} of {len(hits)}')
+
+    def _run_search():
+        q = search_var.get()
+        if not q.strip():
+            state['search_hits'] = []
+            state['hit_idx'] = -1
+            search_status.config(text='')
+            return
+        try:
+            import content_search as csearch
+            opts = csearch.SearchOptions(case_sensitive=case_var.get(), regex=regex_var.get())
+            rep = csearch.search_document(session.path, q, opts)
+            state['search_hits'] = list(rep.matches)
+            state['hit_idx'] = 0 if rep.matches else -1
+            if rep.error:
+                search_status.config(text=rep.error)
+            elif not rep.matches:
+                search_status.config(text='No matches')
+            else:
+                search_status.config(text=f'Match 1 of {len(rep.matches)}')
+                _jump_hit(0)
+        except Exception as exc:
+            search_status.config(text=f'Search error: {exc}')
+
+    def _selected_text() -> str:
+        try:
+            return text_pane.text.get('sel.first', 'sel.last').strip()
+        except tk.TclError:
+            return ''
+
+    def _find_selected():
+        sel_txt = _selected_text()
+        if sel_txt:
+            search_var.set(sel_txt)
+            _run_search()
+
+    def _current_entry_path() -> str:
+        idx = state['idx']
+        if 0 <= idx < len(session.sections):
+            return str(session.sections[idx].resource_path or '')
+        return ''
+
+    def _send_to_find_replace():
+        sel_txt = _selected_text()
+        import workspace_dialogs
+        workspace_dialogs.open_content_editor_dialog(
+            app, session.path, initial_query=sel_txt, initial_tab='find_replace', parent=d,
+        )
+
+    def _send_to_remove():
+        sel_txt = _selected_text()
+        import workspace_dialogs
+        workspace_dialogs.open_content_editor_dialog(
+            app, session.path, initial_query=sel_txt, initial_tab='remove',
+            initial_entry=_current_entry_path(), parent=d,
+        )
+
+    def _send_to_cleanup():
+        sel_txt = _selected_text()
+        import dialogs
+        dialogs.open_content_cleanup(app, initial_domain=sel_txt, initial_phrase=sel_txt)
+
+    is_epub_preview = session.path.name.lower().endswith('.epub')
+    ctx_menu = tk.Menu(text_pane.text, tearoff=0)
+    ctx_menu.add_command(label='Find Matching Occurrences in Document', command=_find_selected)
+    if is_epub_preview:
+        ctx_menu.add_separator()
+        ctx_menu.add_command(label='Find & Replace Selected…', command=_send_to_find_replace)
+        ctx_menu.add_command(label='Propose Removal…', command=_send_to_remove)
+        ctx_menu.add_command(label='Cleanup Rule…', command=_send_to_cleanup)
+    text_pane.text.bind(
+        '<Button-3>',
+        lambda ev: ctx_menu.tk_popup(ev.x_root, ev.y_root) if text_pane.text.tag_ranges('sel') else None,
+        add='+',
+    )
+
+    btn_search.config(command=_run_search)
+    btn_find_sel.config(command=_find_selected)
+    btn_prev_hit.config(command=lambda: _jump_hit(-1))
+    btn_next_hit.config(command=lambda: _jump_hit(1))
+    search_entry.bind('<Return>', lambda _e: _run_search())
+    nav_list.bind('<<ListboxSelect>>', _on_select)
+
+    bt = ttk.Frame(d)
+    bt.pack(fill='x', padx=8, pady=(2, 4))
+    ttk.Button(bt, text='◀ Previous', command=lambda: _render_index(state['idx'] - 1)).pack(side='left', padx=2)
+    ttk.Button(bt, text='Next ▶', command=lambda: _render_index(state['idx'] + 1)).pack(side='left', padx=2)
+    if is_epub_preview:
+        ttk.Separator(bt, orient='vertical').pack(side='left', fill='y', padx=8)
+        ttk.Button(bt, text='Find & Replace Selected…', command=_send_to_find_replace).pack(side='left', padx=2)
+        ttk.Button(bt, text='Propose Removal…', command=_send_to_remove).pack(side='left', padx=2)
+        ttk.Button(bt, text='Cleanup Rule…', command=_send_to_cleanup).pack(side='left', padx=2)
+    btn_tech = ttk.Button(bt, text='Technical Details')
+
+    def _toggle_tech():
+        if tech_state['open']:
+            tech_frame.pack_forget()
+            tech_state['open'] = False
+            btn_tech.config(text='Technical Details')
+        else:
+            tech_frame.pack(fill='x', padx=8, pady=(0, 6))
+            tech_state['open'] = True
+            btn_tech.config(text='Hide Technical Details')
+
+    btn_tech.config(command=_toggle_tech)
+    ttk.Button(bt, text='Close', command=d.destroy).pack(side='right', padx=2)
+    btn_tech.pack(side='right', padx=2)
+
+    def _cleanup(_ev=None):
+        if state['closed']:
+            return
+        state['closed'] = True
+        dprev.DEFAULT_PREVIEW_MANAGER.unregister(session)
+        session.close()
+        state['cover_photo'] = None
+        state['page_photo'] = None
+
+    d.bind('<Destroy>', lambda ev: _cleanup(ev) if ev.widget is d else None, add='+')
+    d.bind('<Escape>', lambda _e: d.destroy())
+    d.bind('<Left>', lambda _e: _render_index(state['idx'] - 1) if d.focus_get() is not search_entry else None)
+    d.bind('<Right>', lambda _e: _render_index(state['idx'] + 1) if d.focus_get() is not search_entry else None)
+
+    if session.sections:
+        _render_index(0)
+    else:
+        text_pane.render_plain(session.init_error or 'No previewable content.')
+    return d

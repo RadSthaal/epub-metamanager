@@ -9,6 +9,8 @@ incomplete, cancelled, unavailable, or unsupported checks as passed.
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import threading
@@ -19,11 +21,12 @@ from typing import Any, Callable
 
 import document_audit
 
-SUPPORTED_NATIVE_FORMATS = tuple(document_audit.FORMATS)  # epub, fb2.zip, fb2.gz, fb2, fbz, cbz, cbt
-FUTURE_UNSUPPORTED_EXTENSIONS = (".cbr", ".cb7", ".mobi", ".azw3")
+SUPPORTED_NATIVE_FORMATS = tuple(document_audit.FORMATS)  # epub, fb2.*, fbz, cbz, cbt, cb7, cbr
+FUTURE_UNSUPPORTED_EXTENSIONS = (".mobi", ".azw3")
 NATIVE_LIMITATIONS_NOTE = (
-    "Native Document Audit checks EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT read-only. "
-    "PDF native validation is not supported, and CBR/CB7/MOBI/AZW3 are unsupported formats. "
+    "Native Document Audit checks EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ/FB2.BZ2/FB2.XZ, CBZ, and CBT read-only, "
+    "plus CB7 and CBR when the optional libarchive/bsdtar backend is available. "
+    "PDF native validation is not supported, and MOBI/AZW3 are unsupported formats. "
     "Native validation does not claim complete W3C EPUBCheck or full XSD schema equivalence."
 )
 
@@ -43,7 +46,12 @@ def _path_and_label(item) -> tuple[Path, str, str]:
         p = Path(item)
         name = p.name
     low = name.lower()
-    for compound, label in ((".fb2.zip", "FB2.ZIP"), (".fb2.gz", "FB2.GZ")):
+    for compound, label in (
+        (".fb2.zip", "FB2.ZIP"),
+        (".fb2.gz", "FB2.GZ"),
+        (".fb2.bz2", "FB2.BZ2"),
+        (".fb2.xz", "FB2.XZ"),
+    ):
         if low.endswith(compound):
             return p, name, label
     ext = p.suffix.lower()
@@ -75,7 +83,7 @@ def available_engines_for_format(fmt_label: str, epubcheck_configured: bool = Fa
     """Return available validation engine IDs for a detected format label."""
     up = (fmt_label or "").upper()
     engines = []
-    if up in ("EPUB", "EPUB2", "EPUB3", "FB2", "FB2.ZIP", "FBZ", "FB2.GZ", "CBZ", "CBT"):
+    if up in ("EPUB", "EPUB2", "EPUB3", "FB2", "FB2.ZIP", "FBZ", "FB2.GZ", "FB2.BZ2", "FB2.XZ", "CBZ", "CBT", "CB7", "CBR"):
         engines.append("native")
     if up in ("EPUB", "EPUB2", "EPUB3") and epubcheck_configured:
         engines.append("epubcheck")
@@ -120,6 +128,7 @@ class DocumentValidationOutcome:
     limitations: tuple[str, ...]
     diagnostics: tuple[ValidationDiagnostic, ...]
     summary: str
+    protection: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -193,6 +202,11 @@ class ValidationBatchReport:
                 f"[{o.status.upper()}] {o.document_name} ({o.format_label}) — "
                 f"{o.validator} {o.validator_version} ({o.elapsed_ms:.1f} ms): {o.summary}"
             )
+            if o.protection:
+                lines.append(
+                    f"  Protection: {o.protection.get('summary', '')} "
+                    f"[{o.protection.get('status', 'inconclusive')}/{o.protection.get('confidence', 'inconclusive')}]"
+                )
             for d in o.diagnostics:
                 loc = d.resource or "(archive)"
                 if d.line:
@@ -203,6 +217,14 @@ class ValidationBatchReport:
                 if d.suggestion:
                     lines.append(f"    Suggestion: {d.suggestion}")
         return "\n".join(lines)
+
+
+def _protection_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        import document_protection
+        return document_protection.analyze_protection(path).to_dict()
+    except Exception:
+        return None
 
 
 def _run_native_one(
@@ -259,6 +281,7 @@ def _run_native_one(
             limitations=(reason,),
             diagnostics=(),
             summary=reason,
+            protection=_protection_dict(path),
         )
 
     try:
@@ -307,6 +330,7 @@ def _run_native_one(
                 ),
             ),
             summary=f"Internal validator error: {exc}",
+            protection=_protection_dict(path),
         )
 
     diags = tuple(
@@ -338,15 +362,19 @@ def _run_native_one(
         status = "cancelled"
         summary = "Validation cancelled."
     elif not res.complete:
+        has_unavailable = any(d.id.endswith(".backend_unavailable") for d in diags)
         has_limit = res.report.truncated or any(
             ".limit." in d.id or d.id.startswith("native.limit.") for d in diags
         )
-        status = "resource_limit" if has_limit else "incomplete"
-        summary = (
-            f"Stopped at resource limit ({len(diags)} finding(s))."
-            if has_limit
-            else f"Validation incomplete ({len(diags)} finding(s))."
-        )
+        if has_unavailable:
+            status = "unavailable"
+            summary = next((d.message for d in diags if d.id.endswith(".backend_unavailable")), "Optional backend unavailable.")
+        elif has_limit:
+            status = "resource_limit"
+            summary = f"Stopped at resource limit ({len(diags)} finding(s))."
+        else:
+            status = "incomplete"
+            summary = f"Validation incomplete ({len(diags)} finding(s))."
     elif diags:
         status = "completed_with_findings"
         summary = f"Completed with {n_err} error(s), {n_warn} warning(s), {n_adv} advisory(s)."
@@ -371,6 +399,7 @@ def _run_native_one(
         limitations=tuple(res.limitations),
         diagnostics=diags,
         summary=summary,
+        protection=_protection_dict(path),
     )
 
 
@@ -424,6 +453,7 @@ def _run_epubcheck_one(
             limitations=(msg,),
             diagnostics=(),
             summary=msg,
+            protection=_protection_dict(path),
         )
 
     jar = str(epubcheck_jar or "").strip()
@@ -446,6 +476,7 @@ def _run_epubcheck_one(
             limitations=(msg,),
             diagnostics=(),
             summary=msg,
+            protection=_protection_dict(path),
         )
 
     if epubcheck_runner is None:
@@ -513,6 +544,7 @@ def _run_epubcheck_one(
                 ),
             ),
             summary=err_msg,
+            protection=_protection_dict(path),
         )
 
     def _parse_int(val):
@@ -596,6 +628,7 @@ def _run_epubcheck_one(
         limitations=("Official W3C EPUBCheck external CLI validation.",),
         diagnostics=diags_t,
         summary=summary,
+        protection=_protection_dict(path),
     )
 
 
@@ -721,3 +754,295 @@ def validate_documents(
     )
     elapsed = round((time.perf_counter() - t0) * 1000, 3)
     return ValidationBatchReport(engine, tuple(flat), was_cancelled, elapsed)
+
+
+def group_validation_diagnostics(
+    diagnostics: list[ValidationDiagnostic] | tuple[ValidationDiagnostic, ...],
+) -> list[dict[str, Any]]:
+    """Group repeated diagnostics without altering any original diagnostic or count."""
+    groups: dict[tuple[str, str, str, str, str, str, str], dict[str, Any]] = {}
+    for d in diagnostics:
+        key = (d.document_name, d.engine, d.validator, d.severity, d.kind, d.id, d.message)
+        loc = d.resource + (f":{d.line}" if d.line else "")
+        grp = groups.get(key)
+        if grp is None:
+            grp = {
+                "document_name": d.document_name,
+                "format_label": d.format_label,
+                "engine": d.engine,
+                "validator": d.validator,
+                "validator_version": d.validator_version,
+                "severity": d.severity,
+                "kind": d.kind,
+                "id": d.id,
+                "message": d.message,
+                "specification": d.specification,
+                "suggestion": d.suggestion,
+                "count": 0,
+                "resources": [],
+                "seen_resources": set(),
+                "items": [],
+            }
+            groups[key] = grp
+        grp["count"] += 1
+        grp["items"].append(d)
+        if loc and loc not in grp["seen_resources"]:
+            grp["seen_resources"].add(loc)
+            grp["resources"].append(loc)
+    out: list[dict[str, Any]] = []
+    for grp in groups.values():
+        grp.pop("seen_resources", None)
+        out.append(grp)
+    return out
+
+
+def summarize_validation_report(
+    report: ValidationBatchReport,
+    *,
+    safe_repair_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Build a concise, plain-language summary without altering diagnostic totals."""
+    t = report.totals()
+    engines_used = sorted({o.engine for o in report.outcomes})
+    native_only = engines_used == ["native"]
+
+    # Aggregate top repeated finding categories across all outcomes
+    cat_counts: dict[tuple[str, str, str], int] = {}
+    for d in report.all_diagnostics():
+        k = (d.id, d.severity, d.message)
+        cat_counts[k] = cat_counts.get(k, 0) + 1
+    top_findings = [
+        {"id": k[0], "severity": k[1], "message": k[2], "count": cnt}
+        for k, cnt in sorted(cat_counts.items(), key=lambda kv: (-kv[1], kv[0][0]))[:5]
+    ]
+
+    repair_total = sum(safe_repair_counts.values()) if safe_repair_counts else 0
+    status_parts = []
+    for key, label in (
+        ("completed", "completed"),
+        ("completed_with_findings", "with findings"),
+        ("incomplete", "incomplete"),
+        ("resource_limit", "resource limit"),
+        ("cancelled", "cancelled"),
+        ("unsupported", "unsupported"),
+        ("unavailable", "unavailable"),
+        ("validator_error", "validator error"),
+    ):
+        if t.get(key, 0):
+            status_parts.append(f"{t[key]} {label}")
+    status_line = ", ".join(status_parts) if status_parts else "0 outcomes"
+
+    lines = [
+        f"Summary: {t['errors']} error(s), {t['warnings']} warning(s), {t['advisories']} advisory(s) "
+        f"| Status: {status_line} ({report.elapsed_ms:.0f} ms)"
+        + (" [CANCELLED]" if report.cancelled else ""),
+    ]
+    if safe_repair_counts is not None:
+        if repair_total > 0:
+            lines.append(
+                f"Safe EPUB repairs available: {repair_total} proposal(s) across "
+                f"{sum(1 for v in safe_repair_counts.values() if v > 0)} document(s). Click Repair EPUB… to review."
+            )
+        else:
+            lines.append("Safe EPUB repairs available: 0 proposal(s) (non-repairable warnings/advisories are left untouched).")
+    if top_findings:
+        top_txt = "; ".join(f"{f['id']} ({f['count']}×)" for f in top_findings[:4])
+        lines.append(f"Most common findings: {top_txt}")
+    if native_only:
+        lines.append("Note: Native Document Audit only — does not claim full W3C EPUBCheck specification compliance.")
+
+    return {
+        "totals": t,
+        "native_only": native_only,
+        "safe_repair_total": repair_total,
+        "top_findings": top_findings,
+        "text": "\n".join(lines),
+    }
+
+
+@dataclass(frozen=True)
+class ValidationPolicy:
+    """Shared pre-publication validation policy across mutations and restorations."""
+    validate_native: bool = True
+    require_epubcheck: bool = False
+    epubcheck_jar: str = ""
+    java_path: str = "java"
+
+    @property
+    def run_epubcheck(self) -> bool:
+        return bool(self.require_epubcheck or self.epubcheck_jar)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.validate_native or self.run_epubcheck)
+
+    @property
+    def engine(self) -> str:
+        if self.validate_native and self.run_epubcheck:
+            return "both"
+        return "epubcheck" if self.run_epubcheck else "native"
+
+
+def resolve_validation_policy(
+    *,
+    validate_native: bool = True,
+    require_epubcheck: bool = False,
+    epubcheck_jar: str = "",
+    java_path: str = "java",
+    settings: dict[str, Any] | None = None,
+    explicit_jar_key: bool = True,
+) -> ValidationPolicy:
+    """Resolve validation policy without ever silently downgrading required EPUBCheck."""
+    req_ec = bool(require_epubcheck)
+    jar_str = str(epubcheck_jar or "").strip()
+    if req_ec and not jar_str and not explicit_jar_key and settings:
+        jar_str = str(settings.get("epubcheck_jar") or "").strip()
+    java_str = str(java_path or "").strip()
+    if not java_str and settings:
+        java_str = str(settings.get("java_path") or "").strip()
+    java_str = java_str or "java"
+    return ValidationPolicy(
+        validate_native=bool(validate_native),
+        require_epubcheck=req_ec,
+        epubcheck_jar=jar_str,
+        java_path=java_str,
+    )
+
+
+def validate_gate_outcomes(
+    outcomes,
+    policy: ValidationPolicy,
+    *,
+    stage: str,
+    cancel_exc_factory: Callable[[str], Exception] | None = None,
+):
+    """Validate exact engine coverage, completion, and cancellation; return error-count Counter."""
+    from collections import Counter
+    import persistence as tx
+
+    # Preserve cancellation classification even when outcome list is partial.
+    for o in outcomes:
+        if o.cancelled:
+            msg = f"{stage} validation cancelled ({o.engine})."
+            if cancel_exc_factory is not None:
+                raise cancel_exc_factory(msg)
+            raise tx.IntegrityError(msg)
+    expected = ("native", "epubcheck") if policy.engine == "both" else (policy.engine,)
+    if Counter(o.engine for o in outcomes) != Counter(expected):
+        raise tx.IntegrityError(f"{stage} validation engine coverage mismatch.")
+    errors: Counter[tuple[str, str, str, str]] = Counter()
+    for o in outcomes:
+        if not o.complete or o.status not in ("completed", "completed_with_findings"):
+            raise tx.IntegrityError(
+                f"{stage} validation did not complete ({o.engine}: {o.status} - {o.summary})."
+            )
+        for d in o.diagnostics:
+            if d.severity in ("fatal", "error"):
+                errors[(o.engine, d.id, d.resource, d.message)] += 1
+    return errors
+
+
+@dataclass(frozen=True)
+class ValidatedCandidate:
+    """Immutable SHA-256-bound evidence tying a completed validation run to one policy."""
+    candidate_sha256: str
+    policy: ValidationPolicy
+    error_counts: tuple[tuple[tuple[str, str, str, str], int], ...] = ()
+
+    def error_counter(self):
+        from collections import Counter
+        return Counter(dict(self.error_counts))
+
+
+def validate_candidate_with_evidence(
+    path: Path | str,
+    policy: ValidationPolicy,
+    *,
+    stage: str,
+    limits: document_audit.Limits | None = None,
+    cancel_event: threading.Event | None = None,
+    cancel_exc_factory: Callable[[str], Exception] | None = None,
+) -> ValidatedCandidate:
+    """Validate path under policy and return evidence bound to its exact SHA-256 digest."""
+    import persistence as tx
+
+    p = Path(path).resolve()
+    snap = tx.Snapshot.read(p)
+    errs = run_required_validation_gate(
+        p, policy, stage=stage, limits=limits,
+        cancel_event=cancel_event, cancel_exc_factory=cancel_exc_factory,
+    )
+    snap.verify()
+    return ValidatedCandidate(
+        candidate_sha256=snap.digest.hex(),
+        policy=policy,
+        error_counts=tuple(sorted(errs.items())),
+    )
+
+
+def verify_validated_candidate(
+    evidence: ValidatedCandidate | None,
+    candidate_snapshot: Any,
+    required_policy: ValidationPolicy,
+) -> None:
+    """Fail closed unless evidence matches both the exact staged bytes and required policy."""
+    import persistence as tx
+
+    if evidence is None:
+        raise tx.IntegrityError('Missing required final-candidate validation evidence.')
+    if evidence.policy != required_policy:
+        raise tx.IntegrityError('Validation evidence does not match the required validation policy.')
+    if evidence.candidate_sha256 != candidate_snapshot.digest.hex():
+        raise tx.IntegrityError('Candidate bytes changed after mandatory validation.')
+
+
+# Scoped observations of completed gates; an operation result alone is not validation evidence.
+_gate_observations: ContextVar = ContextVar("gate_observations", default=None)
+
+
+@contextmanager
+def observe_validation_gates():
+    observations = []
+    token = _gate_observations.set(observations)
+    try:
+        yield observations
+    finally:
+        _gate_observations.reset(token)
+
+
+def run_required_validation_gate(
+    path: Path | str,
+    policy: ValidationPolicy,
+    *,
+    stage: str,
+    limits: document_audit.Limits | None = None,
+    cancel_event: threading.Event | None = None,
+    cancel_exc_factory: Callable[[str], Exception] | None = None,
+):
+    """Run baseline or candidate validation under policy; raise IntegrityError on any failure."""
+    from collections import Counter
+    import persistence as tx
+
+    if policy.require_epubcheck and not policy.epubcheck_jar:
+        raise tx.IntegrityError(
+            f"{stage} validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.)."
+        )
+    if not policy.enabled:
+        return Counter()
+    observations = _gate_observations.get()
+    snap = tx.Snapshot.read(path) if observations is not None else None
+    outcomes = validate_single_document(
+        path,
+        engine=policy.engine,
+        epubcheck_jar=policy.epubcheck_jar,
+        java_path=policy.java_path,
+        limits=limits,
+        cancel_event=cancel_event,
+    )
+    counts = validate_gate_outcomes(outcomes, policy, stage=stage, cancel_exc_factory=cancel_exc_factory)
+    if snap is not None:
+        snap.verify()
+        observations.append((stage, ValidatedCandidate(
+            snap.digest.hex(), policy, tuple(sorted(counts.items())),
+        ), limits))
+    return counts

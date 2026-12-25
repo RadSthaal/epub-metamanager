@@ -19,13 +19,20 @@ if sys.platform == 'win32':
     from win_version_info import generate_win_version_file
     win_ver_file = generate_win_version_file(ROOT / 'build' / 'win_version_info.txt')
 
-datas = [
-    (str(ROOT / 'assets'), 'assets'),
-]
+_runtime_assets = [ROOT / 'assets' / 'app_icon.png']
+if sys.platform == 'win32':
+    _runtime_assets.append(ROOT / 'assets' / 'app_icon.ico')
+datas = []
+for _asset in _runtime_assets:
+    if not _asset.is_file() or not _asset.read_bytes().strip():
+        raise FileNotFoundError(f'Required runtime asset missing or empty: {_asset}')
+    datas.append((str(_asset), 'assets'))
 _REQUIRED_LICENSES = (
     'MIT-EPUB-MetaManager.txt',
     'BSD-2-Clause-FictionBook.txt',
     'MIT-Anansi-ComicInfo.txt',
+    'LICENSE-tinycss2.txt',
+    'LICENSE-webencodings.txt',
 )
 _lic_dir = ROOT / 'LICENSES'
 if not _lic_dir.is_dir():
@@ -46,8 +53,40 @@ hiddenimports = [
     'app_logging',
     'documents',
     'content_cleanup',
+    'content_search',
+    'content_editor',
+    'epub_repair',
+    'image_optimizer',
+    'epub_modernizer',
+    'batch_profiles',
+    'batch_profile_dialog',
+    'workspace_dialogs',
     'preview_widget',
     'native_validation',
+    'archive_service',
+    'archive_service.policy',
+    'archive_service.model',
+    'archive_service.backends',
+    'archive_service._la_worker',
+    'archive_service.converter',
+    'archive_service.session',
+    'document_protection',
+    'operations',
+    'document_preview',
+    'appearance_service',
+    'appearance_dialog',
+    'epub_appearance',
+    'epub_appearance._archive',
+    'epub_appearance.accessibility',
+    'epub_appearance.config',
+    'epub_appearance.engine',
+    'epub_appearance.inspect',
+    'epub_appearance.report',
+    'epub_appearance.source',
+    'epub_appearance.styles',
+    'epub_appearance.typography',
+    'tinycss2',
+    'webencodings',
     'normalization',
     'metadata_normalizer',
     'metadata_normalizer.collection',

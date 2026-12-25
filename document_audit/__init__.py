@@ -13,7 +13,7 @@ from . import comics, fiction
 
 VERSION = "0.4.1"
 DEFAULT = Limits()
-FORMATS = ("epub", "fb2.zip", "fb2.gz", "fb2", "fbz", "cbz", "cbt")
+FORMATS = ("epub", "fb2.zip", "fb2.gz", "fb2.bz2", "fb2.xz", "fb2", "fbz", "cbz", "cbt", "cb7", "cbr")
 __all__ = ["FORMATS", "VERSION", "Limits", "Result", "validate"]
 
 
@@ -118,7 +118,7 @@ def validate(path, fmt=None, *, limits=DEFAULT, progress=None, cancel=None):
         family = "epub"
         gaps = ("partial EPUB rules", "no full schema or rendering")
     else:
-        module = comics if fmt in ("cbz", "cbt") else fiction
+        module = comics if fmt in ("cbz", "cbt", "cb7", "cbr") else fiction
         family = module.FAMILY
         gaps = module.GAPS
         run = DocumentRun(family, module.REFERENCE, limits, progress, cancel)
@@ -128,12 +128,15 @@ def validate(path, fmt=None, *, limits=DEFAULT, progress=None, cancel=None):
             try:
                 if not stat.S_ISREG(path.stat().st_mode):
                     run.stop("engine.io", "Expected a regular file.")
-                with path.open("rb") as stream:
-                    size = stream.seek(0, 2)
-                    if size > limits.archive:
-                        run.stop("limit.archive", "File too large.")
-                    stream.seek(0)
-                    module.inspect(run, stream, fmt, size)
+                if fmt in ("cb7", "cbr"):
+                    module.inspect_path(run, path, fmt)
+                else:
+                    with path.open("rb") as stream:
+                        size = stream.seek(0, 2)
+                        if size > limits.archive:
+                            run.stop("limit.archive", "File too large.")
+                        stream.seek(0)
+                        module.inspect(run, stream, fmt, size)
                 run.tick("done", report.members_read, report.members_read)
             except OSError as exc:
                 run.stop("engine.io", str(exc))

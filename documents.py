@@ -1,16 +1,18 @@
-"""Multi-format document adapter layer (EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, and CBT).
+"""Multi-format document adapter layer (EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, FB2.BZ2, FB2.XZ, CBZ, CBT, CB7, and CBR).
 
 - EPUB 2/3 via epub_metadata.Book
 - PDF via pypdf (Document Info + XMP synchronization)
-- FB2, FB2.ZIP, FBZ & FB2.GZ via secure lxml XML + stdlib zipfile/gzip containers
-- CBZ & CBT via ComicInfo.xml + stdlib zipfile/tarfile containers (preserving all comic pages byte-for-byte)
+- FB2, FB2.ZIP, FBZ, FB2.GZ, FB2.BZ2 & FB2.XZ via secure lxml XML + stdlib containers
+- CBZ & CBT via ComicInfo.xml + shared archive_service (preserving all comic pages byte-for-byte)
+- CB7 & CBR read-only via optional isolated libarchive/bsdtar backend (convertible losslessly to CBZ/CBT)
 """
-import base64, copy, datetime, gzip, importlib.util, io, os, re, shutil, tarfile, tempfile, unicodedata, zipfile
+import base64, bz2, copy, datetime, gzip, importlib.util, io, lzma, os, re, shutil, tarfile, tempfile, unicodedata, zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from lxml import etree
 
+import archive_service
 import mutations
 
 from epub_metadata import (
@@ -19,7 +21,10 @@ from epub_metadata import (
     _read_bounded, empty_fields, is_safe_archive_path, validate_epub,
 )
 
-SUPPORTED_EXTENSIONS = ('.epub', '.pdf', '.fb2', '.fb2.zip', '.fbz', '.fb2.gz', '.cbz', '.cbt')
+SUPPORTED_EXTENSIONS = (
+    '.epub', '.pdf', '.fb2', '.fb2.zip', '.fbz', '.fb2.gz', '.fb2.bz2', '.fb2.xz',
+    '.cbz', '.cbt', '.cb7', '.cbr',
+)
 MAX_PDF_BYTES = 250 * 1024 * 1024
 MAX_FB2_BYTES = 100 * 1024 * 1024
 _CBZ_IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
@@ -45,6 +50,9 @@ class FormatCapabilities:
     supports_cover_replace: bool = False
     supports_content_cleanup: bool = False
     supports_unknown_strip: bool = False
+    is_read_only: bool = False
+    convertible_formats: tuple = ()
+    requires_optional_backend: bool = False
     limitations: tuple = ()
 
 
@@ -87,7 +95,7 @@ FB2_WRITABLE = frozenset({
 FB2_CAPS = FormatCapabilities(
     format_id='fb2',
     label='FB2',
-    extensions=('.fb2', '.fb2.zip', '.fbz', '.fb2.gz'),
+    extensions=('.fb2', '.fb2.zip', '.fbz', '.fb2.gz', '.fb2.bz2', '.fb2.xz'),
     readable_fields=FB2_WRITABLE,
     writable_fields=FB2_WRITABLE,
     supports_cover=True,
@@ -95,7 +103,7 @@ FB2_CAPS = FormatCapabilities(
     supports_content_cleanup=False,
     supports_unknown_strip=False,
     limitations=(
-        'Supports FictionBook 2.0 metadata and embedded cover binary replacement (.fb2, .fb2.zip, .fbz, .fb2.gz).',
+        'Supports FictionBook 2.0 metadata and embedded cover binary replacement (.fb2, .fb2.zip, .fbz, .fb2.gz, .fb2.bz2, .fb2.xz).',
         'Unrelated XML elements, namespaces, embedded binaries, and ZIP archive entries are preserved.',
         'Ambiguous ZIP archives containing multiple .fb2 files are refused.',
     ),
@@ -115,6 +123,7 @@ CBZ_CAPS = FormatCapabilities(
     supports_cover_replace=False,
     supports_content_cleanup=False,
     supports_unknown_strip=False,
+    convertible_formats=('cbt', 'cbz'),
     limitations=(
         'Uses ComicInfo.xml for metadata (Format field maps to ComicInfo Volume; Series Index maps to Issue Number).',
         'Cover preview displays the first comic page; cover replacement is disabled to preserve original comic pages.',
@@ -132,6 +141,7 @@ CBT_CAPS = FormatCapabilities(
     supports_cover_replace=False,
     supports_content_cleanup=False,
     supports_unknown_strip=False,
+    convertible_formats=('cbz', 'cbt'),
     limitations=(
         'TAR-based comic archive using ComicInfo.xml (Format maps to Volume; Series Index maps to Issue Number).',
         'Cover preview displays the first comic page; cover replacement is disabled to preserve original comic pages.',
@@ -139,66 +149,59 @@ CBT_CAPS = FormatCapabilities(
     ),
 )
 
+CB7_CAPS = FormatCapabilities(
+    format_id='cb7',
+    label='CB7',
+    extensions=('.cb7',),
+    readable_fields=CBZ_WRITABLE,
+    writable_fields=frozenset(),
+    supports_cover=True,
+    supports_cover_replace=False,
+    supports_content_cleanup=False,
+    supports_unknown_strip=False,
+    is_read_only=True,
+    convertible_formats=('cbz', 'cbt'),
+    requires_optional_backend=True,
+    limitations=(
+        'CB7 (7-Zip) is read-only via optional libarchive/bsdtar backend.',
+        'Convert losslessly to CBZ or CBT (Tools -> Convert Archive or File -> Save As) to edit ComicInfo.xml.',
+        'Direct CB7 writing is not supported.',
+    ),
+)
+
+CBR_CAPS = FormatCapabilities(
+    format_id='cbr',
+    label='CBR',
+    extensions=('.cbr',),
+    readable_fields=CBZ_WRITABLE,
+    writable_fields=frozenset(),
+    supports_cover=True,
+    supports_cover_replace=False,
+    supports_content_cleanup=False,
+    supports_unknown_strip=False,
+    is_read_only=True,
+    convertible_formats=('cbz', 'cbt'),
+    requires_optional_backend=True,
+    limitations=(
+        'CBR (RAR4/RAR5) is read-only via optional libarchive/bsdtar backend.',
+        'RAR creation is not supported; convert losslessly to CBZ or CBT to edit ComicInfo.xml.',
+        'Encrypted and multi-volume RAR archives are refused.',
+    ),
+)
+
 
 def document_extension(path):
-    """Return normalized extension including compound '.fb2.zip' and '.fb2.gz'."""
+    """Return normalized extension including compound '.fb2.zip', '.fb2.gz', '.fb2.bz2', and '.fb2.xz'."""
     name = Path(path).name.lower()
-    if name.endswith('.fb2.zip'):
-        return '.fb2.zip'
-    if name.endswith('.fb2.gz'):
-        return '.fb2.gz'
+    for compound in ('.fb2.zip', '.fb2.gz', '.fb2.bz2', '.fb2.xz'):
+        if name.endswith(compound):
+            return compound
     return Path(path).suffix.lower()
 
 
 def _detect_magic(path):
     """Inspect leading file signature bytes rather than trusting filename extensions alone."""
-    try:
-        with open(path, 'rb') as f:
-            head = f.read(512)
-    except OSError:
-        return 'unknown'
-    if head.startswith((b'PK\x03\x04', b'PK\x05\x06')):
-        return 'zip'
-    if head.startswith(b'\x1f\x8b'):
-        return 'gzip'
-    if head.startswith(b'BZh'):
-        return 'bzip2'
-    if head.startswith(b'\xfd7zXZ\x00'):
-        return 'xz'
-    if head.startswith(b'%PDF-'):
-        return 'pdf'
-    if len(head) >= 265 and head[257:262] == b'ustar':
-        return 'tar'
-    if len(head) == 512 and any(head):
-        # Classic V7 TAR without ustar magic: verify standard header checksum
-        try:
-            chk_raw = head[148:156].rstrip(b'\x00 ').decode('ascii')
-            if chk_raw:
-                expected = int(chk_raw, 8)
-                unsigned = sum(head[:148]) + 8 * 32 + sum(head[156:])
-                if expected == unsigned:
-                    return 'tar'
-        except (ValueError, UnicodeDecodeError):
-            pass
-    # Detect UTF-16 LE / BE XML (with or without BOM) and UTF-8 XML
-    if head.startswith(b'\xff\xfe'):
-        try:
-            if head[2:].decode('utf-16-le', errors='ignore').lstrip().startswith('<'):
-                return 'xml'
-        except Exception:
-            pass
-    if head.startswith(b'\xfe\xff'):
-        try:
-            if head[2:].decode('utf-16-be', errors='ignore').lstrip().startswith('<'):
-                return 'xml'
-        except Exception:
-            pass
-    stripped = head.lstrip()
-    if stripped.startswith(b'\xef\xbb\xbf'):
-        stripped = stripped[3:].lstrip()
-    if stripped.startswith(b'<'):
-        return 'xml'
-    return 'unknown'
+    return archive_service.detect_container_signature(path)
 
 
 def _read_gzip_bounded(path, max_bytes=MAX_FB2_BYTES):
@@ -305,6 +308,15 @@ def _read_tar_member_bounded(tf, member, max_bytes):
                 raise EpubError(f'TAR entry exceeds safe size limit ({max_bytes // (1024 * 1024)} MB): {member.name}')
             chunks.append(buf)
     return b''.join(chunks)
+
+def get_document_protection(doc_or_path):
+    """Return a read-only ProtectionReport for a document adapter or filesystem path."""
+    try:
+        import document_protection
+        return document_protection.analyze_protection(doc_or_path)
+    except Exception:
+        return None
+
 
 # Attach format metadata onto existing EPUB Book class without rewriting it
 Book.format_id = 'epub'
@@ -729,6 +741,7 @@ class PdfBook:
         self.unknown = [(f'{k}: {str(v)[:60]}', False) for k, v in meta.items() if k not in known_pdf and v]
         self.fields = fields
         self.orig = copy.deepcopy(fields)
+        self.protection = get_document_protection(self.path)
 
     @property
     def dirty(self):
@@ -1373,7 +1386,7 @@ def _fb2_detect_encoding(raw_bytes):
 
 
 def _fb2_container_read(path, container_kind):
-    """Read raw FictionBook XML bytes from an XML, ZIP (.fb2.zip/.fbz), or GZIP (.fb2.gz) container."""
+    """Read raw FictionBook XML bytes from XML, ZIP (.fb2.zip/.fbz), GZIP (.fb2.gz), BZIP2 (.fb2.bz2), or XZ (.fb2.xz)."""
     p = Path(path)
     if container_kind == 'zip':
         try:
@@ -1388,8 +1401,8 @@ def _fb2_container_read(path, container_kind):
             raise
         except (zipfile.BadZipFile, OSError) as e:
             raise EpubError(f'Invalid FB2 ZIP archive: {e}') from e
-    if container_kind == 'gzip':
-        return _read_gzip_bounded(p, MAX_FB2_BYTES), None
+    if container_kind in ('gzip', 'bzip2', 'xz'):
+        return archive_service.read_compressed_stream_bounded(p, container_kind, MAX_FB2_BYTES), None
     if container_kind == 'xml':
         if p.stat().st_size > MAX_FB2_BYTES:
             raise EpubError(f'FB2 file exceeds safe size limit ({MAX_FB2_BYTES // (1024 * 1024)} MB)')
@@ -1398,7 +1411,7 @@ def _fb2_container_read(path, container_kind):
 
 
 def _fb2_container_write(src_path, dst_tmp, new_xml, container_kind, fb2_entry=None):
-    """Write updated FictionBook XML bytes into an XML, ZIP, or GZIP container preserving unrelated entries & comments."""
+    """Write updated FictionBook XML bytes into XML, ZIP, GZIP, BZIP2, or XZ preserving unrelated entries & comments."""
     if container_kind == 'zip':
         with zipfile.ZipFile(src_path, 'r') as zin, zipfile.ZipFile(dst_tmp, 'w') as zout:
             if zin.comment:
@@ -1416,12 +1429,18 @@ def _fb2_container_write(src_path, dst_tmp, new_xml, container_kind, fb2_entry=N
         with open(dst_tmp, 'wb') as raw_f:
             with gzip.GzipFile(filename='', mode='wb', fileobj=raw_f, mtime=0) as gz:
                 gz.write(new_xml)
+    elif container_kind == 'bzip2':
+        with bz2.open(dst_tmp, 'wb') as bz:
+            bz.write(new_xml)
+    elif container_kind == 'xz':
+        with lzma.open(dst_tmp, 'wb', format=lzma.FORMAT_XZ) as xz:
+            xz.write(new_xml)
     else:
         Path(dst_tmp).write_bytes(new_xml)
 
 
 def validate_fb2(path):
-    """Validate an FB2, FB2.ZIP, FBZ, or FB2.GZ file structurally & semantically (including backup .bak/.tmp files)."""
+    """Validate an FB2, FB2.ZIP, FBZ, FB2.GZ, FB2.BZ2, or FB2.XZ file (including backup .bak/.tmp files)."""
     p = Path(path)
     errors, warnings = [], []
     try:
@@ -1431,9 +1450,13 @@ def validate_fb2(path):
             return {'ok': False, 'errors': [f'Invalid {ext.upper()} signature (detected {magic}, expected ZIP)'], 'warnings': [], 'version': ''}
         if ext == '.fb2.gz' and magic != 'gzip':
             return {'ok': False, 'errors': [f'Invalid FB2.GZ signature (detected {magic}, expected GZIP)'], 'warnings': [], 'version': ''}
+        if ext == '.fb2.bz2' and magic != 'bzip2':
+            return {'ok': False, 'errors': [f'Invalid FB2.BZ2 signature (detected {magic}, expected BZIP2)'], 'warnings': [], 'version': ''}
+        if ext == '.fb2.xz' and magic != 'xz':
+            return {'ok': False, 'errors': [f'Invalid FB2.XZ signature (detected {magic}, expected XZ)'], 'warnings': [], 'version': ''}
         if ext == '.fb2' and magic != 'xml':
             return {'ok': False, 'errors': [f'Invalid FB2 signature (detected {magic}, expected XML)'], 'warnings': [], 'version': ''}
-        if magic not in ('xml', 'zip', 'gzip'):
+        if magic not in ('xml', 'zip', 'gzip', 'bzip2', 'xz'):
             return {'ok': False, 'errors': [f'Unrecognized FB2 container signature: {magic}'], 'warnings': [], 'version': ''}
         raw, _ = _fb2_container_read(p, magic)
         root = _parse_xml_safe(raw)
@@ -1486,12 +1509,20 @@ class Fb2Book:
             if magic != 'gzip':
                 raise EpubError(f'File signature ({magic}) does not match FB2.GZ GZIP container')
             self.container_kind = 'gzip'
+        elif ext == '.fb2.bz2':
+            if magic != 'bzip2':
+                raise EpubError(f'File signature ({magic}) does not match FB2.BZ2 BZIP2 container')
+            self.container_kind = 'bzip2'
+        elif ext == '.fb2.xz':
+            if magic != 'xz':
+                raise EpubError(f'File signature ({magic}) does not match FB2.XZ XZ container')
+            self.container_kind = 'xz'
         elif ext == '.fb2':
             if magic != 'xml':
                 raise EpubError(f'File signature ({magic}) does not match uncompressed FB2 XML')
             self.container_kind = 'xml'
         else:
-            if magic not in ('xml', 'zip', 'gzip'):
+            if magic not in ('xml', 'zip', 'gzip', 'bzip2', 'xz'):
                 raise EpubError(f'Unsupported FB2 container signature: {magic}')
             self.container_kind = magic
 
@@ -1574,6 +1605,10 @@ class Fb2Book:
             lbl = 'FB2.ZIP'
         elif self.container_kind == 'gzip':
             lbl = 'FB2.GZ'
+        elif self.container_kind == 'bzip2':
+            lbl = 'FB2.BZ2'
+        elif self.container_kind == 'xz':
+            lbl = 'FB2.XZ'
         else:
             lbl = 'FB2'
         self.format_label = lbl
@@ -1584,6 +1619,7 @@ class Fb2Book:
         self.has_cover = self._cover_raw is not None
         self.cover_new = None
         self.strip = False
+        self.protection = get_document_protection(self.path)
 
     @property
     def dirty(self):
@@ -2047,6 +2083,7 @@ class _ComicBookBase:
         self.has_cover = bool(self._pages)
         self.cover_new = None
         self.strip = False
+        self.protection = get_document_protection(self.path)
 
     @property
     def dirty(self):
@@ -2114,25 +2151,16 @@ class CbzBook(_ComicBookBase):
 
     def _read_container(self, target_path=None):
         tp = Path(target_path or self.path)
-        magic = _detect_magic(tp)
-        if magic != 'zip':
-            raise EpubError(f'File signature ({magic}) does not match CBZ ZIP archive')
-        try:
-            with zipfile.ZipFile(tp, 'r') as zf:
-                infolist = _check_zip_safety(zf)
-                file_names = [i.filename for i in infolist if not i.is_dir()]
-                pages = _comic_page_images(file_names)
-                ci_name = _find_comicinfo_entry(file_names)
-                ci_raw = _read_bounded(zf, ci_name, MAX_XML_BYTES) if ci_name else None
-                return pages, ci_name, ci_raw
-        except EpubError:
-            raise
-        except (zipfile.BadZipFile, OSError) as e:
-            raise EpubError(f'Invalid CBZ archive: {e}') from e
+        with archive_service.open_archive(tp, expected_kind='zip') as handle:
+            file_names = [e.path for e in handle.entries() if not e.is_dir]
+            pages = _comic_page_images(file_names)
+            ci_name = _find_comicinfo_entry(file_names)
+            ci_raw = handle.read_bytes(ci_name, max_bytes=MAX_XML_BYTES) if ci_name else None
+            return pages, ci_name, ci_raw
 
     def _read_cover_entry(self, entry_name):
-        with zipfile.ZipFile(self.path, 'r') as zf:
-            return _read_bounded(zf, entry_name, MAX_COVER_BYTES)
+        with archive_service.open_archive(self.path, expected_kind='zip') as handle:
+            return handle.read_bytes(entry_name, max_bytes=MAX_COVER_BYTES)
 
     def _write_container(self, tmp_path, ci_target, new_xml):
         with zipfile.ZipFile(self.path, 'r') as zin, zipfile.ZipFile(tmp_path, 'w') as zout:
@@ -2167,25 +2195,16 @@ class CbtBook(_ComicBookBase):
         rmode, wmode = _tar_read_mode(tp)
         if target_path is None or Path(target_path) == self.path:
             self._rmode, self._wmode = rmode, wmode
-        try:
-            with tarfile.open(tp, rmode) as tf:
-                members = _check_tar_safety(tf)
-                file_members = [m for m in members if m.isfile()]
-                file_names = [m.name for m in file_members]
-                pages = _comic_page_images(file_names)
-                ci_name = _find_comicinfo_entry(file_names)
-                ci_m = next((m for m in file_members if m.name == ci_name), None) if ci_name else None
-                ci_raw = _read_tar_member_bounded(tf, ci_m, MAX_XML_BYTES) if ci_m is not None else None
-                return pages, ci_name, ci_raw
-        except EpubError:
-            raise
-        except (tarfile.TarError, OSError) as e:
-            raise EpubError(f'Invalid CBT archive: {e}') from e
+        with archive_service.open_archive(tp, expected_kind='tar') as handle:
+            file_names = [e.raw_name for e in handle.entries() if not e.is_dir]
+            pages = _comic_page_images(file_names)
+            ci_name = _find_comicinfo_entry(file_names)
+            ci_raw = handle.read_bytes(ci_name, max_bytes=MAX_XML_BYTES) if ci_name else None
+            return pages, ci_name, ci_raw
 
     def _read_cover_entry(self, entry_name):
-        with tarfile.open(self.path, self._rmode) as tf:
-            m = tf.getmember(entry_name)
-            return _read_tar_member_bounded(tf, m, MAX_COVER_BYTES)
+        with archive_service.open_archive(self.path, expected_kind='tar') as handle:
+            return handle.read_bytes(entry_name, max_bytes=MAX_COVER_BYTES)
 
     def _write_container(self, tmp_path, ci_target, new_xml):
         with tarfile.open(self.path, self._rmode) as tin, tarfile.open(tmp_path, self._wmode) as tout:
@@ -2214,21 +2233,118 @@ class CbtBook(_ComicBookBase):
         return validate_cbt(path)
 
 
+class _ReadOnlyComicBook(_ComicBookBase):
+    """Read-only comic archive handler (CB7/CBR) backed by optional isolated libarchive/bsdtar."""
+    _expected_kind: str = ''
+
+    def _read_container(self, target_path=None):
+        tp = Path(target_path or self.path)
+        with archive_service.open_archive(tp, expected_kind=self._expected_kind) as handle:
+            file_names = [e.path for e in handle.entries() if not e.is_dir]
+            pages = _comic_page_images(file_names)
+            ci_name = _find_comicinfo_entry(file_names)
+            # Single-pass preload of ComicInfo.xml + page-1 cover to avoid decompressing solid archives twice
+            to_preload = []
+            if ci_name:
+                to_preload.append(ci_name)
+            if pages:
+                to_preload.append(pages[0])
+            preloaded = {}
+            if to_preload:
+                # Only preload cover bytes if within safe cover limit
+                cap = MAX_COVER_BYTES if pages else MAX_XML_BYTES
+                try:
+                    preloaded = handle.preload_entries(to_preload, max_entry_bytes=cap)
+                except archive_service.ArchiveLimitError:
+                    if ci_name:
+                        preloaded = handle.preload_entries([ci_name], max_entry_bytes=MAX_XML_BYTES)
+            ci_raw = preloaded.get(ci_name) if ci_name else None
+            if ci_raw is not None and len(ci_raw) > MAX_XML_BYTES:
+                raise EpubError(f'ComicInfo.xml exceeds safe size limit ({MAX_XML_BYTES // (1024 * 1024)} MiB)')
+            return pages, ci_name, ci_raw
+
+    def _read_cover_entry(self, entry_name):
+        with archive_service.open_archive(self.path, expected_kind=self._expected_kind) as handle:
+            return handle.read_bytes(entry_name, max_bytes=MAX_COVER_BYTES)
+
+    @property
+    def dirty(self):
+        return False
+
+    def save(self, backup=True, *, approved=None):
+        raise EpubError(
+            f'{self.format_label} archives are read-only. '
+            'Use Tools -> Convert Archive (or File -> Save As) to convert losslessly to CBZ or CBT before editing.'
+        )
+
+
+class Cb7Book(_ReadOnlyComicBook):
+    """Read-only CB7 (7-Zip) comic archive handler."""
+    format_id = 'cb7'
+    format_label = 'CB7'
+    capabilities = CB7_CAPS
+    _expected_kind = '7z'
+
+
+class CbrBook(_ReadOnlyComicBook):
+    """Read-only CBR (RAR4/RAR5) comic archive handler."""
+    format_id = 'cbr'
+    format_label = 'CBR'
+    capabilities = CBR_CAPS
+    _expected_kind = 'rar'
+
+
+def _validate_optional_comic(path, expected_kind, label):
+    p = Path(path)
+    errors, warnings = [], []
+    try:
+        with archive_service.open_archive(p, expected_kind=expected_kind) as handle:
+            file_names = [e.path for e in handle.entries() if not e.is_dir]
+            imgs = _comic_page_images(file_names)
+            ci = _find_comicinfo_entry(file_names)
+            if ci:
+                root = _parse_xml_safe(handle.read_bytes(ci, max_bytes=MAX_XML_BYTES))
+                if _xml_ln(root) != 'comicinfo':
+                    errors.append(f'Unexpected ComicInfo root element: {root.tag}')
+            if not imgs and not ci:
+                errors.append(f'{label} archive contains no comic images or ComicInfo.xml')
+    except Exception as e:
+        errors.append(f'Invalid {label} archive: {e}')
+    return {'ok': not errors, 'errors': errors, 'warnings': warnings, 'version': 'ComicInfo'}
+
+
+def validate_cb7(path):
+    """Validate a CB7 (7-Zip) comic archive read-only via optional libarchive/bsdtar backend."""
+    return _validate_optional_comic(path, '7z', 'CB7')
+
+
+def validate_cbr(path):
+    """Validate a CBR (RAR4/RAR5) comic archive read-only via optional libarchive/bsdtar backend."""
+    return _validate_optional_comic(path, 'rar', 'CBR')
+
+
 def open_document(path):
-    """Open an EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, or CBT file using the appropriate handler."""
+    """Open an EPUB, PDF, FB2/ZIP/FBZ/GZ/BZ2/XZ, CBZ, CBT, CB7, or CBR file using the appropriate handler."""
     p = Path(path)
     ext = document_extension(p)
     if ext == '.epub':
         return Book(p)
     if ext == '.pdf':
         return PdfBook(p)
-    if ext in ('.fb2', '.fb2.zip', '.fbz', '.fb2.gz'):
+    if ext in ('.fb2', '.fb2.zip', '.fbz', '.fb2.gz', '.fb2.bz2', '.fb2.xz'):
         return Fb2Book(p)
     if ext == '.cbz':
         return CbzBook(p)
     if ext == '.cbt':
         return CbtBook(p)
-    raise EpubError(f'Unsupported book format: {ext or "(none)"} (supported: EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, CBT)')
+    if ext == '.cb7':
+        return Cb7Book(p)
+    if ext == '.cbr':
+        return CbrBook(p)
+    raise EpubError(
+        f'Unsupported book format: {ext or "(none)"} '
+        '(supported: EPUB, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, FB2.BZ2, FB2.XZ, CBZ, CBT, CB7, CBR)'
+    )
 
 
 def find_documents(folder, recursive=True, extensions=SUPPORTED_EXTENSIONS):
@@ -2238,7 +2354,7 @@ def find_documents(folder, recursive=True, extensions=SUPPORTED_EXTENSIONS):
 
 
 def validate_document(path, structural_only=False, format_hint=None):
-    """Validate an EPUB, PDF, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, or CBT file (including .bak/.tmp backup copies)."""
+    """Validate any supported document file (including .bak/.tmp backup copies)."""
     p = Path(path)
     if format_hint == 'pdf':
         return validate_pdf(p)
@@ -2248,27 +2364,39 @@ def validate_document(path, structural_only=False, format_hint=None):
         return validate_cbz(p)
     if format_hint == 'cbt':
         return validate_cbt(p)
+    if format_hint == 'cb7':
+        return validate_cb7(p)
+    if format_hint == 'cbr':
+        return validate_cbr(p)
     if format_hint == 'epub':
         return validate_epub(p, structural_only=structural_only)
     ext = document_extension(p)
     if ext == '.pdf':
         return validate_pdf(p)
-    if ext in ('.fb2', '.fb2.zip', '.fbz', '.fb2.gz'):
+    if ext in ('.fb2', '.fb2.zip', '.fbz', '.fb2.gz', '.fb2.bz2', '.fb2.xz'):
         return validate_fb2(p)
     if ext == '.cbz':
         return validate_cbz(p)
     if ext == '.cbt':
         return validate_cbt(p)
+    if ext == '.cb7':
+        return validate_cb7(p)
+    if ext == '.cbr':
+        return validate_cbr(p)
     if ext == '.epub':
         return validate_epub(p, structural_only=structural_only)
     # Inspect backup/temp copies (.bak, .tmp) by name prefix or actual signature
     low = p.name.lower()
-    if any(tok in low for tok in ('.fb2.zip.', '.fb2.gz.', '.fb2.', '.fbz.')):
+    if any(tok in low for tok in ('.fb2.zip.', '.fb2.gz.', '.fb2.bz2.', '.fb2.xz.', '.fb2.', '.fbz.')):
         return validate_fb2(p)
     if '.cbz.' in low:
         return validate_cbz(p)
     if '.cbt.' in low:
         return validate_cbt(p)
+    if '.cb7.' in low:
+        return validate_cb7(p)
+    if '.cbr.' in low:
+        return validate_cbr(p)
     magic = _detect_magic(p)
     if magic == 'pdf':
         return validate_pdf(p)
@@ -2276,17 +2404,19 @@ def validate_document(path, structural_only=False, format_hint=None):
         return validate_fb2(p)
     if magic == 'tar':
         return validate_cbt(p)
-    if magic == 'gzip':
-        # Distinguish gzipped TAR (.cbt) from gzipped FictionBook (.fb2.gz)
+    if magic == '7z':
+        return validate_cb7(p)
+    if magic in ('rar4', 'rar5'):
+        return validate_cbr(p)
+    if magic in ('gzip', 'bzip2', 'xz'):
+        tmode = {'gzip': 'r:gz', 'bzip2': 'r:bz2', 'xz': 'r:xz'}[magic]
         try:
-            with tarfile.open(p, 'r:gz') as tf:
+            with tarfile.open(p, tmode) as tf:
                 if tf.next() is not None:
                     return validate_cbt(p)
         except Exception:
             pass
         return validate_fb2(p)
-    if magic in ('bzip2', 'xz'):
-        return validate_cbt(p)
     if magic == 'zip':
         try:
             with zipfile.ZipFile(p, 'r') as zf:

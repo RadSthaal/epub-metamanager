@@ -64,19 +64,31 @@ def test_native_validation_all_supported_formats_and_readonly(tmp_path):
 def test_unsupported_pdf_and_future_formats_never_pass(tmp_path):
     pdf_p = _make_pdf(tmp_path / "doc.pdf")
     future_paths = []
-    for ext in (".cbr", ".cb7", ".mobi", ".azw3"):
+    for ext in (".mobi", ".azw3"):
         fp = tmp_path / ("future" + ext)
         fp.write_bytes(b"placeholder")
         future_paths.append(fp)
 
     rep = nv.validate_documents([pdf_p, *future_paths], engine="native")
-    assert len(rep.outcomes) == 5
+    assert len(rep.outcomes) == 3
     for o in rep.outcomes:
         assert o.status == "unsupported"
         assert o.complete is False
+
+    # Placeholder (invalid signature) CB7/CBR must never report as passed
+    comic_placeholders = []
+    for ext in (".cbr", ".cb7"):
+        fp = tmp_path / ("invalid" + ext)
+        fp.write_bytes(b"placeholder")
+        comic_placeholders.append(fp)
+    rep_c = nv.validate_documents(comic_placeholders, engine="native")
+    assert len(rep_c.outcomes) == 2
+    for o in rep_c.outcomes:
+        assert o.complete is False
+        assert o.status in ("incomplete", "unavailable", "unsupported")
     t = rep.totals()
     assert t["completed"] == 0
-    assert t["unsupported"] == 5
+    assert t["unsupported"] == 3
 
 
 def test_both_engines_distinct_namespaces_and_unavailable_epubcheck(tmp_path):

@@ -751,6 +751,9 @@ def open_extended_batch_lookup(app):
                     break
                 revision, original, info, cover, cover_path, epoch = inputs[bk]
                 caps = getattr(bk, 'capabilities', documents.EPUB_CAPS)
+                if getattr(caps, 'is_read_only', False):
+                    counts['skipped'] += 1
+                    continue
                 fields = sel_fields & caps.writable_fields
                 if caps.supports_cover_replace and 'cover' in sel_fields:
                     fields = fields | {'cover'}
@@ -1277,43 +1280,8 @@ def open_export_import_settings(app):
 
 
 def open_validate_epub(app):
-    if not app.cur:
-        return
-    fmt_lbl = getattr(app.cur, 'format_label', 'EPUB')
-    res = documents.validate_document(app.cur.path)
-    lines = [
-        f'File: {app.cur.path.name}',
-        f'Format / Version: {fmt_lbl} ({res["version"] or "unknown"})',
-        f'Lightweight structural check: {"PASSED" if res["ok"] else "ISSUES FOUND"}',
-    ]
-    if fmt_lbl == 'EPUB':
-        lines.append('(Note: this is a lightweight structural check, not full EPUBCheck specification validation.)')
-    lines.append('')
-    if res['errors']:
-        lines.append('Errors:')
-        lines.extend(f'  • {e}' for e in res['errors'])
-    if res['warnings']:
-        lines.append('Warnings:')
-        lines.extend(f'  • {w}' for w in res['warnings'])
-    if not res['errors'] and not res['warnings']:
-        lines.append('No structural errors or warnings found.')
-    if fmt_lbl == 'EPUB':
-        ec = run_epubcheck(app.cur.path)
-        if ec is not None:
-            lines.extend(['', f'External EPUBCheck (exit {ec["returncode"]}):', ec['output'][:1500]])
-        else:
-            lines.extend(['', 'External EPUBCheck: not installed on PATH (optional).'])
-
-    d = _prep_dialog(app, f'Validate {fmt_lbl}', 620, 400)
-    txt = tk.Text(d, wrap='word', font='TkDefaultFont')
-    txt.insert('1.0', '\n'.join(lines))
-    txt.config(state='disabled')
-    txt.pack(fill='both', expand=True, padx=8, pady=8)
-    bt = ttk.Frame(d); bt.pack(pady=(0, 8))
-    if fmt_lbl == 'EPUB':
-        ttk.Button(bt, text='Run Full EPUBCheck…', command=lambda: (d.destroy(), open_epubcheck_dialog(app))).pack(side='left', padx=4)
-    ttk.Button(bt, text='Close', command=d.destroy).pack(side='left', padx=4)
-    d.bind('<Escape>', lambda e: d.destroy())
+    """Open unified Validate Documents dialog scoped to the current document (native engine)."""
+    return open_validate_documents(app, initial_scope='current', initial_engine='native')
 
 
 # ---- 9a. Optional Local EPUBCheck Validation Dialog (Read-Only)
@@ -1573,190 +1541,223 @@ def format_epubcheck_markdown(res):
     return '\n'.join(lines) + '\n'
 
 
-def open_epubcheck_dialog(app, book=None):
-    """Optional read-only EPUBCheck validation dialog (local JAR + Java; never modifies EPUB)."""
-    b = book or app.cur
-    if not b:
-        messagebox.showinfo('EPUBCheck Validation', 'Select an EPUB file first.', parent=app)
-        return
-    if getattr(b, 'format_id', 'epub') != 'epub':
-        messagebox.showinfo('EPUBCheck Validation',
-                            f'EPUBCheck validates EPUB files only (selected file is {getattr(b, "format_label", "non-EPUB")}).',
-                            parent=app)
-        return
+def _epubcheck_verified_status(settings: dict | None, jar_override: str | None = None, java_override: str | None = None) -> tuple[str, str]:
+    """Classify local EPUBCheck setup status: ('missing'|'failed'|'verified'|'configured', detail)."""
+    st = settings or {}
+    jar_str = str((st.get('epubcheck_jar', '') if jar_override is None else jar_override) or '').strip()
+    java_str = str((st.get('java_path', '') if java_override is None else java_override) or '').strip()
+    if not jar_str:
+        return 'missing', ''
+    if not Path(jar_str).is_file():
+        return 'failed', 'Configured epubcheck.jar path was not found.'
+    if not java_str:
+        return 'configured', 'Java executable is missing.'
+    java_ok = bool(Path(java_str).is_file() or detect_java_executable(java_str))
+    if not java_ok:
+        return 'configured', 'Java executable could not be found.'
+    v_jar = str(st.get('epubcheck_verified_jar') or '').strip()
+    v_java = str(st.get('epubcheck_verified_java') or '').strip()
+    if v_jar and v_java and jar_str == v_jar and java_str == v_java:
+        return 'verified', str(st.get('epubcheck_verified_detail') or '').strip()
+    return 'configured', ''
 
-    d = _prep_dialog(app, f'EPUBCheck Validation — {b.path.name}', 920, 600)
-    jar_var = tk.StringVar(value=app.settings.get('epubcheck_jar') or detect_epubcheck_jar())
-    java_var = tk.StringVar(value=app.settings.get('java_path') or detect_java_executable())
-    cancel_ev = threading.Event()
-    proc_holder = {'proc': None}
-    last_result = {'res': None}
 
-    info_box = ttk.Frame(d)
-    info_box.pack(fill='x', padx=10, pady=(8, 4))
+def open_epubcheck_setup(app, parent=None):
+    """Shared setup dialog for optional local W3C EPUBCheck and Java detection/testing."""
+    official_url = 'https://github.com/w3c/epubcheck/releases'
+    d = _prep_dialog(app, 'Configure Official EPUBCheck (Optional)', 660, 400)
+    d.minsize(560, 340)
+
+    detected_jar = str(detect_epubcheck_jar(app.settings.get('epubcheck_jar', '')) or '')
+    detected_java = str(detect_java_executable(app.settings.get('java_path', '')) or '')
+    jar_var = tk.StringVar(value=str(app.settings.get('epubcheck_jar') or detected_jar))
+    java_var = tk.StringVar(value=str(app.settings.get('java_path') or detected_java))
+    status_var = tk.StringVar(value='Status: Not tested yet.')
+    detail_var = tk.StringVar(value='')
+
+    init_st, init_det = _epubcheck_verified_status(app.settings, jar_var.get(), java_var.get())
+    verified_state = {
+        'pair': ((jar_var.get().strip(), java_var.get().strip()) if init_st == 'verified' else None),
+        'failed': False,
+        'detail': (init_det if init_st == 'verified' else ''),
+    }
+
+    def _refresh_state_label():
+        jp = jar_var.get().strip()
+        jv = java_var.get().strip()
+        if not jp:
+            status_var.set('Status: Missing — epubcheck.jar not configured (Native Document Audit still works without Java).')
+        elif not Path(jp).is_file():
+            status_var.set('Status: Failed — configured epubcheck.jar path was not found.')
+        elif not jv:
+            status_var.set('Status: Configured (unverified) — epubcheck.jar found, but Java executable is missing.')
+        elif verified_state['failed']:
+            status_var.set('Status: Failed')
+        elif verified_state['pair'] == (jp, jv):
+            status_var.set('Status: Available and verified')
+            if verified_state['detail']:
+                detail_var.set(verified_state['detail'])
+        else:
+            status_var.set('Status: Configured (unverified) — click "Test Installation" to verify Java and EPUBCheck versions.')
+
+    def _on_path_edit(*_a):
+        cur_pair = (jar_var.get().strip(), java_var.get().strip())
+        if verified_state['pair'] != cur_pair:
+            verified_state['pair'] = None
+            verified_state['failed'] = False
+            verified_state['detail'] = ''
+            detail_var.set('')
+        _refresh_state_label()
+
+    jar_var.trace_add('write', _on_path_edit)
+    java_var.trace_add('write', _on_path_edit)
+
     ttk.Label(
-        info_box, wraplength=880,
-        text='Optional local W3C EPUBCheck validation (read-only: never modifies the EPUB file or downloads external tools). '
-             'Java and epubcheck.jar are only needed if you run this check.',
-    ).pack(anchor='w')
-    if b.dirty:
-        ttk.Label(
-            info_box, style='Warn.TLabel', wraplength=880,
-            text='Note: this book has unsaved edits in memory. EPUBCheck validates the file currently saved on disk.',
-        ).pack(anchor='w', pady=(2, 0))
+        d, wraplength=620, justify='left',
+        text='Official W3C EPUBCheck is optional. Built-in Native Document Audit works completely offline without Java.\n'
+             'EPUBCheck requires both a local Java runtime and epubcheck.jar for official EPUB specification checks. '
+             'This application never downloads or installs external tools automatically.',
+    ).pack(anchor='w', padx=12, pady=(10, 6))
 
-    cfg = ttk.LabelFrame(d, text='Local EPUBCheck Tool Configuration')
-    cfg.pack(fill='x', padx=10, pady=4)
-    r1 = ttk.Frame(cfg); r1.pack(fill='x', padx=6, pady=3)
-    ttk.Label(r1, text='epubcheck.jar:', width=14).pack(side='left')
+    url_row = ttk.Frame(d)
+    url_row.pack(fill='x', padx=12, pady=(0, 8))
+    ttk.Label(url_row, text=f'Official download: {official_url}', style='Muted.TLabel').pack(side='left')
+    ttk.Button(
+        url_row, text='Copy URL',
+        command=lambda: (d.clipboard_clear(), d.clipboard_append(official_url), status_var.set('Official W3C download URL copied to clipboard.')),
+    ).pack(side='right')
+
+    cfg = ttk.LabelFrame(d, text='Local Tool Paths (shared across manual checks and Batch Profiles)')
+    cfg.pack(fill='x', padx=12, pady=4)
+
+    r1 = ttk.Frame(cfg); r1.pack(fill='x', padx=8, pady=4)
+    ttk.Label(r1, text='epubcheck.jar:', width=15).pack(side='left')
     ttk.Entry(r1, textvariable=jar_var).pack(side='left', fill='x', expand=True, padx=4)
+    ttk.Button(
+        r1, text='Browse…',
+        command=lambda: (
+            (p := filedialog.askopenfilename(title='Select epubcheck.jar', filetypes=[('JAR files', '*.jar'), ('All files', '*.*')], parent=d))
+            and (jar_var.set(p), _refresh_state_label())
+        ),
+    ).pack(side='left')
 
-    def browse_jar():
-        p = filedialog.askopenfilename(title='Select epubcheck.jar', filetypes=[('JAR files', '*.jar'), ('All files', '*.*')], parent=d)
-        if p:
-            jar_var.set(p)
-            app.settings['epubcheck_jar'] = p
-            save_settings(app.settings)
-
-    ttk.Button(r1, text='Browse…', command=browse_jar).pack(side='left')
-
-    r2 = ttk.Frame(cfg); r2.pack(fill='x', padx=6, pady=(0, 4))
-    ttk.Label(r2, text='Java executable:', width=14).pack(side='left')
+    r2 = ttk.Frame(cfg); r2.pack(fill='x', padx=8, pady=(0, 6))
+    ttk.Label(r2, text='Java executable:', width=15).pack(side='left')
     ttk.Entry(r2, textvariable=java_var).pack(side='left', fill='x', expand=True, padx=4)
+    ft_java = [('Executable', '*.exe'), ('All files', '*.*')] if sys.platform == 'win32' else [('All files', '*.*')]
+    ttk.Button(
+        r2, text='Browse…',
+        command=lambda: (
+            (p := filedialog.askopenfilename(title='Select Java executable', filetypes=ft_java, parent=d))
+            and (java_var.set(p), _refresh_state_label())
+        ),
+    ).pack(side='left')
 
-    def browse_java():
-        ft = [('Executable', '*.exe'), ('All files', '*.*')] if sys.platform == 'win32' else [('All files', '*.*')]
-        p = filedialog.askopenfilename(title='Select Java executable', filetypes=ft, parent=d)
-        if p:
-            java_var.set(p)
-            app.settings['java_path'] = p
-            save_settings(app.settings)
+    ttk.Label(d, textvariable=status_var, wraplength=620, justify='left').pack(anchor='w', padx=12, pady=(8, 2))
+    ttk.Label(d, textvariable=detail_var, style='Muted.TLabel', wraplength=620, justify='left').pack(anchor='w', padx=12, pady=(0, 4))
 
-    ttk.Button(r2, text='Browse…', command=browse_java).pack(side='left')
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=12, pady=(4, 10))
+    btn_test = ttk.Button(bt, text='Test Installation')
+    btn_test.pack(side='left', padx=(0, 6))
 
-    summary_lbl = ttk.Label(d, text='Click "Run EPUBCheck" to validate the current EPUB on disk.', style='Muted.TLabel')
-    summary_lbl.pack(anchor='w', padx=10, pady=(2, 2))
-    pb = ttk.Progressbar(d, mode='indeterminate', length=220)
-
-    tw = ttk.Frame(d); tw.pack(fill='both', expand=True, padx=10, pady=4)
-    tv = ttk.Treeview(tw, columns=('sev', 'code', 'res', 'msg'), show='headings')
-    for c, t, wd in (('sev', 'Severity', 85), ('code', 'Code', 100), ('res', 'Resource', 220), ('msg', 'Message', 460)):
-        tv.heading(c, text=t)
-        tv.column(c, width=wd, stretch=(c in ('res', 'msg')))
-    ysb = ttk.Scrollbar(tw, orient='vertical', command=tv.yview)
-    tv.configure(yscrollcommand=ysb.set)
-    ysb.pack(side='right', fill='y')
-    tv.pack(fill='both', expand=True)
-    pal = getattr(app, '_palette', {})
-    tv.tag_configure('FATAL', foreground=pal.get('err_fg', '#c0392b'))
-    tv.tag_configure('ERROR', foreground=pal.get('err_fg', '#c0392b'))
-    tv.tag_configure('WARNING', foreground=pal.get('warn_fg', '#9a6700'))
-    tv.tag_configure('INFO', foreground=pal.get('muted', '#555555'))
-
-    def run_check():
-        jar_cfg = jar_var.get().strip()
-        java_cfg = java_var.get().strip()
-        app.settings['epubcheck_jar'] = jar_cfg
-        app.settings['java_path'] = java_cfg
+    def _save_paths():
+        jp = jar_var.get().strip()
+        jv = java_var.get().strip()
+        app.settings['epubcheck_jar'] = jp
+        app.settings['java_path'] = jv
+        if verified_state['pair'] == (jp, jv) and jp and jv:
+            app.settings['epubcheck_verified_jar'] = jp
+            app.settings['epubcheck_verified_java'] = jv
+            app.settings['epubcheck_verified_detail'] = verified_state['detail']
+        else:
+            app.settings.pop('epubcheck_verified_jar', None)
+            app.settings.pop('epubcheck_verified_java', None)
+            app.settings.pop('epubcheck_verified_detail', None)
         save_settings(app.settings)
-        tv.delete(*tv.get_children())
-        last_result['res'] = None
-        cancel_ev.clear()
-        run_btn.config(state='disabled')
-        cancel_btn.config(state='normal')
-        export_btn.config(state='disabled')
-        summary_lbl.config(style='Accent.TLabel', text=f'Running EPUBCheck on {b.path.name}…')
-        pb.pack(anchor='w', padx=10, pady=(0, 4), before=tw)
-        pb.start(14)
+        _refresh_state_label()
 
-        def worker():
-            res = run_epubcheck_cli(
-                b.path, jar_path=jar_cfg, java_path=java_cfg,
-                cancel_event=app._combined_cancel(cancel_ev), proc_holder=proc_holder,
-            )
+    def _do_test():
+        btn_test.config(state='disabled')
+        status_var.set('Testing Java and EPUBCheck…')
+        detail_var.set('')
+        jp = jar_var.get().strip()
+        jar_java_raw = java_var.get().strip()
+        jv = jar_java_raw or 'java'
 
-            def done():
+        def _worker():
+            java_ver = ''
+            ec_ver = ''
+            err = ''
+            if not jp or not Path(jp).is_file():
+                err = 'epubcheck.jar was not found at the selected path.'
+            else:
+                try:
+                    rj = subprocess.run([jv, '-version'], capture_output=True, text=True, timeout=15)
+                    java_ver = ((rj.stderr or rj.stdout).strip().splitlines() or [''])[0]
+                    if rj.returncode != 0:
+                        err = f'Java exited with code {rj.returncode}: {java_ver}'
+                except Exception as exc:
+                    err = f'Unable to run Java ({jv}): {exc}'
+                if not err:
+                    try:
+                        rc = subprocess.run([jv, '-jar', jp, '--version'], capture_output=True, text=True, timeout=20)
+                        ec_ver = ((rc.stdout or rc.stderr).strip().splitlines() or [''])[0]
+                        if rc.returncode != 0:
+                            err = f'EPUBCheck exited with code {rc.returncode}: {ec_ver}'
+                    except Exception as exc:
+                        err = f'Unable to run epubcheck.jar: {exc}'
+
+            def _done():
                 if not d.winfo_exists():
                     return
-                pb.stop()
-                pb.pack_forget()
-                run_btn.config(state='normal')
-                cancel_btn.config(state='disabled')
-                if not res.get('ok'):
-                    summary_lbl.config(style='Err.TLabel', text=res.get('error', 'EPUBCheck failed.').splitlines()[0])
-                    if not res.get('cancelled'):
-                        messagebox.showwarning('EPUBCheck Validation', res.get('error', 'EPUBCheck failed.'), parent=d)
-                    return
-                last_result['res'] = res
-                c = res['counts']
-                for item in res['diagnostics']:
-                    sev = item['severity']
-                    tv.insert('', 'end', values=(sev, item['code'], item['resource'], item['message']), tags=(sev,))
-                ver = f'EPUB {res["epub_version"]}' if res.get('epub_version') else 'EPUB'
-                tv_ver = f' · EPUBCheck {res["tool_version"]}' if res.get('tool_version') else ''
-                tot_issues = c.get('FATAL', 0) + c.get('ERROR', 0)
-                st_style = 'Err.TLabel' if tot_issues else ('Warn.TLabel' if c.get('WARNING', 0) else 'Accent.TLabel')
-                summary_lbl.config(
-                    style=st_style,
-                    text=f'{ver}{tv_ver}  —  Fatal: {c.get("FATAL", 0)}  ·  Errors: {c.get("ERROR", 0)}  ·  Warnings: {c.get("WARNING", 0)}  ·  Info: {c.get("INFO", 0)}',
-                )
-                export_btn.config(state='normal')
+                btn_test.config(state='normal')
+                if err:
+                    verified_state['pair'] = None
+                    verified_state['failed'] = True
+                    verified_state['detail'] = ''
+                    had_verified = any(
+                        app.settings.get(k)
+                        for k in ('epubcheck_verified_jar', 'epubcheck_verified_java', 'epubcheck_verified_detail')
+                    )
+                    app.settings['epubcheck_verified_jar'] = ''
+                    app.settings['epubcheck_verified_java'] = ''
+                    app.settings['epubcheck_verified_detail'] = ''
+                    if had_verified and em.config_path().is_file():
+                        save_settings(app.settings)
+                    status_var.set('Status: Failed')
+                    detail_var.set(err)
+                else:
+                    det = f'Java: {java_ver or "detected"}\nEPUBCheck: {ec_ver or "detected"}'
+                    verified_state['pair'] = (jp, jar_java_raw)
+                    verified_state['failed'] = False
+                    verified_state['detail'] = det
+                    detail_var.set(det)
+                    _save_paths()
+            app._post(_done)
 
-            app._post(done)
+        threading.Thread(target=_worker, daemon=True).start()
 
-        threading.Thread(target=worker, daemon=True).start()
+    btn_test.config(command=_do_test)
+    ttk.Button(bt, text='Save & Close', command=lambda: (_save_paths(), d.destroy())).pack(side='right', padx=(4, 0))
+    ttk.Button(bt, text='Cancel', command=d.destroy).pack(side='right')
+    _refresh_state_label()
+    d.bind('<Escape>', lambda _e: d.destroy())
+    return d
 
-    def do_cancel():
-        cancel_ev.set()
-        p = proc_holder.get('proc')
-        if p is not None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
 
-    def do_export():
-        res = last_result.get('res')
-        if not res:
-            return
-        p = filedialog.asksaveasfilename(
-            title='Export EPUBCheck Report',
-            defaultextension='.md',
-            initialfile=f'{b.path.stem}_epubcheck.md',
-            filetypes=[('Markdown report', '*.md'), ('JSON report', '*.json')],
-            parent=d,
+def open_epubcheck_dialog(app, book=None):
+    """Open unified Validate Documents dialog with Official EPUBCheck selected."""
+    if book is not None and getattr(book, 'format_id', 'epub') != 'epub':
+        messagebox.showinfo(
+            'EPUBCheck Validation',
+            f'EPUBCheck validates EPUB files only (selected file is {getattr(book, "format_label", "non-EPUB")}).',
+            parent=app,
         )
-        if not p:
-            return
-        try:
-            out = Path(p)
-            if out.suffix.lower() == '.json':
-                out.write_text(json.dumps(res, indent=2, ensure_ascii=False), 'utf-8')
-            else:
-                out.write_text(format_epubcheck_markdown(res), 'utf-8')
-            messagebox.showinfo('Report Exported', f'Saved EPUBCheck report to:\n{out}', parent=d)
-        except OSError as e:
-            messagebox.showerror('Export failed', str(e), parent=d)
-
-    def on_close():
-        do_cancel()
-        d.destroy()
-
-    bt = ttk.Frame(d); bt.pack(fill='x', padx=10, pady=8)
-    run_btn = ttk.Button(bt, text='Run EPUBCheck', command=run_check)
-    cancel_btn = ttk.Button(bt, text='Cancel', command=do_cancel, state='disabled')
-    export_btn = ttk.Button(bt, text='Export Report…', command=do_export, state='disabled')
-    run_btn.pack(side='left', padx=2)
-    cancel_btn.pack(side='left', padx=2)
-    export_btn.pack(side='left', padx=(8, 2))
-    ttk.Button(bt, text='Close', command=on_close).pack(side='right')
-    d.protocol('WM_DELETE_WINDOW', on_close)
-    d.bind('<Escape>', lambda _e: on_close())
-    d._epubcheck_hooks = {
-        'jar_var': jar_var, 'java_var': java_var, 'tv': tv,
-        'summary_lbl': summary_lbl, 'run_check': run_check,
-        'do_cancel': do_cancel, 'do_export': do_export, 'last_result': last_result,
-    }
+        return None
+    if book is not None:
+        app.cur = book
+    return open_validate_documents(app, initial_scope='current', initial_engine='epubcheck')
 
 
 # ---- 9b. Restore Backup Workflow
@@ -1833,7 +1834,7 @@ def open_restore_backup(app, book=None):
 
 
 # ---- 9c. General-Purpose EPUB Content Cleanup Dialog
-def open_content_cleanup(app):
+def open_content_cleanup(app, initial_domain='', initial_phrase=''):
     if not app.books:
         messagebox.showinfo('Content Cleanup', 'Load one or more EPUB files first.', parent=app)
         return
@@ -1853,7 +1854,7 @@ def open_content_cleanup(app):
     profiles = app.settings.setdefault('content_cleanup_profiles', {})
     scope = tk.StringVar(value='selected' if len(app.tree.selection()) > 1 else 'current')
     preview_mode_var = tk.StringVar(value=init_mode)
-    dom_var = tk.StringVar()
+    dom_var = tk.StringVar(value=str(initial_domain or initial_phrase or '').strip())
     prof_var = tk.StringVar()
     opt_links = tk.BooleanVar(value=True)
     opt_text = tk.BooleanVar(value=True)
@@ -2256,6 +2257,8 @@ def open_content_cleanup(app):
         app.start_progress('Scanning EPUB content…', total=len(epub_books), cancellable=False, lock_ops=False)
         try:
             for idx, bk in enumerate(epub_books, 1):
+                if not d.winfo_exists():
+                    return
                 app.update_progress(idx - 1, len(epub_books), 'Scanning EPUB content…')
                 try:
                     rmap = {}
@@ -2299,6 +2302,16 @@ def open_content_cleanup(app):
                 text=f'Scan complete: {n_f} matching item(s) across {ok_books} book(s) for domain(s) {", ".join(doms)}{extra}. Double-click or press Space to toggle.',
             )
             err_btn.config(state='disabled')
+        if not d.winfo_exists():
+            return
+        cur_cfg_end = content_cleanup.make_scan_config(dom_var.get(), _current_opts())
+        if cur_cfg_end != cfg:
+            _invalidate_scan()
+            status_lbl.config(
+                style='Err.TLabel',
+                text='Settings changed during scan — results discarded. Click "Scan (Preview Only)" again.',
+            )
+            return
         apply_btn.config(state='normal' if n_f else 'disabled')
         preview_btn.config(state='normal' if n_f else 'disabled')
         hover_ctrl.invalidate_cache()
@@ -2443,7 +2456,7 @@ HELP_TOPICS = {
         '• Open Library: Works immediately with no API key or account. Usage limits apply.\n'
         '• Hardcover: Requires a personal API token from hardcover.app/account/api.\n'
         '• Google Books (optional): Requires a Google Cloud API key with Books API enabled '
-        '(separate from Google AI, Gemini, and Antigravity quotas).\n\n'
+        '(separate from unrelated Google AI or Gemini quotas).\n\n'
         'Click "Setup Guide" beside any provider in Settings → Providers for step-by-step instructions and direct links.'
     ),
     'Credential Security Guide': (
@@ -2580,7 +2593,7 @@ def build_diagnostic_report(app):
         f'Session cache (RAM): {cstats.get("meta_entries", 0)} metadata, '
         f'{cstats.get("cover_files", 0)} covers ({cstats.get("cover_bytes", 0) / 1024:.0f} KB)',
         f'Credential mode: {app.cred_store.mode}  |  Locked: {app.cred_store.is_locked}',
-        f'Supported formats: EPUB 2/3, PDF, FB2, FB2.ZIP, FBZ, FB2.GZ, CBZ, CBT',
+        f'Supported formats: EPUB 2/3, PDF, FB2/ZIP/FBZ/GZ/BZ2/XZ, CBZ, CBT, CB7 (RO), CBR (RO)',
         f'Optional EPUBCheck configured: {"yes" if detect_epubcheck_jar(app.settings.get("epubcheck_jar", "")) else "no"}  |  '
         f'Java available: {"yes" if detect_java_executable(app.settings.get("java_path", "")) else "no"}',
         f'Loaded documents: {len(app.books)}  |  Modified: {sum(1 for b in app.books.values() if b.dirty)}',
@@ -2589,6 +2602,15 @@ def build_diagnostic_report(app):
     ]
     for pid in app.provider.order:
         lines.append(f'  • {PROVIDER_LABELS[pid]}: enabled={app.provider.enabled.get(pid)} status={app.provider.provider_status(pid)}')
+    try:
+        import archive_service
+        ap = archive_service.probe_optional_archive_backend()
+        if ap.get('available') == '1':
+            lines.append(f'Optional archive backend (CB7/CBR): available ({ap.get("backend")} — {ap.get("version")})')
+        else:
+            lines.append(f'Optional archive backend (CB7/CBR): unavailable ({ap.get("note")})')
+    except Exception as exc:
+        lines.append(f'Optional archive backend (CB7/CBR): probe error ({type(exc).__name__})')
     return redact_secrets('\n'.join(lines), app.cred_store.all_secrets())
 
 
@@ -2787,15 +2809,19 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     sev_filter_var = tk.StringVar(value='all')
     eng_filter_var = tk.StringVar(value='all')
     search_var = tk.StringVar(value='')
+    group_var = tk.BooleanVar(value=False)
 
     state = {
         'run_id': 0,
         'cancel_event': None,
         'running': False,
         'report': None,
+        'repair_counts': None,
         'sort_col': 'document',
         'sort_rev': False,
         'row_meta': {},
+        'group_var': group_var,
+        'summary_text': '',
     }
 
     ctrl = ttk.Frame(d)
@@ -2809,9 +2835,37 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
         ttk.Radiobutton(ctrl, text=lbl, value=val, variable=engine_var).pack(side='left', padx=(4, 6))
 
     jar_found = detect_epubcheck_jar(app.settings.get('epubcheck_jar', ''))
+    avail_var = tk.StringVar()
+
+    def _update_avail():
+        jf = detect_epubcheck_jar(app.settings.get('epubcheck_jar', ''))
+        jv = detect_java_executable(app.settings.get('java_path', ''))
+        st_code, _det = _epubcheck_verified_status(app.settings)
+        if st_code == 'verified' and jf and jv:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Available and verified)')
+        elif jf and jv:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Configured — unverified)')
+        elif jf:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (JAR found, Java missing)')
+        elif st_code == 'failed':
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Failed — JAR path not found)')
+        else:
+            avail_var.set('Validators: Native Document Audit (Ready)  |  Official EPUBCheck (Not configured — optional)')
+
+    _update_avail()
+    avail_row = ttk.Frame(d)
+    avail_row.pack(fill='x', padx=10, pady=(0, 2))
+    ttk.Label(avail_row, textvariable=avail_var, style='Muted.TLabel').pack(side='left', fill='x', expand=True)
+    ttk.Button(
+        avail_row, text='Configure EPUBCheck…',
+        command=lambda: (open_epubcheck_setup(app, parent=d).wait_window() if hasattr(d, 'wait_window') else None, _update_avail()),
+    ).pack(side='right', padx=(4, 0))
+    ttk.Button(
+        avail_row, text='Repair EPUB…',
+        command=lambda: __import__('workspace_dialogs').open_epub_repair_dialog(app, app.cur, parent=d) if app.cur else None,
+    ).pack(side='right', padx=(4, 0))
+
     note_txt = nv.NATIVE_LIMITATIONS_NOTE
-    if not jar_found:
-        note_txt += ' Official EPUBCheck is not currently configured (configure in Tools → Validate EPUB with EPUBCheck…).'
     ttk.Label(d, text=note_txt, wraplength=860, justify='left', foreground='#666666').pack(
         fill='x', padx=10, pady=(0, 4)
     )
@@ -2831,11 +2885,17 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     )
     eng_cb.pack(side='left', padx=(4, 10))
     ttk.Label(flt, text='Filter:').pack(side='left')
-    search_ent = ttk.Entry(flt, textvariable=search_var, width=26)
-    search_ent.pack(side='left', padx=(4, 6))
+    search_ent = ttk.Entry(flt, textvariable=search_var, width=22)
+    search_ent.pack(side='left', padx=(4, 10))
+    group_cb = ttk.Checkbutton(flt, text='Group repeated findings', variable=group_var)
+    group_cb.pack(side='left', padx=(2, 4))
 
+    summary_box = ttk.LabelFrame(d, text='Validation Summary')
+    summary_box.pack(fill='x', padx=10, pady=(0, 4))
     summary_var = tk.StringVar(value='Ready. Select scope and engine, then click Validate.')
-    ttk.Label(d, textvariable=summary_var, anchor='w').pack(fill='x', padx=10, pady=(0, 4))
+    ttk.Label(summary_box, textvariable=summary_var, anchor='w', justify='left', wraplength=920).pack(
+        fill='x', padx=8, pady=4
+    )
 
     # Reserve action buttons BEFORE expandable panes (high-DPI / 1024x768 accessibility)
     bt = ttk.Frame(d)
@@ -2916,6 +2976,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
         q = search_var.get().strip().casefold()
 
         rows = []
+        grouped = bool(group_var.get())
         for o in rep.outcomes:
             if ef != 'all' and o.engine != ef:
                 continue
@@ -2936,6 +2997,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
                 if sf in ('all', 'status'):
                     rows.append((row_tuple, detail))
             if sf != 'status':
+                filtered_diags = []
                 for diag in o.diagnostics:
                     if sf == 'errors' and diag.severity not in ('fatal', 'error'):
                         continue
@@ -2943,22 +3005,54 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
                         continue
                     if sf == 'advisories' and diag.kind != 'advisory':
                         continue
-                    loc = diag.resource + (f':{diag.line}' if diag.line else '')
-                    row_tuple = (
-                        diag.document_name, diag.format_label, val_lbl, o.status,
-                        diag.severity, diag.id, loc, diag.message,
-                    )
-                    detail = (
-                        f'Document: {diag.document_name} ({diag.format_label})\n'
-                        f'Validator: {val_lbl} ({diag.engine})\n'
-                        f'Status: {o.status}\n'
-                        f'Diagnostic ID: {diag.id}  |  Severity: {diag.severity}  |  Kind: {diag.kind}\n'
-                        f'Resource: {loc or "(archive)"}\n'
-                        f'Message: {diag.message}\n'
-                        + (f'Specification: {diag.specification}\n' if diag.specification else '')
-                        + (f'Suggestion: {diag.suggestion}\n' if diag.suggestion else '')
-                    )
-                    rows.append((row_tuple, detail))
+                    filtered_diags.append(diag)
+                if grouped:
+                    for grp in nv.group_validation_diagnostics(filtered_diags):
+                        cnt = grp['count']
+                        res_list = grp['resources']
+                        if not res_list:
+                            loc = ''
+                        elif len(res_list) == 1:
+                            loc = res_list[0]
+                        else:
+                            loc = f'{res_list[0]} (+{len(res_list) - 1} more)'
+                        msg_disp = f'(×{cnt}) {grp["message"]}' if cnt > 1 else grp['message']
+                        row_tuple = (
+                            grp['document_name'], grp['format_label'], val_lbl, o.status,
+                            grp['severity'], grp['id'], loc, msg_disp,
+                        )
+                        res_block = '\n'.join(f'  - {r}' for r in res_list[:50])
+                        if len(res_list) > 50:
+                            res_block += f'\n  ... and {len(res_list) - 50} more location(s)'
+                        detail = (
+                            f'Document: {grp["document_name"]} ({grp["format_label"]})\n'
+                            f'Validator: {val_lbl} ({grp["engine"]})\n'
+                            f'Status: {o.status}\n'
+                            f'Diagnostic ID: {grp["id"]}  |  Severity: {grp["severity"]}  |  Kind: {grp["kind"]}  |  Occurrences: {cnt}\n'
+                            f'Message: {grp["message"]}\n'
+                            + (f'Specification: {grp["specification"]}\n' if grp['specification'] else '')
+                            + (f'Suggestion: {grp["suggestion"]}\n' if grp['suggestion'] else '')
+                            + (f'Affected locations ({len(res_list)}):\n{res_block}\n' if res_list else '')
+                        )
+                        rows.append((row_tuple, detail))
+                else:
+                    for diag in filtered_diags:
+                        loc = diag.resource + (f':{diag.line}' if diag.line else '')
+                        row_tuple = (
+                            diag.document_name, diag.format_label, val_lbl, o.status,
+                            diag.severity, diag.id, loc, diag.message,
+                        )
+                        detail = (
+                            f'Document: {diag.document_name} ({diag.format_label})\n'
+                            f'Validator: {val_lbl} ({diag.engine})\n'
+                            f'Status: {o.status}\n'
+                            f'Diagnostic ID: {diag.id}  |  Severity: {diag.severity}  |  Kind: {diag.kind}\n'
+                            f'Resource: {loc or "(archive)"}\n'
+                            f'Message: {diag.message}\n'
+                            + (f'Specification: {diag.specification}\n' if diag.specification else '')
+                            + (f'Suggestion: {diag.suggestion}\n' if diag.suggestion else '')
+                        )
+                        rows.append((row_tuple, detail))
 
         if q:
             rows = [r for r in rows if any(q in str(cell).casefold() for cell in r[0])]
@@ -2989,6 +3083,7 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
     sev_cb.bind('<<ComboboxSelected>>', _render_rows)
     eng_cb.bind('<<ComboboxSelected>>', _render_rows)
     search_var.trace_add('write', _render_rows)
+    group_var.trace_add('write', _render_rows)
 
     def _cancel():
         ev = state.get('cancel_event')
@@ -3039,26 +3134,35 @@ def open_validate_documents(app, initial_scope=None, initial_engine=None):
                 cancel_event=cev,
                 progress_cb=_prog,
             )
+            repair_counts: dict[str, int] = {}
+            if not rep.cancelled:
+                try:
+                    import epub_repair as erep
+                    for sp in snap_paths:
+                        if cev.is_set():
+                            break
+                        if sp.suffix.lower() == '.epub' and sp.is_file():
+                            try:
+                                repair_counts[str(sp)] = len(erep.plan_epub_repairs(sp).proposals)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
 
             def _finish():
                 if not app._ui_alive() or not d.winfo_exists() or state['run_id'] != rid:
                     return
                 state['running'] = False
                 state['report'] = rep
+                state['repair_counts'] = repair_counts
                 run_btn.config(state='normal')
                 cancel_btn.config(state='disabled')
                 copy_btn.config(state='normal')
                 exp_txt_btn.config(state='normal')
                 exp_json_btn.config(state='normal')
-                t = rep.totals()
-                summary_var.set(
-                    f'Done ({rep.elapsed_ms:.0f} ms) — Completed: {t["completed"]}, '
-                    f'With findings: {t["completed_with_findings"]}, Incomplete: {t["incomplete"]}, '
-                    f'Resource limit: {t["resource_limit"]}, Unsupported: {t["unsupported"]}, '
-                    f'Unavailable: {t["unavailable"]} | '
-                    f'Errors: {t["errors"]}, Warnings: {t["warnings"]}, Advisories: {t["advisories"]}'
-                    + (' [CANCELLED]' if rep.cancelled else '')
-                )
+                sum_info = nv.summarize_validation_report(rep, safe_repair_counts=repair_counts)
+                state['summary_text'] = sum_info['text']
+                summary_var.set(sum_info['text'])
                 _render_rows()
             app._post(_finish)
 
@@ -3791,5 +3895,295 @@ def open_collection_consistency(app):
     d.bind('<Destroy>', lambda e: _on_destroy() if e.widget is d else None)
     d.bind('<Escape>', lambda e: d.destroy())
     d._col_state = state
+    d._start = _start
+    return d
+
+
+# ---- Lossless Comic Archive Conversion & Save As Dialog (Milestone 1)
+def open_convert_archive_dialog(app, initial_books=None, save_as_mode=False):
+    """Open the lossless comic archive conversion dialog (CBZ / CBT targets only)."""
+    import archive_service
+
+    title = 'Save As (Convert Comic Archive Copy)' if save_as_mode else 'Convert Comic Archive (CBZ / CBT)'
+    d = _prep_dialog(app, title, 780, 520)
+    d.minsize(640, 420)
+
+    def _convertible_books(scope_val):
+        if initial_books is not None and scope_val == 'initial':
+            raw = list(initial_books)
+        elif scope_val == 'current':
+            raw = [app.cur] if app.cur else []
+        elif scope_val == 'selected':
+            sel_ids = app.tree.selection()
+            raw = [app.books[i] for i in sel_ids if i in app.books]
+        else:
+            raw = list(app.books.values())
+        return [b for b in raw if getattr(b, 'format_id', '') in ('cbz', 'cbt', 'cb7', 'cbr')]
+
+    default_scope = 'current' if save_as_mode else ('selected' if len(app.tree.selection()) > 1 else 'current')
+    scope_var = tk.StringVar(value=default_scope)
+    target_var = tk.StringVar(value='cbz')
+    dest_var = tk.StringVar(value='')
+    overwrite_var = tk.BooleanVar(value=False)
+    backup_var = tk.BooleanVar(value=True)
+    add_loaded_var = tk.BooleanVar(value=True)
+
+    cur_books = _convertible_books(default_scope)
+    if save_as_mode and cur_books:
+        src0 = cur_books[0].path
+        ext0 = '.cbz' if target_var.get() == 'cbz' else '.cbt'
+        cand0 = src0.with_suffix(ext0)
+        if cand0.resolve() == src0.resolve():
+            cand0 = src0.with_name(f'{src0.stem}_converted{ext0}')
+        dest_var.set(str(cand0))
+    elif cur_books:
+        dest_var.set(str(cur_books[0].path.parent))
+
+    # Reserve bottom action bar BEFORE expanding result view (High-DPI safe)
+    bt = ttk.Frame(d)
+    bt.pack(side='bottom', fill='x', padx=10, pady=(4, 10))
+    run_btn = ttk.Button(bt, text='Convert' if not save_as_mode else 'Save Converted Copy')
+    cancel_btn = ttk.Button(bt, text='Cancel', state='disabled')
+    close_btn = ttk.Button(bt, text='Close', command=d.destroy)
+    run_btn.pack(side='left', padx=(0, 6))
+    cancel_btn.pack(side='left', padx=(0, 6))
+    close_btn.pack(side='right')
+
+    # Top controls
+    opts = ttk.LabelFrame(d, text='Conversion Options')
+    opts.pack(fill='x', padx=10, pady=(8, 4))
+
+    r_scope = ttk.Frame(opts)
+    r_scope.pack(fill='x', padx=8, pady=(4, 2))
+    ttk.Label(r_scope, text='Scope:').pack(side='left', padx=(0, 6))
+    for val, lbl in (('current', 'Current comic'), ('selected', 'Selected comics'), ('all', 'All loaded comics')):
+        ttk.Radiobutton(r_scope, text=lbl, value=val, variable=scope_var).pack(side='left', padx=4)
+
+    r_tgt = ttk.Frame(opts)
+    r_tgt.pack(fill='x', padx=8, pady=2)
+    ttk.Label(r_tgt, text='Target format:').pack(side='left', padx=(0, 6))
+    ttk.Radiobutton(r_tgt, text='CBZ (ZIP)', value='cbz', variable=target_var).pack(side='left', padx=4)
+    ttk.Radiobutton(r_tgt, text='CBT (uncompressed TAR)', value='cbt', variable=target_var).pack(side='left', padx=4)
+    ttk.Label(
+        r_tgt, text='(RAR/CBR creation and direct CB7 writing are not supported)',
+        style='Muted.TLabel',
+    ).pack(side='left', padx=8)
+
+    r_dest = ttk.Frame(opts)
+    r_dest.pack(fill='x', padx=8, pady=2)
+    dest_lbl = ttk.Label(r_dest, text='Output file:' if save_as_mode else 'Output folder:')
+    dest_lbl.pack(side='left', padx=(0, 6))
+    ttk.Entry(r_dest, textvariable=dest_var).pack(side='left', fill='x', expand=True, padx=(0, 6))
+
+    def _browse_dest():
+        if save_as_mode:
+            ext = '.' + target_var.get()
+            out = filedialog.asksaveasfilename(
+                parent=d,
+                title='Save Converted Comic Archive',
+                defaultextension=ext,
+                filetypes=[(f'{target_var.get().upper()} archive', f'*{ext}')],
+                initialfile=(Path(dest_var.get()).name if dest_var.get() else f'converted{ext}'),
+            )
+            if out:
+                dest_var.set(out)
+        else:
+            out = filedialog.askdirectory(
+                parent=d,
+                title='Select Output Folder for Converted Archives',
+                initialdir=dest_var.get() or None,
+            )
+            if out:
+                dest_var.set(out)
+
+    ttk.Button(r_dest, text='Browse…', command=_browse_dest).pack(side='left')
+
+    r_flags = ttk.Frame(opts)
+    r_flags.pack(fill='x', padx=8, pady=(2, 6))
+    ttk.Checkbutton(r_flags, text='Allow overwriting existing destination files', variable=overwrite_var).pack(side='left', padx=(0, 10))
+    ttk.Checkbutton(r_flags, text='Back up overwritten destination (.bak)', variable=backup_var).pack(side='left', padx=(0, 10))
+    ttk.Checkbutton(r_flags, text='Add converted files to book list', variable=add_loaded_var).pack(side='left')
+
+    note_lbl = ttk.Label(
+        d,
+        text=archive_service.NON_PRESERVED_CONTAINER_NOTES,
+        style='Muted.TLabel',
+        wraplength=730,
+        justify='left',
+    )
+    note_lbl.pack(fill='x', padx=10, pady=(2, 4))
+
+    pb = ttk.Progressbar(d, mode='determinate')
+    pb.pack(fill='x', padx=10, pady=(2, 2))
+    status_var = tk.StringVar(value='Ready. Original source files are always preserved unchanged.')
+    ttk.Label(d, textvariable=status_var).pack(anchor='w', padx=10, pady=(0, 4))
+
+    tv_wrap = ttk.Frame(d)
+    tv_wrap.pack(fill='both', expand=True, padx=10, pady=(0, 4))
+    tv = ttk.Treeview(tv_wrap, columns=('src', 'status', 'files', 'detail'), show='headings')
+    for col, heading, wd in (
+        ('src', 'Source File', 220),
+        ('status', 'Status', 95),
+        ('files', 'Entries', 65),
+        ('detail', 'Details', 350),
+    ):
+        tv.heading(col, text=heading)
+        tv.column(col, width=wd, anchor='w')
+    vs = ttk.Scrollbar(tv_wrap, orient='vertical', command=tv.yview)
+    tv.configure(yscrollcommand=vs.set)
+    tv.pack(side='left', fill='both', expand=True)
+    vs.pack(side='right', fill='y')
+
+    state = {'run_id': 0, 'busy': False, 'cancel_event': None}
+
+    def _start():
+        if state['busy']:
+            return
+        sc = scope_var.get()
+        books = _convertible_books(sc)
+        if not books:
+            messagebox.showinfo(
+                'Convert Archive',
+                'No comic archives (CBZ, CBT, CB7, CBR) match the selected scope.',
+                parent=d,
+            )
+            return
+        dirty_names = [b.path.name for b in books if getattr(b, 'dirty', False)]
+        if dirty_names:
+            messagebox.showwarning(
+                'Unsaved changes',
+                'Save or discard pending metadata edits before converting:\n'
+                + '\n'.join(dirty_names[:10]),
+                parent=d,
+            )
+            return
+        raw_dest = dest_var.get().strip()
+        if not raw_dest:
+            messagebox.showwarning('Convert Archive', 'Choose a destination path first.', parent=d)
+            return
+        tgt = target_var.get()
+        items = []
+        if save_as_mode and len(books) == 1:
+            dst_p = Path(raw_dest)
+            if dst_p.suffix.lower() != f'.{tgt}':
+                dst_p = dst_p.with_suffix(f'.{tgt}')
+            items.append((books[0].path, dst_p))
+        else:
+            out_dir = Path(raw_dest)
+            for b in books:
+                dst_p = out_dir / f'{b.path.stem}.{tgt}'
+                if dst_p.resolve() == b.path.resolve():
+                    dst_p = out_dir / f'{b.path.stem}_converted.{tgt}'
+                items.append((b.path, dst_p))
+
+        do_overwrite = bool(overwrite_var.get())
+        do_backup = bool(backup_var.get())
+        do_add = bool(add_loaded_var.get())
+        try:
+            plan = archive_service.plan_archive_batch(items, tgt, overwrite=do_overwrite)
+        except Exception as exc:
+            messagebox.showwarning('Convert Archive', str(exc), parent=d)
+            return
+        if plan.conflicts:
+            detail = '\n'.join(f'• {c}' for c in plan.conflicts[:8])
+            if len(plan.conflicts) > 8:
+                detail += f'\n…and {len(plan.conflicts) - 8} more conflict(s).'
+            messagebox.showwarning(
+                'Conversion Plan Conflict',
+                'No files were written because the conversion plan contains conflicting paths:\n\n'
+                f'{detail}\n\n'
+                'Choose a different output folder or adjust the selected files and try again.',
+                parent=d,
+            )
+            return
+
+        state['run_id'] += 1
+        rid = state['run_id']
+        ev = threading.Event()
+        state['cancel_event'] = ev
+        state['busy'] = True
+        run_btn.config(state='disabled')
+        cancel_btn.config(state='normal')
+        tv.delete(*tv.get_children())
+        pb.configure(maximum=len(items), value=0)
+        status_var.set(f'Converting {len(items)} archive(s) to {tgt.upper()}…')
+
+        def _worker():
+            def _prog(cur, tot, name):
+                def _ui():
+                    if rid == state['run_id'] and d.winfo_exists():
+                        pb.configure(value=cur - 1, maximum=tot)
+                        status_var.set(f'Converting {cur} of {tot}: {name}…')
+                d.after(0, _ui)
+
+            results = archive_service.convert_archive_batch(
+                items,
+                tgt,
+                overwrite=do_overwrite,
+                backup=do_backup,
+                plan=plan,
+                cancel=ev.is_set,
+                progress=_prog,
+            )
+
+            def _done():
+                if rid != state['run_id'] or not d.winfo_exists():
+                    return
+                state['busy'] = False
+                run_btn.config(state='normal')
+                cancel_btn.config(state='disabled')
+                pb.configure(value=len(items))
+                converted_paths = []
+                counts = {'converted': 0, 'refused': 0, 'failed': 0, 'cancelled': 0}
+                warn_count = 0
+                for r in results:
+                    counts[r.status] = counts.get(r.status, 0) + 1
+                    label = r.status.upper()
+                    if r.committed and r.warning:
+                        label = 'CONVERTED (WARNING)'
+                        warn_count += 1
+                    tv.insert(
+                        '', 'end',
+                        values=(
+                            r.source.name,
+                            label,
+                            r.entry_count if r.status == 'converted' else '—',
+                            r.message,
+                        ),
+                    )
+                    if r.status == 'converted' and r.destination is not None:
+                        converted_paths.append(str(r.destination))
+                summary_txt = (
+                    f'Done: {counts["converted"]} converted, {counts["refused"]} refused, '
+                    f'{counts["failed"]} failed, {counts["cancelled"]} cancelled.'
+                )
+                if warn_count:
+                    summary_txt += f' ({warn_count} with post-commit warning.)'
+                status_var.set(summary_txt)
+                if do_add and converted_paths:
+                    app.load_paths(converted_paths)
+
+            d.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _cancel():
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+            status_var.set('Cancelling…')
+
+    run_btn.config(command=_start)
+    cancel_btn.config(command=_cancel)
+
+    def _on_destroy(_ev=None):
+        state['run_id'] += 1
+        ev = state.get('cancel_event')
+        if ev is not None:
+            ev.set()
+
+    d.bind('<Destroy>', lambda e: _on_destroy() if e.widget is d else None)
+    d.bind('<Escape>', lambda e: d.destroy())
+    d._conv_state = state
     d._start = _start
     return d

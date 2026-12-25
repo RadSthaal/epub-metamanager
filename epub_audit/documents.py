@@ -162,12 +162,21 @@ class Scan:
             and actual in self.types
             and self.types[actual] != "text/css"
         ):
-            r.issue(
-                "reference.stylesheet",
-                "Stylesheet target is not declared as text/css.",
-                n,
-                kind="advisory",
-            )
+            if self.types[actual] == "application/vnd.adobe-page-template+xml":
+                r.issue(
+                    "reference.page_template",
+                    "Legacy Adobe Page Template (XPGT) linked as stylesheet; valid legacy extension, not a CSS stylesheet.",
+                    n,
+                    kind="advisory",
+                    severity="info",
+                )
+            else:
+                r.issue(
+                    "reference.stylesheet",
+                    "Stylesheet target is not declared as text/css.",
+                    n,
+                    kind="advisory",
+                )
         if (
             role == "image"
             and actual in self.types

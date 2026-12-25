@@ -785,6 +785,11 @@ class Book:
         self.unknown = [(lab, rem) for _, lab, rem in opf.unknown]
         self.orig = copy.deepcopy(self.fields)
         self.cover_new, self.strip = None, False
+        try:
+            import document_protection
+            self.protection = document_protection.analyze_protection(self.path)
+        except Exception:
+            self.protection = None
 
     @property
     def dirty(self):
@@ -1224,6 +1229,9 @@ DEFAULTS = {
     'menu_hover_open': False,
     'epubcheck_jar': '',
     'java_path': '',
+    'epubcheck_verified_jar': '',
+    'epubcheck_verified_java': '',
+    'epubcheck_verified_detail': '',
     'presets': {},
     'geometry': '1240x800',
     'window_maximized': False,
@@ -1304,6 +1312,23 @@ def validate_settings(raw):
             if sk == 'filename_template' and not raw[sk].strip():
                 continue
             s[sk] = raw[sk]
+    # Retain EPUBCheck verified state ONLY when it matches the active configured pair.
+    v_jar = raw.get('epubcheck_verified_jar')
+    v_java = raw.get('epubcheck_verified_java')
+    v_det = raw.get('epubcheck_verified_detail')
+    if (
+        isinstance(v_jar, str) and isinstance(v_java, str)
+        and v_jar.strip() and v_java.strip()
+        and v_jar.strip() == s['epubcheck_jar'].strip()
+        and v_java.strip() == s['java_path'].strip()
+    ):
+        s['epubcheck_verified_jar'] = v_jar.strip()
+        s['epubcheck_verified_java'] = v_java.strip()
+        s['epubcheck_verified_detail'] = v_det if isinstance(v_det, str) else ''
+    else:
+        s['epubcheck_verified_jar'] = ''
+        s['epubcheck_verified_java'] = ''
+        s['epubcheck_verified_detail'] = ''
     if isinstance(raw.get('recent_dirs'), list):
         s['recent_dirs'] = [str(d) for d in raw['recent_dirs'] if isinstance(d, str) and d.strip()][:12]
     if isinstance(raw.get('normalization_custom_rules'), list):

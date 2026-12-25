@@ -1,16 +1,16 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:598a13ef-59b3-57d1-a3a5-17d773e622f7",
+  "serialNumber": "urn:uuid:eae434c4-99f0-53ce-825b-fe6a43594764",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-21T21:27:03Z",
+    "timestamp": "2026-12-25T14:33:28Z",
     "component": {
       "type": "application",
-      "bom-ref": "app:EPUB-MetaManager@1.0.0-beta.5",
+      "bom-ref": "app:EPUB-MetaManager@1.0.0-rc.1",
       "name": "EPUB MetaManager",
-      "version": "1.0.0-beta.5",
-      "description": "Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, and CBT metadata.",
+      "version": "1.0.0-rc.1",
+      "description": "Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, CBT, CB7, and CBR metadata.",
       "licenses": [
         {
           "license": {
@@ -31,6 +31,27 @@
     }
   },
   "components": [
+    {
+      "type": "library",
+      "bom-ref": "embedded:archive_service",
+      "name": "archive_service",
+      "version": "1.0.0-rc.1",
+      "description": "Shared bounded archive reading, security policies & lossless comic conversion",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "embedded-module"
+        }
+      ]
+    },
     {
       "type": "library",
       "bom-ref": "embedded:epub_audit",
@@ -79,6 +100,27 @@
       "name": "metadata_normalizer",
       "version": "0.2.1",
       "description": "Offline metadata normalization & collection analysis",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "embedded-module"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "embedded:epub_appearance",
+      "name": "epub_appearance",
+      "version": "0.1.0",
+      "description": "EPUB reading appearance planning, contrast evaluation & reversible overlay engine",
       "scope": "required",
       "licenses": [
         {
@@ -203,6 +245,48 @@
       "name": "pypdf",
       "version": "7.3.1",
       "purl": "pkg:pypi/pypdf@7.3.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "direct-runtime"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/tinycss2@1.5.1",
+      "name": "tinycss2",
+      "version": "1.5.1",
+      "purl": "pkg:pypi/tinycss2@1.5.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "direct-runtime"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/webencodings@0.6.1",
+      "name": "webencodings",
+      "version": "0.6.1",
+      "purl": "pkg:pypi/webencodings@0.6.1",
       "scope": "required",
       "licenses": [
         {

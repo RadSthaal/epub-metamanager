@@ -227,6 +227,10 @@ def preview(books, rules):
         f, notes = copy.deepcopy(b.fields), []
         caps = getattr(b, 'capabilities', None)
         fmt_lbl = getattr(b, 'format_label', 'this format')
+        if caps is not None and getattr(caps, 'is_read_only', False):
+            notes.append(f'Read-only format ({fmt_lbl}): convert to CBZ or CBT to apply batch edits (skipped)')
+            out.append((b, {}, notes))
+            continue
         for r in rules:
             op = r.get('op')
             target_k = 'author_sort' if op in ('swap_sort', 'gen_sort') else r.get('field')
