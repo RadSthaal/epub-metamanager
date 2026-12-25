@@ -395,18 +395,17 @@ def _validation_error_counts(outcomes) -> Counter[tuple[str, str, str, str]]:
 
 
 def _check_validation_outcomes(outcomes, requested_engine: str) -> tuple[bool, str, bool]:
-    """Return (ok, error_message, was_cancelled) verifying requested engines completed cleanly."""
-    expected = {'native', 'epubcheck'} if requested_engine == 'both' else {requested_engine}
-    seen: set[str] = set()
+    """Return (ok, error_message, was_cancelled) verifying exact requested engines completed cleanly."""
+    expected = ('native', 'epubcheck') if requested_engine == 'both' else (requested_engine,)
+    # Preserve cancellation classification even on partial outcome lists.
     for o in outcomes:
-        seen.add(o.engine)
         if o.cancelled:
             return False, f'Validation cancelled ({o.engine}).', True
+    if Counter(o.engine for o in outcomes) != Counter(expected):
+        return False, f'Validation engine coverage mismatch for {requested_engine!r}.', False
+    for o in outcomes:
         if not o.complete or o.status not in ('completed', 'completed_with_findings'):
             return False, f'Validation incomplete ({o.engine}: {o.status} - {o.summary}).', False
-    missing = expected - seen
-    if missing:
-        return False, f'Requested validation engine(s) did not execute: {sorted(missing)}.', False
     return True, '', False
 
 
@@ -841,6 +840,7 @@ def execute_batch_profile(
             val_before_errs = 0
             val_after_errs = 0
             pending_journals: list[Any] = []
+            mutating_op_ids: set[str] = set()
             dry_rename_fields: dict[str, Any] | None = None
             source_keys_all = {os.path.normcase(str(pf_i.path)) for pf_i in preflights}
 
@@ -911,6 +911,7 @@ def execute_batch_profile(
                         )
                         mutated_entries.update(k for k in before_meta_zip if k not in after_meta_zip)
                         mutated_entries.add('__metadata__')
+                        mutating_op_ids.add('metadata.flush')
                         cand_mutated = True
                     else:
                         dry_rename_fields = copy.deepcopy(cand_doc.fields)
@@ -1023,6 +1024,7 @@ def execute_batch_profile(
                         after_cand_digest = tx.Snapshot.read(cand_path).digest
                         if after_cand_digest != before_cand_digest:
                             cand_mutated = True
+                            mutating_op_ids.add(s.operation_id)
                             after_zip = _zip_entry_digests(cand_path)
                             mutated_entries.update(
                                 k for k, v in after_zip.items() if before_zip.get(k) != v
@@ -1050,6 +1052,7 @@ def execute_batch_profile(
                             cand_doc.save(backup=False, allow_signed=profile.policy.allow_signed_pdf)
                         else:
                             cand_doc.save(backup=False)
+                        mutating_op_ids.add('metadata.flush')
                         cand_mutated = True
                     except Exception as exc:
                         aborted_err = f'Metadata save failed on candidate: {exc}'
@@ -1239,7 +1242,8 @@ def execute_batch_profile(
                         tx._sync_dir(src.parent)
                     except OSError:
                         pass
-                if committed and final_post_digest_hex and pending_journals:
+                # Only register exact appearance recovery provenance when Appearance was the sole mutator.
+                if committed and final_post_digest_hex and pending_journals and mutating_op_ids == {'epub.appearance'}:
                     try:
                         import appearance_service as appsvc
                         for j in pending_journals:

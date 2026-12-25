@@ -641,45 +641,26 @@ def apply_content_edits(
         if cancel and cancel():
             raise tx.IntegrityError('Cancelled before applying content edits.')
 
-        base_errors: Counter[tuple[str, str, str, str]] = Counter()
-        jar_str = str(epubcheck_jar or '').strip()
-        java_str = str(java_path or 'java').strip() or 'java'
-        if require_epubcheck and not jar_str:
-            raise tx.IntegrityError(
-                'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
-            )
-        if validate_native or require_epubcheck or jar_str:
-            val_eng = 'both' if (validate_native and (jar_str or require_epubcheck)) else ('epubcheck' if (jar_str or require_epubcheck) else 'native')
-            base_out = native_validation.validate_single_document(
-                plan.path, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
-            )
-            for o in base_out:
-                if o.cancelled:
-                    raise tx.IntegrityError(f'Baseline validation cancelled ({o.engine}).')
-                if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                    raise tx.IntegrityError(f'Baseline validation failed ({o.engine}: {o.status} - {o.summary}).')
-                for d in o.diagnostics:
-                    if d.severity in ('fatal', 'error'):
-                        base_errors[(o.engine, d.id, d.resource, d.message)] += 1
+        policy = native_validation.resolve_validation_policy(
+            validate_native=validate_native,
+            require_epubcheck=require_epubcheck,
+            epubcheck_jar=epubcheck_jar,
+            java_path=java_path,
+            explicit_jar_key=True,
+        )
+        base_errors = native_validation.run_required_validation_gate(
+            plan.path, policy, stage='Baseline',
+        )
 
         with tx.sibling(plan.path, 'contentedit', '.epub') as tmp:
             changed_entries = apply_content_edits_to_zip(plan.path, tmp, selected)
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
 
-            if validate_native or require_epubcheck or jar_str:
-                cand_out = native_validation.validate_single_document(
-                    tmp, engine=val_eng, epubcheck_jar=jar_str, java_path=java_str,
+            if policy.enabled:
+                cand_errors = native_validation.run_required_validation_gate(
+                    tmp, policy, stage='Candidate',
                 )
-                cand_errors: Counter[tuple[str, str, str, str]] = Counter()
-                for o in cand_out:
-                    if o.cancelled:
-                        raise tx.IntegrityError(f'Candidate validation cancelled ({o.engine}).')
-                    if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                        raise tx.IntegrityError(f'Candidate validation failed ({o.engine}: {o.status} - {o.summary}).')
-                    for d in o.diagnostics:
-                        if d.severity in ('fatal', 'error'):
-                            cand_errors[(o.engine, d.id, d.resource, d.message)] += 1
                 new_errs = cand_errors - base_errors
                 if new_errs:
                     sample = sorted(new_errs.keys())[0]

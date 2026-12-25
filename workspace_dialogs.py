@@ -526,6 +526,29 @@ def open_content_editor_dialog(
             },
         }
 
+    def _ce_val_policy() -> tuple[bool, str, str]:
+        if not use_epubcheck.get():
+            return (False, '', 'java')
+        j_cur, jv_cur = _epubcheck_config(app)
+        return (True, j_cur, jv_cur)
+
+    def _on_ce_policy_changed(*_a) -> None:
+        new_pol = _ce_val_policy()
+        for lc, cfg_fn, op_id, inv_fn in (
+            (fr_lc, _fr_cfg, 'content.find_replace', _invalidate_fr_plan),
+            (rm_lc, _rm_cfg, 'content.remove_element', _invalidate_rm_plan),
+        ):
+            if lc.active_request is not None:
+                lc.invalidate('policy_changed')
+            elif lc.approved_plan is not None:
+                if not lc.rebind_stronger_policy(
+                    current_path=target_path, current_config=cfg_fn(),
+                    current_operation=op_id, new_policy=new_pol,
+                ):
+                    inv_fn()
+
+    use_epubcheck.trace_add('write', _on_ce_policy_changed)
+
     def _do_fr_plan() -> None:
         if state['running']:
             return
@@ -541,7 +564,8 @@ def open_content_editor_dialog(
         pol = _build_policy()
         repl = rep_var.get()
         cfg = _fr_cfg()
-        req = fr_lc.begin('content.find_replace', target_path, cfg)
+        val_pol = _ce_val_policy()
+        req = fr_lc.begin('content.find_replace', target_path, cfg, validation_policy=val_pol)
         cev = threading.Event()
         state['cancel_event'] = cev
         state['fr_plan'] = None
@@ -566,7 +590,7 @@ def open_content_editor_dialog(
                     status_var.set(f'Plan failed: {err}')
                     messagebox.showerror('Plan Edits Error', err, parent=d)
                     return
-                accepted = fr_lc.accept(req, pl, current_config=_fr_cfg())
+                accepted = fr_lc.accept(req, pl, current_config=_fr_cfg(), current_policy=_ce_val_policy())
                 _set_running(False)
                 if not accepted:
                     btn_fr_apply.config(state='disabled')
@@ -587,8 +611,18 @@ def open_content_editor_dialog(
     def _do_fr_apply() -> None:
         if state['running']:
             return
+        req_ec = bool(use_epubcheck.get())
+        jar_cur, java_cur = _epubcheck_config(app)
+        if req_ec and not jar_cur:
+            msg = 'Official EPUBCheck validation is unavailable: epubcheck.jar is not configured or not found.'
+            status_var.set(f'Apply refused: {msg}')
+            messagebox.showerror('Apply Edits Refused', msg, parent=d)
+            return
         cur_cfg = _fr_cfg()
-        pl, stale_err = fr_lc.verify_for_apply(current_path=target_path, current_config=cur_cfg)
+        pl, stale_err = fr_lc.verify_for_apply(
+            current_path=target_path, current_config=cur_cfg,
+            current_operation='content.find_replace', current_policy=(req_ec, jar_cur if req_ec else '', java_cur if req_ec else 'java'),
+        )
         if stale_err or pl is None:
             _invalidate_fr_plan()
             status_var.set(stale_err or 'Re-plan edits before applying.')
@@ -603,8 +637,7 @@ def open_content_editor_dialog(
             parent=d,
         ):
             return
-        req_ec = bool(use_epubcheck.get())
-        jar = jar_found if req_ec else ''
+        jar = jar_cur if req_ec else ''
         do_override = bool(override_ed.get())
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         cev = threading.Event()
@@ -616,7 +649,7 @@ def open_content_editor_dialog(
             try:
                 res = cedit.apply_content_edits(
                     pl, chosen, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
+                    epubcheck_jar=jar, java_path=java_cur, require_epubcheck=req_ec,
                     override_editorial=do_override, expected_params=cur_cfg, cancel=cev.is_set,
                 )
                 err = ''
@@ -896,7 +929,7 @@ def open_content_editor_dialog(
             return
         pol = _build_policy()
         cfg = _rm_cfg()
-        req = rm_lc.begin('content.remove_element', target_path, cfg)
+        req = rm_lc.begin('content.remove_element', target_path, cfg, validation_policy=_ce_val_policy())
         state['rm_plan'] = None
         state['rm_checked'].clear()
         _set_running(True)
@@ -919,7 +952,7 @@ def open_content_editor_dialog(
                     status_var.set(f'Removal plan failed: {err}')
                     messagebox.showerror('Removal Plan Error', err, parent=d)
                     return
-                accepted = rm_lc.accept(req, pl, current_config=_rm_cfg())
+                accepted = rm_lc.accept(req, pl, current_config=_rm_cfg(), current_policy=_ce_val_policy())
                 _set_running(False)
                 if not accepted:
                     btn_rm_apply.config(state='disabled')
@@ -948,8 +981,18 @@ def open_content_editor_dialog(
     def _do_rm_apply() -> None:
         if state['running']:
             return
+        req_ec = bool(use_epubcheck.get())
+        jar_cur, java_cur = _epubcheck_config(app)
+        if req_ec and not jar_cur:
+            msg = 'Official EPUBCheck validation is unavailable: epubcheck.jar is not configured or not found.'
+            status_var.set(f'Apply refused: {msg}')
+            messagebox.showerror('Apply Removal Refused', msg, parent=d)
+            return
         cur_cfg = _rm_cfg()
-        pl, stale_err = rm_lc.verify_for_apply(current_path=target_path, current_config=cur_cfg)
+        pl, stale_err = rm_lc.verify_for_apply(
+            current_path=target_path, current_config=cur_cfg,
+            current_operation='content.remove_element', current_policy=(req_ec, jar_cur if req_ec else '', java_cur if req_ec else 'java'),
+        )
         if stale_err or pl is None:
             _invalidate_rm_plan()
             status_var.set(stale_err or 'Re-plan removal before applying.')
@@ -963,8 +1006,7 @@ def open_content_editor_dialog(
             parent=d,
         ):
             return
-        req_ec = bool(use_epubcheck.get())
-        jar = jar_found if req_ec else ''
+        jar = jar_cur if req_ec else ''
         do_override = bool(override_ed.get())
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         _set_running(True)
@@ -974,7 +1016,7 @@ def open_content_editor_dialog(
             try:
                 res = cedit.apply_content_edits(
                     pl, chosen, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
+                    epubcheck_jar=jar, java_path=java_cur, require_epubcheck=req_ec,
                     override_editorial=do_override, expected_params=cur_cfg,
                 )
                 err = ''
@@ -1157,10 +1199,31 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
                 state['checked'].add(rid)
         _render_rows()
 
+    def _rep_val_policy() -> tuple[bool, str, str]:
+        if not use_epubcheck.get():
+            return (False, '', 'java')
+        j_cur, jv_cur = _epubcheck_config(app)
+        return (True, j_cur, jv_cur)
+
+    def _on_rep_policy_changed(*_a) -> None:
+        if rep_lc.active_request is not None:
+            rep_lc.invalidate('policy_changed')
+        elif rep_lc.approved_plan is not None:
+            if not rep_lc.rebind_stronger_policy(
+                current_path=target_path, current_config={'op': 'epub.repair'},
+                current_operation='epub.repair', new_policy=_rep_val_policy(),
+            ):
+                state['plan'] = None
+                state['checked'].clear()
+                _render_rows()
+                status_var.set('Validation policy changed — re-scan EPUB before applying repairs.')
+
+    use_epubcheck.trace_add('write', _on_rep_policy_changed)
+
     def _do_scan() -> None:
         if state['running']:
             return
-        req = rep_lc.begin('epub.repair', target_path, {'op': 'epub.repair'})
+        req = rep_lc.begin('epub.repair', target_path, {'op': 'epub.repair'}, validation_policy=_rep_val_policy())
         state['plan'] = None
         state['checked'].clear()
         state['running'] = True
@@ -1186,7 +1249,7 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
                     status_var.set(f'Scan failed: {err}')
                     messagebox.showerror('EPUB Repair Error', err, parent=d)
                     return
-                if not rep_lc.accept(req, pl, current_config={'op': 'epub.repair'}):
+                if not rep_lc.accept(req, pl, current_config={'op': 'epub.repair'}, current_policy=_rep_val_policy()):
                     btn_apply.config(state='disabled')
                     status_var.set('Repair scan superseded or cancelled — results discarded.')
                     return
@@ -1204,7 +1267,17 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
     def _do_apply() -> None:
         if state['running']:
             return
-        pl, stale_err = rep_lc.verify_for_apply(current_path=target_path, current_config={'op': 'epub.repair'})
+        req_ec = bool(use_epubcheck.get())
+        jar_cur, java_cur = _epubcheck_config(app)
+        if req_ec and not jar_cur:
+            msg = 'Official EPUBCheck validation is unavailable: epubcheck.jar is not configured or not found.'
+            status_var.set(f'Apply refused: {msg}')
+            messagebox.showerror('EPUB Repair Refused', msg, parent=d)
+            return
+        pl, stale_err = rep_lc.verify_for_apply(
+            current_path=target_path, current_config={'op': 'epub.repair'},
+            current_operation='epub.repair', current_policy=(req_ec, jar_cur if req_ec else '', java_cur if req_ec else 'java'),
+        )
         if stale_err or pl is None:
             rep_lc.invalidate('stale')
             state['plan'] = None
@@ -1221,8 +1294,7 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
             parent=d,
         ):
             return
-        req_ec = bool(use_epubcheck.get())
-        jar = jar_found if req_ec else ''
+        jar = jar_cur if req_ec else ''
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         cev = threading.Event()
         state['cancel_event'] = cev
@@ -1236,7 +1308,7 @@ def open_epub_repair_dialog(app: Any, book_or_path: Any, parent: Any = None) -> 
             try:
                 res = erep.apply_epub_repairs(
                     pl, chosen, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, java_path=_java_found, require_epubcheck=req_ec,
+                    epubcheck_jar=jar, java_path=java_cur, require_epubcheck=req_ec,
                     cancel=cev.is_set,
                 )
                 err = ''
@@ -1449,17 +1521,21 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         if opt_err or opts is None:
             messagebox.showwarning('Invalid Settings', opt_err, parent=d)
             return
-        opts_key = {
-            'mode': opts['mode'],
-            'quality': opts['quality'],
-            'max_dimension': opts['max_dimension'],
-            'allow_webp': bool(opts['allow_webp']),
-        }
+        opts_key = iopt.normalize_optimize_options(
+            mode=opts['mode'],
+            quality=opts['quality'],
+            max_dimension=opts['max_dimension'],
+            allow_webp=opts['allow_webp'],
+            approve_lossy=opts['approve_lossy'],
+        )
         exp_snap = None
         exp_opts = None
         req = None
         if not dry_run:
-            approved, stale_err = opt_lc.verify_for_apply(current_path=target_path, current_config=opts_key)
+            approved, stale_err = opt_lc.verify_for_apply(
+                current_path=target_path, current_config=opts_key,
+                current_operation='epub.optimize_images', current_policy=(False, '', 'java'),
+            )
             if stale_err or approved is None:
                 _invalidate_opt_preview()
                 status_var.set(stale_err or 'Run Dry Run Preview before applying optimizations.')
@@ -1485,7 +1561,10 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
             except Exception as exc:
                 messagebox.showerror('Image Optimization Error', str(exc), parent=d)
                 return
-            req = opt_lc.begin('epub.optimize_images', target_path, opts_key, revision=exp_snap.digest.hex())
+            req = opt_lc.begin(
+                'epub.optimize_images', target_path, opts_key,
+                validation_policy=(False, '', 'java'), revision=exp_snap.digest.hex(),
+            )
             state['last_report'] = None
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         cev = threading.Event()
@@ -1508,8 +1587,9 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                     dry_run=dry_run,
                     backup=do_backup,
                     validate_native=True,
-                    expected_snapshot=(exp_snap if not dry_run else None),
+                    expected_snapshot=exp_snap,
                     expected_options=(exp_opts if not dry_run else None),
+                    expected_resources=(None if dry_run else last.resource_keys),
                     cancel=cev.is_set,
                 )
                 err = ''
@@ -1531,15 +1611,19 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                 if dry_run:
                     cur_opts, cur_err = _read_opts()
                     cur_key = (
-                        {
-                            'mode': cur_opts['mode'],
-                            'quality': cur_opts['quality'],
-                            'max_dimension': cur_opts['max_dimension'],
-                            'allow_webp': bool(cur_opts['allow_webp']),
-                        }
+                        iopt.normalize_optimize_options(
+                            mode=cur_opts['mode'],
+                            quality=cur_opts['quality'],
+                            max_dimension=cur_opts['max_dimension'],
+                            allow_webp=cur_opts['allow_webp'],
+                            approve_lossy=cur_opts['approve_lossy'],
+                        )
                         if not cur_err and cur_opts is not None else None
                     )
-                    if cur_key is None or not opt_lc.accept(req, (rep, exp_snap, opts_key), current_config=cur_key):
+                    if cur_key is None or not opt_lc.accept(
+                        req, (rep, exp_snap, opts_key), current_config=cur_key,
+                        current_policy=(False, '', 'java'),
+                    ):
                         state['last_report'] = None
                         btn_apply.config(state='disabled')
                         status_var.set('Optimization settings changed during preview — outdated results discarded.')
@@ -1600,7 +1684,7 @@ def open_image_optimizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
         if had:
             status_var.set('Optimization settings changed — run Dry Run Preview before applying.')
 
-    for _v in (mode_var, quality_var, max_dim_var, allow_webp_var):
+    for _v in (mode_var, quality_var, max_dim_var, allow_webp_var, approve_lossy_var):
         _v.trace_add('write', _invalidate_opt_preview)
 
     def _cancel_opt() -> None:
@@ -1663,10 +1747,30 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
     det_txt.pack(side='left', fill='both', expand=True, padx=6, pady=6)
     vs.pack(side='right', fill='y', pady=6)
 
+    def _mod_val_policy() -> tuple[bool, str, str]:
+        if not use_epubcheck.get():
+            return (False, '', 'java')
+        j_cur, jv_cur = _epubcheck_config(app)
+        return (True, j_cur, jv_cur)
+
+    def _on_mod_policy_changed(*_a) -> None:
+        if mod_lc.active_request is not None:
+            mod_lc.invalidate('policy_changed')
+        elif mod_lc.approved_plan is not None:
+            if not mod_lc.rebind_stronger_policy(
+                current_path=target_path, current_config={'op': 'epub.modernize'},
+                current_operation='epub.modernize', new_policy=_mod_val_policy(),
+            ):
+                state['plan'] = None
+                btn_mod.config(state='disabled')
+                status_var.set('Validation policy changed — re-evaluate EPUB before modernizing.')
+
+    use_epubcheck.trace_add('write', _on_mod_policy_changed)
+
     def _do_eval() -> None:
         if state['running']:
             return
-        req = mod_lc.begin('epub.modernize', target_path, {'op': 'epub.modernize'})
+        req = mod_lc.begin('epub.modernize', target_path, {'op': 'epub.modernize'}, validation_policy=_mod_val_policy())
         state['plan'] = None
         state['running'] = True
         btn_eval.config(state='disabled')
@@ -1691,7 +1795,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
                     status_var.set(f'Evaluation failed: {err}')
                     _set_text_readonly(det_txt, err)
                     return
-                if not mod_lc.accept(req, pl, current_config={'op': 'epub.modernize'}):
+                if not mod_lc.accept(req, pl, current_config={'op': 'epub.modernize'}, current_policy=_mod_val_policy()):
                     btn_mod.config(state='disabled')
                     status_var.set('Modernization evaluation superseded or cancelled — results discarded.')
                     return
@@ -1719,7 +1823,17 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
     def _do_modernize() -> None:
         if state['running']:
             return
-        pl, stale_err = mod_lc.verify_for_apply(current_path=target_path, current_config={'op': 'epub.modernize'})
+        req_ec = bool(use_epubcheck.get())
+        jar_cur, java_cur = _epubcheck_config(app)
+        if req_ec and not jar_cur:
+            msg = 'Official EPUBCheck validation is unavailable: epubcheck.jar is not configured or not found.'
+            status_var.set(f'Modernization refused: {msg}')
+            messagebox.showerror('Modernization Error', msg, parent=d)
+            return
+        pl, stale_err = mod_lc.verify_for_apply(
+            current_path=target_path, current_config={'op': 'epub.modernize'},
+            current_operation='epub.modernize', current_policy=(req_ec, jar_cur if req_ec else '', java_cur if req_ec else 'java'),
+        )
         if stale_err or pl is None or not pl.eligible:
             mod_lc.invalidate('stale')
             state['plan'] = None
@@ -1734,8 +1848,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
             parent=d,
         ):
             return
-        req_ec = bool(use_epubcheck.get())
-        jar = jar_found if req_ec else ''
+        jar = jar_cur if req_ec else ''
         do_backup = bool((getattr(app, 'settings', {}) or {}).get('backup', True))
         cev = threading.Event()
         state['cancel_event'] = cev
@@ -1749,7 +1862,7 @@ def open_epub_modernizer_dialog(app: Any, book_or_path: Any, parent: Any = None)
             try:
                 res = emod.modernize_epub2_to_epub3(
                     pl, backup=do_backup, validate_native=True,
-                    epubcheck_jar=jar, java_path=java_found,
+                    epubcheck_jar=jar, java_path=java_cur,
                     reject_new_errors=True, require_epubcheck=req_ec, cancel=cev.is_set,
                 )
                 err = ''

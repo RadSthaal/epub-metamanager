@@ -598,6 +598,12 @@ def open_appearance_editor(app, book_or_path, parent=None):
             _invalidate_plan('Appearance settings changed — click Plan Changes to review updated proposals before applying.')
         _render_visual_preview()
 
+    def _plan_policy() -> tuple[bool, str, str]:
+        if not use_epubcheck.get():
+            return (False, '', 'java')
+        jar, java = _ec_paths()
+        return (True, jar, java)
+
     def _do_plan():
         for w in prop_inner.winfo_children():
             w.destroy()
@@ -618,9 +624,10 @@ def open_appearance_editor(app, book_or_path, parent=None):
                 'epub.appearance',
                 target_path,
                 cfg,
+                validation_policy=_plan_policy(),
                 revision=planned.source_snapshot.digest.hex(),
             )
-            if not plan_lc.accept(req, planned, current_config=_build_cfg()):
+            if not plan_lc.accept(req, planned, current_config=_build_cfg(), current_policy=_plan_policy()):
                 _invalidate_plan('Appearance settings changed while planning — please re-plan.')
                 return
             state['planned'] = planned
@@ -701,6 +708,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
             return
         verified_plan, stale_err = plan_lc.verify_for_apply(
             current_path=target_path, current_config=cur_cfg,
+            current_operation='epub.appearance', current_policy=_plan_policy(),
         )
         if stale_err or verified_plan is None:
             _invalidate_plan(stale_err or 'Plan is no longer current — click Plan Changes to re-plan.')
@@ -785,8 +793,10 @@ def open_appearance_editor(app, book_or_path, parent=None):
             _reload_if_supported(app, target_path)
             _render_visual_preview()
         except Exception as exc:
-            status_var.set(f'Restore refused/failed: {exc}')
-            messagebox.showerror('Restore Appearance Error', str(exc), parent=d)
+            err_txt = str(exc)
+            title = 'Restore Appearance Refused' if isinstance(exc, appsvc.tx.IntegrityError) else 'Restore Appearance Error'
+            status_var.set(f'Restore refused: {err_txt}')
+            messagebox.showerror(title, err_txt, parent=d)
 
     def _do_batch():
         try:
@@ -859,6 +869,7 @@ def open_appearance_editor(app, book_or_path, parent=None):
 
     for v in (mode_var, theme_var, dark_var, profile_var, size_var, lh_var, margin_var, ctrl_colors, ctrl_typo, ctrl_spacing, ctrl_margins):
         v.trace_add('write', _on_setting_changed)
+    use_epubcheck.trace_add('write', _on_setting_changed)
     preview_tone_var.trace_add('write', _render_visual_preview)
     chapter_cb.bind('<<ComboboxSelected>>', _render_visual_preview)
     view_cb.bind('<<ComboboxSelected>>', _apply_view_mode)

@@ -907,6 +907,39 @@ def resolve_validation_policy(
     )
 
 
+def validate_gate_outcomes(
+    outcomes,
+    policy: ValidationPolicy,
+    *,
+    stage: str,
+    cancel_exc_factory: Callable[[str], Exception] | None = None,
+):
+    """Validate exact engine coverage, completion, and cancellation; return error-count Counter."""
+    from collections import Counter
+    import persistence as tx
+
+    # Preserve cancellation classification even when outcome list is partial.
+    for o in outcomes:
+        if o.cancelled:
+            msg = f"{stage} validation cancelled ({o.engine})."
+            if cancel_exc_factory is not None:
+                raise cancel_exc_factory(msg)
+            raise tx.IntegrityError(msg)
+    expected = ("native", "epubcheck") if policy.engine == "both" else (policy.engine,)
+    if Counter(o.engine for o in outcomes) != Counter(expected):
+        raise tx.IntegrityError(f"{stage} validation engine coverage mismatch.")
+    errors: Counter[tuple[str, str, str, str]] = Counter()
+    for o in outcomes:
+        if not o.complete or o.status not in ("completed", "completed_with_findings"):
+            raise tx.IntegrityError(
+                f"{stage} validation did not complete ({o.engine}: {o.status} - {o.summary})."
+            )
+        for d in o.diagnostics:
+            if d.severity in ("fatal", "error"):
+                errors[(o.engine, d.id, d.resource, d.message)] += 1
+    return errors
+
+
 def run_required_validation_gate(
     path: Path | str,
     policy: ValidationPolicy,
@@ -934,18 +967,4 @@ def run_required_validation_gate(
         limits=limits,
         cancel_event=cancel_event,
     )
-    errors: Counter[tuple[str, str, str, str]] = Counter()
-    for o in outcomes:
-        if o.cancelled:
-            msg = f"{stage} validation cancelled ({o.engine})."
-            if cancel_exc_factory is not None:
-                raise cancel_exc_factory(msg)
-            raise tx.IntegrityError(msg)
-        if not o.complete or o.status not in ("completed", "completed_with_findings"):
-            raise tx.IntegrityError(
-                f"{stage} validation did not complete ({o.engine}: {o.status} - {o.summary})."
-            )
-        for d in o.diagnostics:
-            if d.severity in ("fatal", "error"):
-                errors[(o.engine, d.id, d.resource, d.message)] += 1
-    return errors
+    return validate_gate_outcomes(outcomes, policy, stage=stage, cancel_exc_factory=cancel_exc_factory)

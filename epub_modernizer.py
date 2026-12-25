@@ -382,50 +382,25 @@ def modernize_epub2_to_epub3(
 
             tx._sync(tmp)
             cand_snap = tx.Snapshot.read(tmp)
-            jar_str = str(epubcheck_jar or '').strip()
-            java_str = str(java_path or 'java').strip() or 'java'
-            if require_epubcheck and not jar_str:
-                raise tx.IntegrityError(
-                    'Baseline validation failed (epubcheck: unavailable - Official EPUBCheck JAR is not configured or not found.).'
-                )
-            if validate_native or require_epubcheck or jar_str:
-                eng = 'both' if (validate_native and (jar_str or require_epubcheck)) else ('epubcheck' if (jar_str or require_epubcheck) else 'native')
-                expected_engs = {'native', 'epubcheck'} if eng == 'both' else {eng}
-
+            policy = native_validation.resolve_validation_policy(
+                validate_native=validate_native,
+                require_epubcheck=require_epubcheck,
+                epubcheck_jar=epubcheck_jar,
+                java_path=java_path,
+                explicit_jar_key=True,
+            )
+            if policy.enabled:
                 class _CancelShim:
                     def is_set(self) -> bool:
                         return bool(cancel and cancel())
 
                 cancel_ev = _CancelShim() if cancel is not None else None
-
-                def _run_gate(target_path: Path, label: str) -> Counter[tuple[str, str, str, str]]:
-                    outcomes = native_validation.validate_single_document(
-                        target_path,
-                        engine=eng,
-                        epubcheck_jar=jar_str,
-                        java_path=java_str,
-                        cancel_event=cancel_ev,
-                    )
-                    seen_engs: set[str] = set()
-                    errs: Counter[tuple[str, str, str, str]] = Counter()
-                    for o in outcomes:
-                        seen_engs.add(o.engine)
-                        if o.cancelled:
-                            raise tx.IntegrityError(f'{label} validation cancelled ({o.engine}).')
-                        if not o.complete or o.status not in ('completed', 'completed_with_findings'):
-                            raise tx.IntegrityError(f'{label} validation failed ({o.engine}: {o.status} - {o.summary}).')
-                        for d in o.diagnostics:
-                            if d.severity in ('fatal', 'error'):
-                                errs[(o.engine, d.id, d.resource, d.message)] += 1
-                    missing_engs = sorted(expected_engs - seen_engs)
-                    if missing_engs:
-                        raise tx.IntegrityError(
-                            f'{label} validation did not execute requested engine(s): {", ".join(missing_engs)}.'
-                        )
-                    return errs
-
-                base_errs = _run_gate(plan.path, 'Baseline')
-                cand_errs = _run_gate(tmp, 'Candidate')
+                base_errs = native_validation.run_required_validation_gate(
+                    plan.path, policy, stage='Baseline', cancel_event=cancel_ev,
+                )
+                cand_errs = native_validation.run_required_validation_gate(
+                    tmp, policy, stage='Candidate', cancel_event=cancel_ev,
+                )
                 new_errs = cand_errs - base_errs
                 if reject_new_errors and new_errs:
                     sample = sorted(new_errs.keys())[0]
