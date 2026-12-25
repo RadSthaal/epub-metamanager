@@ -355,3 +355,287 @@ def test_b1r_image_transformation_reporting(tmp_path):
     # 5. Unchanged tiny PNG produces zero proposals
     ep_tiny = _make_epub(tmp_path / 'tiny.epub', tiny_png=True)
     assert not iopt.optimize_epub_images(ep_tiny, mode='lossless', dry_run=True).items
+
+
+def _make_epub2_legacy(path: Path) -> Path:
+    """Create a minimal valid EPUB 2.0 fixture suitable for epub.modernize."""
+    opf = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">'
+        '<dc:identifier id="uid">urn:uuid:33333333-4444-5555-6666-777777777777</dc:identifier>'
+        '<dc:title>Legacy EPUB2</dc:title><dc:language>en</dc:language>'
+        '</metadata><manifest>'
+        '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+        '<item id="one" href="one.xhtml" media-type="application/xhtml+xml"/>'
+        '</manifest><spine toc="ncx"><itemref idref="one"/></spine></package>'
+    ).encode('utf-8')
+    ncx = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+        '<head><meta name="dtb:uid" content="urn:uuid:33333333-4444-5555-6666-777777777777"/></head>'
+        '<docTitle><text>Legacy EPUB2</text></docTitle>'
+        '<navMap><navPoint id="np1" playOrder="1"><navLabel><text>One</text></navLabel>'
+        '<content src="one.xhtml"/></navPoint></navMap></ncx>'
+    ).encode('utf-8')
+    ch = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head>'
+        '<body><h1>One</h1><p>Legacy chapter.</p></body></html>'
+    ).encode('utf-8')
+    with zipfile.ZipFile(path, 'w') as zf:
+        zf.writestr('mimetype', b'application/epub+zip', zipfile.ZIP_STORED)
+        zf.writestr(
+            'META-INF/container.xml',
+            b'<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">'
+            b'<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr('OEBPS/content.opf', opf)
+        zf.writestr('OEBPS/toc.ncx', ncx)
+        zf.writestr('OEBPS/one.xhtml', ch)
+    return path
+
+
+@pytest.mark.parametrize('operation', ['epub.optimize_images', 'content.cleanup'])
+@pytest.mark.parametrize('response', ['clean', 'failed', 'missing_no_mock', 'regression'])
+def test_r3f_nonvalidating_mutators_enforce_required_epubcheck(tmp_path, monkeypatch, operation, response):
+    ep = _make_epub(
+        tmp_path / f'{operation}_{response}.epub',
+        body_text='Blue moon <a href="http://example.invalid/promo">Promo</a> over the lake.',
+    )
+    orig_sha = _sha256(ep)
+    jar = tmp_path / 'required.jar'
+    if response != 'missing_no_mock':
+        jar.write_bytes(b'placeholder')
+
+    params = (
+        {'mode': 'custom', 'max_dimension': 160, 'approve_lossy': True}
+        if operation == 'epub.optimize_images'
+        else {'domains': ['example.invalid']}
+    )
+    params.update(require_epubcheck=True, epubcheck_jar=str(jar), java_path=sys.executable)
+    prof = _profile((operation, params))
+
+    # Persist and re-import through public store API to mirror real profile execution.
+    store = bp.ProfileStore(tmp_path / 'profiles.json')
+    store.put(prof)
+    store.export_profile(prof.profile_id, tmp_path / 'export.json')
+    prof = bp.ProfileStore(tmp_path / 'imported.json').import_profile(tmp_path / 'export.json')
+
+    calls: list[str] = []
+    if response != 'missing_no_mock':
+        def _cli(path, jar_path='', **kw):
+            h = _sha256(Path(path))
+            calls.append(h)
+            if response == 'failed':
+                return {'ok': False, 'error': 'Deterministic validator failure'}
+            bad = response == 'regression' and h != orig_sha
+            return {
+                'ok': True, 'tool_version': 'SIM', 'counts': {'ERROR': int(bad)},
+                'diagnostics': (
+                    [{'code': 'RSC-005', 'path': 'OEBPS/content.opf', 'message': 'Synthetic regression', 'severity': 'ERROR'}]
+                    if bad else []
+                ),
+            }
+        monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _cli)
+
+    res = bp.execute_batch_profile(prof, [ep], dry_run=False)
+    out = res.documents[0]
+    if response == 'clean':
+        assert out.committed
+        final_sha = _sha256(ep)
+        assert final_sha != orig_sha
+        assert orig_sha in calls and final_sha in calls
+        assert _sha256(out.backup_path) == orig_sha
+        before_m = _members(out.backup_path)
+        after_m = _members(ep)
+        changed = {k for k in before_m if before_m[k] != after_m.get(k)}
+        assert changed
+        if operation == 'content.cleanup':
+            assert b'example.invalid' not in after_m['OEBPS/one.xhtml']
+    else:
+        assert not out.committed
+        assert _sha256(ep) == orig_sha
+        assert not list(tmp_path.glob(f'{ep.name}.bak*'))
+
+
+def test_r3f_policy_tool_pair_mismatch_refuses_relabeling(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    ep = _make_epub(tmp_path / 'tool_pair.epub')
+    orig_sha = _sha256(ep)
+    jar = _fake_jar(tmp_path)
+    prof = _profile(('epub.appearance', {'mode': 'forced', 'theme': 'dark', 'require_epubcheck': True, 'epubcheck_jar': str(jar)}))
+    prof = replace(prof, policy=replace(prof.policy, java_path='/required-java'))
+    prof = bp.validate_profile_dict(prof.to_dict())
+
+    def _cli(path, jar_path='', **kw):
+        if kw.get('java_path') == '/required-java':
+            return {'ok': False, 'error': 'Required Java configuration failed'}
+        return {'ok': True, 'tool_version': 'SIM', 'counts': {'ERROR': 0}, 'diagnostics': []}
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _cli)
+    res = bp.execute_batch_profile(prof, [ep], settings={'java_path': sys.executable}, dry_run=False)
+    out = res.documents[0]
+    assert not out.committed
+    assert _sha256(ep) == orig_sha
+    assert not list(tmp_path.glob(f'{ep.name}.bak*'))
+
+
+def test_r3f_post_internal_validation_candidate_mutation_refused(tmp_path, monkeypatch):
+    ep = _make_epub(tmp_path / 'post_inner.epub')
+    orig_sha = _sha256(ep)
+    jar = _fake_jar(tmp_path)
+    prof = _profile(('epub.appearance', {'mode': 'forced', 'theme': 'dark', 'require_epubcheck': True, 'epubcheck_jar': str(jar), 'java_path': sys.executable}))
+
+    def _cli(path, jar_path='', **kw):
+        return {'ok': True, 'tool_version': 'SIM', 'counts': {'ERROR': 0}, 'diagnostics': []}
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _cli)
+    real_replace = tx.os.replace
+    mutated = []
+
+    def _hook(src, dst, *args, **kw):
+        result = real_replace(src, dst, *args, **kw)
+        dst_p = Path(dst)
+        if Path(src).name.startswith('.appearance-') and dst_p.parent.name.startswith('epubmm-batch-'):
+            with zipfile.ZipFile(dst_p, 'a') as zf:
+                zf.comment = b'external change after internal validation'
+            mutated.append(_sha256(dst_p))
+        return result
+
+    monkeypatch.setattr(tx.os, 'replace', _hook)
+    res = bp.execute_batch_profile(prof, [ep], dry_run=False)
+    out = res.documents[0]
+    assert mutated
+    assert not out.committed
+    assert 'changed after internal validation' in out.summary
+    assert _sha256(ep) == orig_sha
+    assert not list(tmp_path.glob(f'{ep.name}.bak*'))
+
+
+def test_r3f_modernizer_cannot_weaken_profile_comparison_and_existing_errors_reported(tmp_path, monkeypatch):
+    jar = _fake_jar(tmp_path)
+
+    # Part A: Stricter enclosing profile comparison must reject new errors even when modernizer param is False.
+    ep2 = _make_epub2_legacy(tmp_path / 'legacy.epub')
+    orig2 = _sha256(ep2)
+    prof_mod = _profile(
+        ('epub.modernize', {'require_epubcheck': True, 'epubcheck_jar': str(jar), 'java_path': sys.executable, 'reject_new_errors': False}),
+        reject_new_errors=True,
+    )
+    prof_mod = bp.validate_profile_dict(prof_mod.to_dict())
+    assert prof_mod.policy.reject_new_errors is True
+
+    mod_calls: list[tuple[str, bool]] = []
+
+    def _mod_cli(path, jar_path='', **kw):
+        h = _sha256(Path(path))
+        bad = h != orig2
+        mod_calls.append((h, bad))
+        return {
+            'ok': True, 'tool_version': 'SIM', 'counts': {'ERROR': int(bad)},
+            'diagnostics': (
+                [{'code': 'RSC-005', 'path': 'OEBPS/content.opf', 'message': 'Synthetic regression', 'severity': 'ERROR'}]
+                if bad else []
+            ),
+        }
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _mod_cli)
+    r_mod = bp.execute_batch_profile(prof_mod, [ep2], dry_run=False)
+    assert any(bad for _, bad in mod_calls)
+    assert not r_mod.documents[0].committed
+    assert _sha256(ep2) == orig2
+    assert not list(tmp_path.glob(f'{ep2.name}.bak*'))
+
+    # Part B: Identical pre-existing error permits commit in 2 calls and preserves actual error counts.
+    ep_exist = _make_epub(tmp_path / 'existing_err.epub')
+    orig_e = _sha256(ep_exist)
+    exist_calls: list[str] = []
+
+    def _exist_cli(path, jar_path='', **kw):
+        exist_calls.append(_sha256(Path(path)))
+        return {
+            'ok': True, 'tool_version': 'SIM', 'counts': {'ERROR': 1},
+            'diagnostics': [{'code': 'RSC-005', 'path': 'OEBPS/content.opf', 'message': 'Existing error', 'severity': 'ERROR'}],
+        }
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _exist_cli)
+    prof_app = _profile(('epub.appearance', {'mode': 'forced', 'theme': 'dark', 'require_epubcheck': True, 'epubcheck_jar': str(jar), 'java_path': sys.executable}))
+    r_app = bp.execute_batch_profile(prof_app, [ep_exist], dry_run=False)
+    out_app = r_app.documents[0]
+    assert out_app.committed
+    assert len(exist_calls) == 2
+    assert exist_calls[0] == orig_e
+    assert exist_calls[1] == _sha256(ep_exist)
+    assert out_app.validation_errors_before >= 1
+    assert out_app.validation_errors_after >= 1
+
+
+@pytest.mark.skipif(
+    not OFFICIAL_EPUBCHECK_JAR.is_file() or shutil.which('java') is None,
+    reason='Official EPUBCheck v5.4.0 JAR or Java not available',
+)
+def test_r3f_official_epubcheck_mandatory_mutator_workflows(tmp_path, monkeypatch):
+    """Run REAL official EPUBCheck v5.4.0 on optimize_images and content.cleanup mandatory profiles."""
+    java_bin = shutil.which('java') or 'java'
+    real_cli = dialogs.run_epubcheck_cli
+
+    # 1. Image optimization with mandatory official EPUBCheck v5.4.0
+    ep_img = _make_epub(tmp_path / 'official_img.epub')
+    orig_img = _sha256(ep_img)
+    img_hashes: list[str] = []
+
+    def _spy_img(path, jar_path='', java_path='', timeout=120, cancel_event=None, proc_holder=None):
+        img_hashes.append(_sha256(Path(path)))
+        return real_cli(
+            path, jar_path=jar_path, java_path=java_path,
+            timeout=timeout, cancel_event=cancel_event, proc_holder=proc_holder,
+        )
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _spy_img)
+    prof_img = _profile(('epub.optimize_images', {
+        'mode': 'custom', 'max_dimension': 160, 'approve_lossy': True,
+        'require_epubcheck': True, 'epubcheck_jar': str(OFFICIAL_EPUBCHECK_JAR), 'java_path': java_bin,
+    }))
+    res_img = bp.execute_batch_profile(prof_img, [ep_img], dry_run=False)
+    out_img = res_img.documents[0]
+    assert out_img.committed, res_img.to_text()
+    final_img = _sha256(ep_img)
+    assert final_img != orig_img
+    assert orig_img in img_hashes and final_img in img_hashes
+    assert _sha256(out_img.backup_path) == orig_img
+    with zipfile.ZipFile(ep_img, 'r') as zf:
+        with Image.open(io.BytesIO(zf.read('OEBPS/art.png'))) as im:
+            assert im.format == 'PNG' and im.size == (160, 107)
+
+    # 2. Content cleanup with mandatory official EPUBCheck v5.4.0
+    ep_clean = _make_epub(
+        tmp_path / 'official_clean.epub',
+        body_text='Blue moon <a href="http://example.invalid/promo">Promo</a> over the lake.',
+    )
+    orig_clean = _sha256(ep_clean)
+    clean_hashes: list[str] = []
+
+    def _spy_clean(path, jar_path='', java_path='', timeout=120, cancel_event=None, proc_holder=None):
+        clean_hashes.append(_sha256(Path(path)))
+        return real_cli(
+            path, jar_path=jar_path, java_path=java_path,
+            timeout=timeout, cancel_event=cancel_event, proc_holder=proc_holder,
+        )
+
+    monkeypatch.setattr(dialogs, 'run_epubcheck_cli', _spy_clean)
+    prof_clean = _profile(('content.cleanup', {
+        'domains': ['example.invalid'],
+        'require_epubcheck': True, 'epubcheck_jar': str(OFFICIAL_EPUBCHECK_JAR), 'java_path': java_bin,
+    }))
+    res_clean = bp.execute_batch_profile(prof_clean, [ep_clean], dry_run=False)
+    out_clean = res_clean.documents[0]
+    assert out_clean.committed, res_clean.to_text()
+    final_clean = _sha256(ep_clean)
+    assert final_clean != orig_clean
+    assert orig_clean in clean_hashes and final_clean in clean_hashes
+    assert _sha256(out_clean.backup_path) == orig_clean
+    assert b'example.invalid' not in _members(ep_clean)['OEBPS/one.xhtml']
+    print('OFFICIAL_EPUBCHECK_IMG', {'orig': orig_img, 'final': final_img, 'consumed': img_hashes})
+    print('OFFICIAL_EPUBCHECK_CLEAN', {'orig': orig_clean, 'final': final_clean, 'consumed': clean_hashes})
