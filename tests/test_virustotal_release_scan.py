@@ -549,23 +549,33 @@ def test_workflow_security_invariants():
     for ref in uses_refs:
         assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", ref), f"Unpinned action ref: {ref}"
 
-    # Split jobs and verify least privilege & secret isolation
-    assert "update-draft-release:" in text
-    scan_job, update_job = text.split("update-draft-release:", 1)
+    # Split into 3 isolated jobs and verify least privilege & secret isolation
+    assert "\n  prepare-assets:\n" in text
+    assert "\n  scan:\n" in text
+    assert "\n  update-draft-release:\n" in text
+    _, after_prep = text.split("\n  prepare-assets:\n", 1)
+    prep_job, after_scan = after_prep.split("\n  scan:\n", 1)
+    scan_job, update_job = after_scan.split("\n  update-draft-release:\n", 1)
 
-    assert "contents: read" in scan_job
-    assert "attestations: read" in scan_job
-    assert "contents: write" not in scan_job
-    assert "VT_API_KEY" in scan_job
     assert "cancel-in-progress: false" in text
-    assert "timeout-minutes: 45" in scan_job
-    assert "timeout-minutes: 10" in update_job
-    assert "git/ref/tags/" in scan_job
-    assert "gh attestation verify" in scan_job
-    assert scan_job.index("gh attestation verify") < scan_job.index("VT_API_KEY")
 
-    assert "VT_API_KEY" not in update_job
+    # Job 1: prepare-assets has attestations: read, tag/attestation verification, NO VT_API_KEY
+    assert "attestations: read" in prep_job
+    assert "git/ref/tags/" in prep_job
+    assert "gh attestation verify" in prep_job
+    assert "secrets.VT_API_KEY" not in prep_job
+    assert "timeout-minutes: 10" in prep_job
+
+    # Job 2: scan holds VT_API_KEY with zero write permissions
+    assert "contents: read" in scan_job
+    assert "contents: write" not in scan_job
+    assert "secrets.VT_API_KEY" in scan_job
+    assert "timeout-minutes: 45" in scan_job
+
+    # Job 3: update-draft-release has contents: write, draft guard, NO VT_API_KEY
+    assert "secrets.VT_API_KEY" not in update_job
     assert "contents: write" in update_job
+    assert "timeout-minutes: 10" in update_job
     assert '"draft": True' in update_job
     assert "rel.get(\"draft\") is not True" in update_job
 
