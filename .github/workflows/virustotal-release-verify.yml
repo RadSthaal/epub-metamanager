@@ -1,0 +1,452 @@
+name: VirusTotal Release Verification
+
+on:
+  workflow_run:
+    workflows: ["Release Build (Draft)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to verify (e.g. v1.0.0-rc.1)"
+        required: true
+        type: string
+      mode:
+        description: "Verification mode (followup never uploads binaries)"
+        required: false
+        type: choice
+        options:
+          - auto
+          - initial
+          - followup
+        default: auto
+      request_reanalysis:
+        description: "Request reanalysis for incomplete/queued VirusTotal records"
+        required: false
+        type: boolean
+        default: true
+      wait_seconds:
+        description: "Max seconds to wait per uploaded or reanalyzed file (0-600)"
+        required: false
+        type: string
+        default: "180"
+      update_draft_release:
+        description: "Update Security & Verification block if release is still a draft"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vt-release-verify-${{ inputs.tag || github.event.workflow_run.head_branch || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Scan Official Release Artifacts
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        startsWith(github.event.workflow_run.head_branch, 'v')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      release_id: ${{ steps.meta.outputs.release_id }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      artifact_name: ${{ steps.report_meta.outputs.artifact_name }}
+      should_update_draft: ${{ steps.report_meta.outputs.should_update_draft }}
+      completed_count: ${{ steps.report_meta.outputs.completed_count }}
+      pending_count: ${{ steps.report_meta.outputs.pending_count }}
+      unavailable_count: ${{ steps.report_meta.outputs.unavailable_count }}
+      flagged_count: ${{ steps.report_meta.outputs.flagged_count }}
+
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Validate inputs and resolve release metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_REANALYZE: ${{ inputs.request_reanalysis }}
+          INPUT_WAIT: ${{ inputs.wait_seconds }}
+          INPUT_UPDATE_DRAFT: ${{ inputs.update_draft_release }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_RUN_ID: ${{ github.event.workflow_run.id }}
+          WR_RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, re, subprocess, sys
+
+          event = os.environ["EVENT_NAME"]
+          if event == "workflow_dispatch":
+              tag = (os.environ.get("INPUT_TAG") or "").strip()
+              mode = (os.environ.get("INPUT_MODE") or "auto").strip()
+              request_reanalysis = "true" if os.environ.get("INPUT_REANALYZE", "true").lower() == "true" else "false"
+              wait_raw = (os.environ.get("INPUT_WAIT") or "180").strip()
+              update_draft = "true" if os.environ.get("INPUT_UPDATE_DRAFT", "true").lower() == "true" else "false"
+          else:
+              tag = (os.environ.get("WR_BRANCH") or "").strip()
+              mode = "auto"
+              request_reanalysis = "true"
+              wait_raw = "180"
+              update_draft = "true"
+
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?", tag):
+              sys.exit(f"ERROR: Invalid release tag format: {tag!r}")
+          if mode not in ("auto", "initial", "followup"):
+              sys.exit(f"ERROR: Invalid mode: {mode!r}")
+          if not wait_raw.isdigit() or not (0 <= int(wait_raw) <= 600):
+              sys.exit(f"ERROR: wait_seconds must be an integer between 0 and 600, got {wait_raw!r}")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          # Verify exact Git tag ref exists and resolve its commit SHA (rejects non-tag branches)
+          ref_raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"],
+              text=True,
+          )
+          ref_obj = (json.loads(ref_raw) or {}).get("object") or {}
+          obj_type = str(ref_obj.get("type") or "")
+          obj_sha = str(ref_obj.get("sha") or "")
+          if obj_type == "tag":
+              tag_obj = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{obj_sha}"], text=True))
+              obj_type = str((tag_obj.get("object") or {}).get("type") or "")
+              obj_sha = str((tag_obj.get("object") or {}).get("sha") or "")
+          if obj_type != "commit" or not re.fullmatch(r"[0-9a-f]{40}", obj_sha):
+              sys.exit(f"ERROR: Could not resolve verified Git commit SHA for tag {tag!r}.")
+
+          raw = subprocess.check_output(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases"],
+              text=True,
+          )
+          pages = json.loads(raw)
+          releases = [r for page in pages for r in page]
+          matches = [r for r in releases if r.get("tag_name") == tag]
+          if len(matches) != 1:
+              sys.exit(f"ERROR: Expected exactly 1 release for tag {tag}, found {len(matches)}")
+          rel = matches[0]
+          rel_id = str(rel["id"])
+          is_draft = "true" if rel.get("draft") else "false"
+          commit = obj_sha
+          build_run_id = (os.environ.get("WR_RUN_ID") or "").strip()
+          build_run_url = (os.environ.get("WR_RUN_URL") or "").strip()
+
+          with open("release_meta.json", "w", encoding="utf-8") as f:
+              json.dump(rel, f, indent=2)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"mode={mode}\n")
+              out.write(f"request_reanalysis={request_reanalysis}\n")
+              out.write(f"wait_seconds={wait_raw}\n")
+              out.write(f"update_draft_release={update_draft}\n")
+              out.write(f"release_id={rel_id}\n")
+              out.write(f"is_draft={is_draft}\n")
+              out.write(f"commit={commit}\n")
+              out.write(f"build_run_id={build_run_id}\n")
+              out.write(f"build_run_url={build_run_url}\n")
+          print(f"Resolved release {tag} (id={rel_id}, draft={is_draft}, mode={mode})")
+          PY
+
+      - name: Download allowlisted public release assets only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          python - <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          rel = json.loads(pathlib.Path("release_meta.json").read_text(encoding="utf-8"))
+          assets = rel.get("assets") or []
+          allowed_suffixes = (
+              "-Windows-x64.zip",
+              "-Linux-x64.tar.gz",
+              "-macOS-arm64.zip",
+              "-macOS-x64.zip",
+          )
+          selected = []
+          for a in assets:
+              name = str(a.get("name") or "")
+              if name == "SHA256SUMS.txt" or any(name.endswith(s) for s in allowed_suffixes):
+                  if "/" in name or "\\" in name or ".." in name:
+                      sys.exit(f"ERROR: Refusing unsafe asset name: {name!r}")
+                  selected.append(a)
+
+          names = [a["name"] for a in selected]
+          if "SHA256SUMS.txt" not in names or len(selected) != 5:
+              sys.exit(f"ERROR: Expected 5 allowlisted assets (SHA256SUMS.txt + 4 archives), found {names}")
+
+          out_dir = pathlib.Path("release_assets")
+          for a in selected:
+              asset_id = str(a["id"])
+              dest = out_dir / a["name"]
+              print(f"Downloading public release asset: {a['name']}")
+              with dest.open("wb") as fh:
+                  subprocess.run(
+                      ["gh", "api", "-H", "Accept: application/octet-stream", f"repos/{repo}/releases/assets/{asset_id}"],
+                      stdout=fh,
+                      check=True,
+                  )
+          PY
+
+      - name: Verify artifact hashes locally before any API call
+        run: |
+          set -euo pipefail
+          python tools/virustotal_release_scan.py --release-dir release_assets --dry-run
+
+      - name: Verify artifact build provenance (GitHub Artifact Attestations)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for f in release_assets/*; do
+            echo "Verifying attestation for: $f"
+            gh attestation verify "$f" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+          done
+
+      - name: Retrieve latest previous VirusTotal report artifact (if available)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, pathlib, subprocess, zipfile
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["REL_TAG"]
+          prefix = f"virustotal-report-{tag}-"
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/artifacts?per_page=100"],
+              text=True,
+          )
+          data = json.loads(raw)
+          candidates = [
+              a for a in (data.get("artifacts") or [])
+              if str(a.get("name") or "").startswith(prefix) and not a.get("expired")
+          ]
+          if not candidates:
+              print("No previous VirusTotal report artifact found for this tag.")
+              raise SystemExit(0)
+
+          candidates.sort(key=lambda a: str(a.get("created_at") or ""), reverse=True)
+          latest = candidates[0]
+          print(f"Found prior report artifact: {latest['name']}")
+          zip_path = pathlib.Path("prev_vt_artifact.zip")
+          with zip_path.open("wb") as fh:
+              subprocess.run(
+                  ["gh", "api", f"repos/{repo}/actions/artifacts/{latest['id']}/zip"],
+                  stdout=fh,
+                  check=True,
+              )
+          prev_dir = pathlib.Path("prev_report")
+          prev_dir.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for member in ("vt_report.json", "vt_followup_report.json", "vt_initial_report.json"):
+                  if member in zf.namelist():
+                      (prev_dir / "vt_report.json").write_bytes(zf.read(member))
+                      print(f"Loaded historical report from {member}.")
+                      break
+          zip_path.unlink(missing_ok=True)
+          PY
+
+      - name: Run VirusTotal verification
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          SCAN_MODE: ${{ steps.meta.outputs.mode }}
+          REQUEST_REANALYSIS: ${{ steps.meta.outputs.request_reanalysis }}
+          WAIT_SECONDS: ${{ steps.meta.outputs.wait_seconds }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit }}
+          BUILD_RUN_ID: ${{ steps.meta.outputs.build_run_id }}
+          BUILD_RUN_URL: ${{ steps.meta.outputs.build_run_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VT_API_KEY:-}" ]; then
+            echo "ERROR: GitHub Actions secret VT_API_KEY is not configured." >&2
+            exit 1
+          fi
+          mkdir -p vt_out
+          ARGS=(
+            --release-dir release_assets
+            --output-dir vt_out
+            --wait-seconds "${WAIT_SECONDS}"
+            --tag "${REL_TAG}"
+          )
+          if [ "${SCAN_MODE}" = "followup" ]; then
+            ARGS+=(--no-upload)
+          fi
+          if [ "${REQUEST_REANALYSIS}" = "true" ]; then
+            ARGS+=(--request-reanalysis)
+          fi
+          if [ -f prev_report/vt_report.json ]; then
+            ARGS+=(--previous-report prev_report/vt_report.json)
+          fi
+          if [ -n "${COMMIT_SHA}" ]; then
+            ARGS+=(--commit "${COMMIT_SHA}")
+          fi
+          if [ -n "${BUILD_RUN_ID}" ]; then
+            ARGS+=(--build-run-id "${BUILD_RUN_ID}")
+          fi
+          if [ -n "${BUILD_RUN_URL}" ]; then
+            ARGS+=(--build-run-url "${BUILD_RUN_URL}")
+          fi
+          python tools/virustotal_release_scan.py "${ARGS[@]}"
+
+      - name: Publish job summary and compute outputs
+        id: report_meta
+        env:
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          IS_DRAFT: ${{ steps.meta.outputs.is_draft }}
+          UPDATE_DRAFT: ${{ steps.meta.outputs.update_draft_release }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cat vt_out/vt_report.md >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import json, os, pathlib
+
+          report = json.loads(pathlib.Path("vt_out/vt_report.json").read_text(encoding="utf-8"))
+          s = report.get("summary") or {}
+          completed = int(s.get("completed", 0))
+          pending = int(s.get("pending", 0))
+          unavailable = int(s.get("unavailable", 0))
+          flagged = int(s.get("flagged", 0))
+          is_draft = os.environ["IS_DRAFT"] == "true"
+          update_draft = os.environ["UPDATE_DRAFT"] == "true"
+          should_update = is_draft and update_draft and (completed + pending) > 0
+          artifact_name = f"virustotal-report-{os.environ['REL_TAG']}-{os.environ['RUN_ID']}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"artifact_name={artifact_name}\n")
+              out.write(f"should_update_draft={'true' if should_update else 'false'}\n")
+              out.write(f"completed_count={completed}\n")
+              out.write(f"pending_count={pending}\n")
+              out.write(f"unavailable_count={unavailable}\n")
+              out.write(f"flagged_count={flagged}\n")
+          print(f"Summary: completed={completed}, flagged={flagged}, pending={pending}, unavailable={unavailable}, should_update_draft={should_update}")
+          PY
+
+      - name: Upload VirusTotal verification reports
+        if: always() && hashFiles('vt_out/vt_report.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: virustotal-report-${{ steps.meta.outputs.tag }}-${{ github.run_id }}
+          path: vt_out/
+          retention-days: 90
+
+  update-draft-release:
+    name: Update Draft Release Security Section
+    needs: scan
+    if: >-
+      needs.scan.result == 'success' &&
+      needs.scan.outputs.should_update_draft == 'true' &&
+      needs.scan.outputs.is_draft == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Download VirusTotal report artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.scan.outputs.artifact_name }}
+          path: vt_out
+
+      - name: Update Security & Verification block on draft release only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_ID: ${{ needs.scan.outputs.release_id }}
+          REL_TAG: ${{ needs.scan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          rel_id = os.environ["REL_ID"]
+          tag = os.environ["REL_TAG"]
+
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases/{rel_id}"],
+              text=True,
+          )
+          rel = json.loads(raw)
+          if rel.get("draft") is not True:
+              sys.exit(f"ERROR: Refusing to modify non-draft release {tag} (id={rel_id}).")
+
+          notes_in = pathlib.Path("notes_in.md")
+          notes_out = pathlib.Path("notes_out.md")
+          notes_in.write_text(str(rel.get("body") or ""), encoding="utf-8")
+
+          subprocess.run(
+              [
+                  sys.executable,
+                  "tools/virustotal_release_scan.py",
+                  "--render-release-notes",
+                  "vt_out/vt_report.json",
+                  "--notes-in",
+                  str(notes_in),
+                  "--notes-out",
+                  str(notes_out),
+                  "--repo",
+                  repo,
+                  "--tag",
+                  tag,
+              ],
+              check=True,
+          )
+
+          old_body = notes_in.read_text(encoding="utf-8")
+          new_body = notes_out.read_text(encoding="utf-8")
+          if new_body == old_body:
+              print(f"Release notes for draft {tag} already up to date (or newer); skipping PATCH.")
+              raise SystemExit(0)
+
+          patch = {"body": new_body, "draft": True}
+          pathlib.Path("patch_payload.json").write_text(json.dumps(patch), encoding="utf-8")
+          subprocess.run(
+              ["gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{rel_id}", "--input", "patch_payload.json"],
+              check=True,
+              stdout=subprocess.DEVNULL,
+          )
+          print(f"Updated Security & Verification section on draft release {tag} (draft remains true).")
+          PY
