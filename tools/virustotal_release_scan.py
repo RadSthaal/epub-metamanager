@@ -1070,6 +1070,44 @@ def update_release_notes_markdown(
     return (prefix + "\n\n" + section + "\n") if prefix else (section + "\n")
 
 
+def build_draft_release_patch(
+    release: dict[str, Any],
+    report: dict[str, Any],
+    *,
+    repo: str,
+    expected_tag: str,
+) -> dict[str, Any] | None:
+    """Build a PATCH payload for a draft GitHub release preserving tag_name and prerelease.
+
+    Returns None when the release notes are already up to date (or strictly newer).
+    Raises ValueError if the release is not a draft or its tag_name does not match expected_tag.
+    """
+    if release.get("draft") is not True:
+        raise ValueError(f"Refusing to modify non-draft release {expected_tag!r}.")
+
+    existing_tag = str(release.get("tag_name") or "").strip()
+    if not existing_tag:
+        raise ValueError(f"Refusing to modify draft release with empty tag_name (expected {expected_tag!r}).")
+    if expected_tag and existing_tag != expected_tag:
+        raise ValueError(
+            f"Refusing to modify draft release: tag_name {existing_tag!r} does not match expected {expected_tag!r}."
+        )
+
+    old_body = str(release.get("body") or "")
+    new_body = update_release_notes_markdown(old_body, report, repo=repo, tag=existing_tag)
+    if new_body == old_body:
+        return None
+
+    patch: dict[str, Any] = {
+        "tag_name": existing_tag,
+        "body": new_body,
+        "draft": True,
+    }
+    if isinstance(release.get("prerelease"), bool):
+        patch["prerelease"] = release["prerelease"]
+    return patch
+
+
 # ---------------------------------------------------------------------------
 # Artifact processing logic
 # ---------------------------------------------------------------------------

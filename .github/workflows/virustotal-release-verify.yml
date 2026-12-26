@@ -466,40 +466,23 @@ jobs:
           if rel.get("draft") is not True:
               sys.exit(f"ERROR: Refusing to modify non-draft release {tag} (id={rel_id}).")
 
-          notes_in = pathlib.Path("notes_in.md")
-          notes_out = pathlib.Path("notes_out.md")
-          notes_in.write_text(str(rel.get("body") or ""), encoding="utf-8")
+          sys.path.insert(0, os.getcwd())
+          from tools.virustotal_release_scan import build_draft_release_patch
 
-          subprocess.run(
-              [
-                  sys.executable,
-                  "tools/virustotal_release_scan.py",
-                  "--render-release-notes",
-                  "vt_out/vt_report.json",
-                  "--notes-in",
-                  str(notes_in),
-                  "--notes-out",
-                  str(notes_out),
-                  "--repo",
-                  repo,
-                  "--tag",
-                  tag,
-              ],
-              check=True,
-          )
-
-          old_body = notes_in.read_text(encoding="utf-8")
-          new_body = notes_out.read_text(encoding="utf-8")
-          if new_body == old_body:
+          report = json.loads(pathlib.Path("vt_out/vt_report.json").read_text(encoding="utf-8"))
+          patch = build_draft_release_patch(rel, report, repo=repo, expected_tag=tag)
+          if patch is None:
               print(f"Release notes for draft {tag} already up to date (or newer); skipping PATCH.")
               raise SystemExit(0)
 
-          patch = {"body": new_body, "draft": True}
+          if patch.get("draft") is not True or patch.get("tag_name") != rel.get("tag_name"):
+              sys.exit("ERROR: Patch payload failed draft/tag_name preservation invariant.")
+
           pathlib.Path("patch_payload.json").write_text(json.dumps(patch), encoding="utf-8")
           subprocess.run(
               ["gh", "api", "--method", "PATCH", f"repos/{repo}/releases/{rel_id}", "--input", "patch_payload.json"],
               check=True,
               stdout=subprocess.DEVNULL,
           )
-          print(f"Updated Security & Verification section on draft release {tag} (draft remains true).")
+          print(f"Updated Security & Verification section on draft release {tag} (draft remains true, tag_name preserved).")
           PY

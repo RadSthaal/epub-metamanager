@@ -531,6 +531,56 @@ def test_update_release_notes_appends_when_missing_security_section(tmp_path):
     assert DUMMY_KEY not in out
 
 
+def test_build_draft_release_patch_preserves_tag_name_and_prerelease():
+    report = _sample_report()
+    draft_pre = {
+        "id": 123,
+        "tag_name": "v1.0.0-rc.1",
+        "draft": True,
+        "prerelease": True,
+        "body": "## What's New\n\nKeep me.\n\n## Security & Verification\n\n### VirusTotal Scan Summary\n\nOld.\n\n### SHA-256 Checksums\n\nKeep sums.\n",
+    }
+    patch = vt.build_draft_release_patch(draft_pre, report, repo="RadSthaal/epub-metamanager", expected_tag="v1.0.0-rc.1")
+    assert patch is not None
+    assert patch["tag_name"] == "v1.0.0-rc.1"
+    assert patch["draft"] is True
+    assert patch["prerelease"] is True
+    assert "## What's New\n\nKeep me." in patch["body"]
+    assert "### SHA-256 Checksums\n\nKeep sums." in patch["body"]
+    assert "Old." not in patch["body"]
+    assert "**2/67** — flagged" in patch["body"]
+
+    # Non-prerelease draft preserves prerelease=False
+    draft_stable = {**draft_pre, "prerelease": False}
+    patch_stable = vt.build_draft_release_patch(draft_stable, report, repo="RadSthaal/epub-metamanager", expected_tag="v1.0.0-rc.1")
+    assert patch_stable is not None
+    assert patch_stable["tag_name"] == "v1.0.0-rc.1"
+    assert patch_stable["draft"] is True
+    assert patch_stable["prerelease"] is False
+
+    # Idempotent and stale-timestamp calls return None (no PATCH)
+    updated_rel = {**draft_pre, "body": patch["body"]}
+    assert vt.build_draft_release_patch(updated_rel, report, repo="RadSthaal/epub-metamanager", expected_tag="v1.0.0-rc.1") is None
+    older_report = {**report, "timestamp_utc": "2026-12-26T12:00:00Z"}
+    assert vt.build_draft_release_patch(updated_rel, older_report, repo="RadSthaal/epub-metamanager", expected_tag="v1.0.0-rc.1") is None
+
+
+@pytest.mark.parametrize(
+    "bad_release",
+    [
+        {"tag_name": "v1.0.0-rc.1", "draft": False, "prerelease": True, "body": "## Notes"},
+        {"tag_name": "v1.0.0-rc.1", "draft": None, "body": "## Notes"},
+        {"tag_name": "v1.0.0-rc.1", "body": "## Notes"},
+        {"tag_name": "", "draft": True, "body": "## Notes"},
+        {"tag_name": "untagged-34f12ecc30f42d245072", "draft": True, "body": "## Notes"},
+        {"tag_name": "v2.0.0", "draft": True, "body": "## Notes"},
+    ],
+)
+def test_build_draft_release_patch_refuses_published_and_mismatched_tag(bad_release):
+    with pytest.raises(ValueError):
+        vt.build_draft_release_patch(bad_release, _sample_report(), repo="RadSthaal/epub-metamanager", expected_tag="v1.0.0-rc.1")
+
+
 # ---------------------------------------------------------------------------
 # 4. Static security review of the GitHub Actions workflow
 # ---------------------------------------------------------------------------
@@ -572,11 +622,13 @@ def test_workflow_security_invariants():
     assert "secrets.VT_API_KEY" in scan_job
     assert "timeout-minutes: 45" in scan_job
 
-    # Job 3: update-draft-release has contents: write, draft guard, NO VT_API_KEY
+    # Job 3: update-draft-release has contents: write, draft & tag_name guards, NO VT_API_KEY
     assert "secrets.VT_API_KEY" not in update_job
     assert "contents: write" in update_job
     assert "timeout-minutes: 10" in update_job
-    assert '"draft": True' in update_job
+    assert "build_draft_release_patch" in update_job
+    assert 'patch.get("draft") is not True' in update_job
+    assert 'patch.get("tag_name") != rel.get("tag_name")' in update_job
     assert "rel.get(\"draft\") is not True" in update_job
 
     # Never interpolate untrusted inputs/event expressions directly inside run: blocks
