@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.0.0-rc.1 — Integrated Document Workspace (2026-12-25)
+## 1.0.0-rc.1 — Integrated Document Workspace (2026-12-26)
 
-*Release candidate prerelease summarizing all user-facing improvements since `v1.0.0-beta.5`.*
+*Published public release candidate (`v1.0.0-rc.1`, commit `894da4ee07a5e2929d25bb25d0799205dcdb62fc`, official build run `51807926492`) summarizing all user-facing improvements since `v1.0.0-beta.5`.*
 
 ### Added
 - **Shared Archive Service & Expanded Format Support (`archive_service/`, `documents.py`):** Added unified container signature detection, strict path/link/collision/limit/stream security policies, lossless CBZ/CBT comic archive conversion, read/write support for `FB2.BZ2` and `FB2.XZ` FictionBook containers, and read-only support for `CB7` (7-Zip) and `CBR` (RAR4/RAR5) archives when an optional OS-provided `libarchive`/`bsdtar` backend is installed (no GPL/LGPL native binaries are bundled).
@@ -21,7 +21,8 @@
 
 ### Verification
 - **Automated test suite:** **750 passed, 8 skipped, 0 failed** locally on Windows 11 (`Python 3.13.17`, including real official W3C EPUBCheck `v5.4.0` combined-profile, image-optimization, and content-cleanup tests); **745 passed, 13 skipped, 0 failed** locally on Ubuntu WSL2/Xvfb (`Python 3.14.4`); verified across the 6-job GitHub Actions CI matrix (Ubuntu `latest` 3.11/3.13 with `pip-audit` & synthetic EPUBCheck `v5.4.0`, Ubuntu 22.04 `3.13` with `libarchive.ctypes` & GUI smoke test, Windows `latest` 3.11/3.13, macOS `latest` 3.13) and both CodeQL jobs (`0` open alerts).
-- **Known dependency advisory:** Upstream Pillow `13.0.0` advisory `CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`, `PIL.ImageMath` integer division/modulo) has no patched PyPI release yet; `PIL.ImageMath` is unused across EPUB MetaManager and runtime dependencies. See [SECURITY.md](SECURITY.md).
+- **Known dependency advisory:** Upstream Pillow `13.0.0` advisory `CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`, `PIL.ImageMath` integer division/modulo) has no patched PyPI release yet (upstream fix targeted for Pillow `13.1.0`); static dependency inspection and runtime testing found no use of the affected `PIL.ImageMath` functionality in the tested application workflows, including image optimization. See [SECURITY.md](SECURITY.md).
+- **Release security verification:** Automated VirusTotal verification ([run `51990368603`](https://github.com/RadSthaal/epub-metamanager/actions/runs/51990368603)) completed `8/8` artifacts (`7/8` zero detections; `EPUB MetaManager.exe` `2/67` unresolved heuristic verdicts, pending Microsoft review; local Microsoft Defender reported no threats). See [RELEASE_SECURITY.md](RELEASE_SECURITY.md).
 
 ## 1.0.0-beta.5 — Validation, Normalization & Reliability (2026-12-22)
 

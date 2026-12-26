@@ -27,11 +27,7 @@ During `v1.0.0-beta.5` integration, infrastructure overlap across the codebase w
 
 ## 3. Milestone 1 Shared Archive Infrastructure (`v1.0.0-rc.1`)
 
-The shared archive service (`archive_service/`) consolidates untrusted-container handling for comic archives (`CBZ`, `CBT`, `CB7`, `CBR`) and bounded single-stream decompression (`gzip`, `bzip2`, `xz`) while retaining the proven EPUB ZIP writer (`epub_metadata.py`) and independent `document_audit`/`epub_audit` validation readers.
-
-Future shared-service work planned for later milestones (see [ROADMAP.md](../ROADMAP.md)):
-1. **Shared Document Preview & Appearance Engine (Stage B–D):** Reusable chapter/section/comic preview, shared content search, and EPUB reading-appearance workflows built on detached read-only snapshots and `archive_service.session`.
-2. **Advanced Content Editing, Repair, Optimization & Batch Processing Profiles (Stage E–H):** Shared structured editing, conservative EPUB repair, lossless/approved image optimization, and declarative multi-step processing profiles routed through `operations.py`, `mutations.py`, and `persistence.py`.
+The shared archive service (`archive_service/`) consolidates untrusted-container handling for comic archives (`CBZ`, `CBT`, `CB7`, `CBR`) and bounded single-stream decompression (`gzip`, `bzip2`, `xz`) while retaining the proven EPUB ZIP writer (`epub_metadata.py`) and independent `document_audit`/`epub_audit` validation readers. All integrated workspace capabilities built on top of it are shipped in published `v1.0.0-rc.1` (see Section 4 below). For deferred `v1.1` technical debt and consolidation plans, see [ROADMAP.md](../ROADMAP.md).
 
 ## 4. Integrated Document Workspace (`v1.0.0-rc.1`)
 

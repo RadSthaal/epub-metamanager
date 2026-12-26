@@ -1,6 +1,6 @@
 # Quality Assurance and Verification
 
-This document records the implementation, testing, and verification status of **EPUB MetaManager** (latest published public prerelease `v1.0.0-beta.5`, and release candidate **`v1.0.0-rc.1`** prepared on `integration/v1.0`).
+This document records the implementation, testing, and verification status of **EPUB MetaManager** (published public release candidate **[`v1.0.0-rc.1`](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.1)**, published `2026-12-26`; previous public prerelease `v1.0.0-beta.5`).
 
 It distinguishes between automated checks, packaged smoke tests, interactive desktop testing, and independent verification. No test counts, coverage percentages, or platform compatibility claims are estimated or inferred beyond observed results.
 
@@ -68,7 +68,7 @@ When an EPUB is saved (`epub_metadata.py`, `_write_zip`):
 
 ## Test Categories and Automated Suite
 
-For the **`1.0.0-rc.1`** release candidate (`integration/v1.0`), full regression verification passes with `0` failures:
+For the published **`1.0.0-rc.1`** release candidate, full regression verification passes with `0` failures:
 - **Windows 11 x64 (`Python 3.13.17`):** **750 passed, 8 skipped, 0 failed** (including real official W3C EPUBCheck `v5.4.0` combined-profile, image-optimization, and content-cleanup tests).
 - **Ubuntu 26.04.1 LTS WSL2 (`Python 3.14.4`, `Tk 8.6`, `xvfb-run -a`):** **745 passed, 13 skipped, 0 failed** (`173.47s`).
 - **Pre-release independent verification (`284` controls):** `18` policy controls + `4` image output controls + `27` targeted/lock controls + `182` original controls + `18` reference controls + `35` preview/search/appearance controls all passed (`0` failures).
@@ -214,9 +214,9 @@ python tools/epubcheck_compat_runner.py --input-dir /path/to/epubs --epubcheck-j
 
 ## Known Limitations
 
-- **Linux compatibility baseline (`v1.0.0-beta.5`):** Official Linux x64 builds target Ubuntu 22.04 (`GLIBC <= 2.35`), exclude build-host `libstdc++.so.6` so Pillow's AVIF codec uses the target system C++ runtime (avoiding newer glibc requirements and desktop library shadowing), and verify both rules automatically via `tools/check_linux_abi.py` in `.github/workflows/release.yml` (`109` ELFs inspected, highest `GLIBC 2.35`, extracted `--version` and Xvfb/WSLg `--gui-smoke-test` verified).
-- **Beta status:** `v1.0.0-beta.5` is a published public beta prerelease. While the shared transaction protocol, streaming SHA-256 verification, and automatic `.bak` backups reduce risk, no software can guarantee zero data loss or full compatibility with every real-world ebook or PDF variant. Keep independent backups of important libraries.
-- **Upstream Pillow `13.0.0` advisory (`CVE-2026-137940`):** Pillow `13.0.0` has a medium-severity upstream advisory (`GHSA-rr9w-vmjp-9cg9`) affecting `PIL.ImageMath` with no patched PyPI release yet. Static transitive dependency inspection and runtime import checks confirm `PIL.ImageMath` is unreachable in EPUB MetaManager workflows; Dependabot alerts remain open and CI applies a temporary scoped `--ignore-vuln CVE-2026-137940` exception until a patched Pillow release is available (see [SECURITY.md](SECURITY.md)).
+- **Linux compatibility baseline (`v1.0.0-rc.1` / `v1.0.0-beta.5`):** Official Linux x64 builds target Ubuntu 22.04 (`GLIBC <= 2.35`), exclude build-host `libstdc++.so.6` so Pillow's AVIF codec uses the target system C++ runtime (avoiding newer glibc requirements and desktop library shadowing), and verify both rules automatically via `tools/check_linux_abi.py` in `.github/workflows/release.yml` (`117` ELFs inspected on `v1.0.0-rc.1`, `109` on `v1.0.0-beta.5`, highest `GLIBC 2.35`, extracted `--version` and Xvfb/WSLg `--gui-smoke-test` verified).
+- **Release candidate status:** `v1.0.0-rc.1` is a published public release candidate prerelease, not a final stable release. While the shared transaction protocol, streaming SHA-256 verification, and automatic `.bak` backups reduce risk, no software can guarantee zero data loss or full compatibility with every real-world ebook or PDF variant. Keep independent backups of important libraries.
+- **Upstream Pillow `13.0.0` advisory (`CVE-2026-137940`):** Pillow `13.0.0` has a medium-severity upstream advisory (`GHSA-rr9w-vmjp-9cg9`) affecting `PIL.ImageMath` with no patched PyPI release yet (upstream fix targeted for Pillow `13.1.0`). Static dependency inspection and runtime testing found no use of the affected `PIL.ImageMath` functionality in the tested application workflows, including image optimization. Dependabot alerts remain open and CI applies a temporary scoped `--ignore-vuln CVE-2026-137940` exception until a patched Pillow release is available (see [SECURITY.md](SECURITY.md)).
 - **Native validation scope:** Native Document Audit (`0.4.1`) provides fast, offline, zero-dependency structural/metadata checks for EPUB 2/3, FB2/FB2.ZIP/FBZ/FB2.GZ, CBZ, and CBT, but does **not** replace full W3C EPUBCheck or full XSD schema validation (as confirmed by the `93` external-only EPUB3 findings above). Native PDF validation is not supported and is explicitly reported as `unsupported`.
 - **Targeted Real-World Metadata & ComicInfo Verification (read-only scan + disposable copies, `0` failures):**
   - Read-only scan of the multi-format test collection (`200` EPUBs, `396` opened FB2s, `200` CBZ/CBT) found `90` already-invalid `ComicInfo.xml` archives (`45` CBZ + `45` CBT). All **`90 / 90`** already-invalid ComicInfo archives passed post-edit validation under diagnostic-multiplicity comparison (`0` newly introduced schema errors, all original SHA-256 unchanged).
