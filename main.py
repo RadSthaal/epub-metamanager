@@ -27,6 +27,10 @@ def main():
     ap.add_argument('--version', action='version', version=f'{APP_NAME} {APP_VERSION}')
     ap.add_argument('--gui-smoke-test', action='store_true', help='Run non-interactive GUI/cover/dialog smoke test and exit.')
     ap.add_argument(
+        '--diagnostics-out', default=None, metavar='PATH',
+        help='Optional path to write redacted diagnostics during --gui-smoke-test.',
+    )
+    ap.add_argument(
         '--verify-https', nargs='?', const='default', default=None, metavar='URL',
         help='Explicitly test HTTPS TLS verification against a public endpoint (no credentials) and exit.',
     )
@@ -67,7 +71,7 @@ def main():
     if args.gui_smoke_test:
         from gui import run_gui_smoke_test
         try:
-            run_gui_smoke_test(initial_files=args.files)
+            run_gui_smoke_test(initial_files=args.files, diagnostics_out=args.diagnostics_out)
         except Exception as exc:
             print(f'GUI smoke test FAILED: {exc}', file=sys.stderr)
             sys.exit(1)

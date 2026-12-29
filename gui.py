@@ -5297,7 +5297,7 @@ class App(tk.Tk):
         self.destroy()
 
 
-def run_gui_smoke_test(initial_files=None):
+def run_gui_smoke_test(initial_files=None, diagnostics_out=None):
     """Non-interactive packaged GUI smoke test: verifies Tk startup, EPUB cover display, and dialogs.
 
     Raises RuntimeError on any Tkinter callback exception, failed EPUB load, or missing cover image.
@@ -5327,6 +5327,11 @@ def run_gui_smoke_test(initial_files=None):
             app.update()
             if getattr(first_book, 'cover_path', None) and app.photo is None:
                 raise RuntimeError(f'GUI smoke test failed: cover image did not render for {first_book.path.name}')
+
+        if diagnostics_out:
+            out_path = Path(diagnostics_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(dialogs.build_diagnostic_report(app) + '\n', encoding='utf-8')
 
         # Open and close representative dialogs to catch Tcl/Tk or layout errors
         for opener in (lambda: dialogs.open_about(app), app.settings_dialog, app.batch_dialog):
