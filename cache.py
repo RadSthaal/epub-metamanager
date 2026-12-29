@@ -8,7 +8,7 @@ import datetime, email.utils, json, logging, os, sqlite3, threading, time
 from collections import OrderedDict
 from pathlib import Path
 
-_LOG = logging.getLogger(__name__)
+_LOG = logging.getLogger('epub_editor.cache')
 
 DEFAULT_SESSION_TTL = 1800      # 30 minutes default for Open Library / Hardcover when headers omit freshness
 MAX_SESSION_TTL = 3600          # Never hold any single entry longer than 1 hour in RAM

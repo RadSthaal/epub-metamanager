@@ -26,6 +26,10 @@ def main():
     ap.add_argument('--config-dir', default=None, help='Explicit configuration directory override (for testing/isolation).')
     ap.add_argument('--version', action='version', version=f'{APP_NAME} {APP_VERSION}')
     ap.add_argument('--gui-smoke-test', action='store_true', help='Run non-interactive GUI/cover/dialog smoke test and exit.')
+    ap.add_argument(
+        '--verify-https', nargs='?', const='default', default=None, metavar='URL',
+        help='Explicitly test HTTPS TLS verification against a public endpoint (no credentials) and exit.',
+    )
     ap.add_argument('files', nargs='*', help='Optional EPUB or PDF files/folders to load on startup.')
     args, _ = ap.parse_known_args()
     try:
@@ -40,8 +44,26 @@ def main():
         except Exception:
             print(f'Error: {e}', file=sys.stderr)
         sys.exit(1)
-    from app_logging import setup_logging
+    import app_info
+    from app_logging import get_logger, setup_logging
+    from epub_metadata import active_config_mode
     setup_logging()
+    mode_label, _ = active_config_mode()
+    exec_mode = 'frozen' if getattr(sys, 'frozen', False) else 'source'
+    osi = app_info.get_os_info()
+    get_logger('app').info(
+        'Starting %s v%s (%s, config=%s, os=%s, python=%s)',
+        APP_NAME, APP_VERSION, exec_mode, mode_label, osi.get('summary', sys.platform), osi.get('python', ''),
+    )
+    if args.verify_https is not None:
+        import net_tls
+        target = net_tls.DEFAULT_VERIFY_URL if args.verify_https == 'default' else str(args.verify_https)
+        res = net_tls.verify_public_https_endpoint(target)
+        print(
+            f'HTTPS verify: backend={res["backend"]} tls_ok={res["tls_ok"]} '
+            f'http_status={res["http_status"]} detail={res["detail"]}'
+        )
+        sys.exit(0 if res['tls_ok'] else 1)
     if args.gui_smoke_test:
         from gui import run_gui_smoke_test
         try:

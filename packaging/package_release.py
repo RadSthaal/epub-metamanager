@@ -21,13 +21,17 @@ REQUIRED_LICENSE_NOTICES = (
     'MIT-EPUB-MetaManager.txt',
     'BSD-2-Clause-FictionBook.txt',
     'MIT-Anansi-ComicInfo.txt',
+    'MIT-truststore.txt',
+    'MPL-2.0-certifi.txt',
 )
 _NOTICE_CONTENT_MARKERS = {
     'LICENSE': (b'MIT License', b'Permission is hereby granted'),
-    'THIRD_PARTY_NOTICES.md': (b'FictionBook', b'ComicInfo'),
+    'THIRD_PARTY_NOTICES.md': (b'FictionBook', b'ComicInfo', b'truststore', b'certifi'),
     'LICENSES/MIT-EPUB-MetaManager.txt': (b'MIT License',),
     'LICENSES/BSD-2-Clause-FictionBook.txt': (b'Redistribution and use', b'Dmitry Gribov'),
     'LICENSES/MIT-Anansi-ComicInfo.txt': (b'MIT License', b'Anansi'),
+    'LICENSES/MIT-truststore.txt': (b'MIT License',),
+    'LICENSES/MPL-2.0-certifi.txt': (b'Mozilla Public License',),
 }
 
 GETTING_STARTED = f"""{app_info.APP_NAME} {app_info.APP_VERSION}

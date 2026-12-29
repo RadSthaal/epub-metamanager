@@ -28,13 +28,12 @@ class _RedactingFilter(logging.Filter):
                 extras = list(_SECRETS_PROVIDER() or [])
             except Exception:
                 extras = []
-        if isinstance(record.msg, str):
-            record.msg = redact_secrets(record.msg, extras)
-        if record.args:
-            if isinstance(record.args, tuple):
-                record.args = tuple(redact_secrets(a, extras) if isinstance(a, str) else a for a in record.args)
-            elif isinstance(record.args, dict):
-                record.args = {k: (redact_secrets(v, extras) if isinstance(v, str) else v) for k, v in record.args.items()}
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            formatted = str(record.msg)
+        record.msg = redact_secrets(formatted, extras)
+        record.args = ()
         return True
 
 

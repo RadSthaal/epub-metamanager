@@ -8,7 +8,7 @@ This document records the direct, transitive, native, vocabulary/schema-derived,
 
 ## 1. Runtime Python & Transitive Dependencies (Redistributed in Standalone Packages)
 
-Zero GPL, AGPL, LGPL, or custom-restricted runtime dependencies are included.
+No GPL, AGPL, or LGPL runtime dependencies are included. `certifi` (`MPL-2.0`) is included strictly as an unmodified fallback CA certificate bundle under file-level copyleft compatibility.
 
 | Component | Exact Version (Tested) | Upstream URL | SPDX Identifier | Copyright / Maintainer | Redistribution / Notice Obligations |
 |---|---|---|---|---|---|
@@ -22,6 +22,8 @@ Zero GPL, AGPL, LGPL, or custom-restricted runtime dependencies are included.
 | **pypdf** | 7.3.1 | https://github.com/py-pdf/pypdf | `BSD-3-Clause` | Mathieu Fenniak & pypdf contributors | Pure-Python PDF metadata (Document Info + XMP) reading/writing; retain BSD-3-Clause notice. |
 | **tinycss2** | 1.5.1 | https://github.com/Kozea/tinycss2 | `BSD-3-Clause` | Simon Sapin & Kozea contributors | Pure-Python CSS tokenizer used by `epub_appearance`; retain `LICENSES/LICENSE-tinycss2.txt`. |
 | **webencodings** *(transitive of `tinycss2`)* | 0.6.1 | https://github.com/gsnedders/python-webencodings | `BSD-3-Clause` | Simon Sapin & Geoffrey Snedders | Pure-Python WHATWG encoding labels used by `tinycss2`; retain `LICENSES/LICENSE-webencodings.txt`. |
+| **truststore** | 0.10.5 | https://github.com/sethmlarson/truststore | `MIT` | Seth Michael Larson & contributors | Native OS TLS certificate trust store (`Security.framework` on macOS, CryptoAPI on Windows, OpenSSL system store on Linux); retain `LICENSES/MIT-truststore.txt`. |
+| **certifi** | 2026.11.20 | https://github.com/certifi/python-certifi | `MPL-2.0` | Kenneth Reitz & certifi contributors | Controlled fallback Mozilla CA root certificate bundle (`cacert.pem`); retain `LICENSES/MPL-2.0-certifi.txt`. |
 
 ## 2. Vendored / Derived Schema & Vocabulary Data (Distributed in Source & Packages)
 

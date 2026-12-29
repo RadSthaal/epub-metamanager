@@ -7,11 +7,13 @@
 # Verified on Python 3.11 & 3.13 across Windows, Linux, and macOS (pip-audit: 0 vulnerabilities).
 
 # Direct runtime dependencies
+certifi==2026.11.20
 cryptography==51.0.1
 lxml==6.2.1
 pillow==13.0.0
 pypdf==7.3.1
 tinycss2==1.5.1
+truststore==0.10.5
 webencodings==0.6.1
 
 # Direct development, audit, and packaging dependencies
@@ -23,7 +25,6 @@ pytest==9.2.0
 altgraph==0.17.5
 boolean.py==5.0
 CacheControl==0.15.0
-certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.3
 cyclonedx-python-lib==11.14.0

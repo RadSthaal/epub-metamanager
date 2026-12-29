@@ -49,7 +49,7 @@ THEMES = {
         'canvas': '#262930', 'readonly_bg': '#2a2d34',
         'auto_bg': '#1f3a29', 'sugg_bg': '#4a3b14',
         'btn_unsel_bg': '#323741', 'btn_unsel_fg': '#eceff4',
-        'btn_sel_bg': '#2b7de9', 'btn_sel_fg': '#ffffff',
+        'btn_sel_bg': '#1d65c1', 'btn_sel_fg': '#ffffff',
         'btn_sug_bg': '#d98a1c', 'btn_sug_fg': '#111111',
     },
 }
@@ -333,6 +333,95 @@ def compute_treeview_metrics(root, style_name='Treeview'):
     return {'font': tf, 'linespace': linespace, 'rowheight': row_height, 'head_pad': head_pad}
 
 
+def _light_theme_parent(platform_name, existing_themes):
+    """Return the base ttk theme for epub-light.
+
+    macOS Aqua forces dark native surfaces when the OS is in Dark Mode and ignores
+    custom light backgrounds, so macOS derives epub-light from clam as well.
+    """
+    existing = set(existing_themes or ())
+    if platform_name == 'win32' and 'vista' in existing:
+        return 'vista'
+    return 'clam'
+
+
+def _genre_chip_uses_ttk(theme_parent):
+    """Use styled ttk.Button chips on clam-backed themes (including macOS/Linux/Win dark).
+
+    Windows Vista ignores custom ttk.Button background fills, so tk.Button is kept there.
+    """
+    return theme_parent != 'vista'
+
+
+def _genre_chip_colors(pal, state, change_state=None):
+    is_dark = pal.get('bg', '#ffffff').lower() not in ('#ffffff', '#f5f6f8', '#f0f0f0')
+    if change_state == 'pending_added':
+        return dict(bg='#b45309' if is_dark else '#fef3c7', fg='#ffffff' if is_dark else '#78350f',
+                    activebackground='#d97706' if is_dark else '#fde68a', activeforeground='#ffffff' if is_dark else '#78350f')
+    if change_state == 'saved_added':
+        return dict(bg='#166534' if is_dark else '#dcfce7', fg='#ffffff' if is_dark else '#14532d',
+                    activebackground='#15803d' if is_dark else '#bbf7d0', activeforeground='#ffffff' if is_dark else '#14532d')
+    if change_state in ('pending_removed', 'saved_removed'):
+        return dict(bg='#5c1d24' if is_dark else '#fee2e2', fg='#fecaca' if is_dark else '#991b1b',
+                    activebackground='#7f1d1d' if is_dark else '#fecaca', activeforeground='#ffffff' if is_dark else '#991b1b')
+    if state == 'selected':
+        return dict(bg=pal['btn_sel_bg'], fg=pal['btn_sel_fg'],
+                    activebackground=pal['btn_sel_bg'], activeforeground=pal['btn_sel_fg'])
+    if state == 'suggested':
+        return dict(bg=pal['btn_sug_bg'], fg=pal['btn_sug_fg'],
+                    activebackground=pal['btn_sug_bg'], activeforeground=pal['btn_sug_fg'])
+    return dict(bg=pal['btn_unsel_bg'], fg=pal['btn_unsel_fg'],
+                activebackground=pal['btn_active'], activeforeground=pal['btn_unsel_fg'])
+
+
+_GENRE_STYLE_SPECS = (
+    ('GenreUnsel.TButton', 'unselected', None),
+    ('GenreSel.TButton', 'selected', None),
+    ('GenreSug.TButton', 'suggested', None),
+    ('GenrePendAdd.TButton', 'unselected', 'pending_added'),
+    ('GenreSavedAdd.TButton', 'unselected', 'saved_added'),
+    ('GenrePendRem.TButton', 'unselected', 'pending_removed'),
+    ('GenreSavedRem.TButton', 'unselected', 'saved_removed'),
+)
+
+
+def _genre_style_name(state, change_state=None):
+    if change_state == 'pending_added':
+        return 'GenrePendAdd.TButton'
+    if change_state == 'saved_added':
+        return 'GenreSavedAdd.TButton'
+    if change_state == 'pending_removed':
+        return 'GenrePendRem.TButton'
+    if change_state == 'saved_removed':
+        return 'GenreSavedRem.TButton'
+    if state == 'selected':
+        return 'GenreSel.TButton'
+    if state == 'suggested':
+        return 'GenreSug.TButton'
+    return 'GenreUnsel.TButton'
+
+
+def _configure_genre_styles(style, pal):
+    for sname, st, chg in _GENRE_STYLE_SPECS:
+        c = _genre_chip_colors(pal, st, chg)
+        style.configure(
+            sname,
+            background=c['bg'], foreground=c['fg'],
+            bordercolor=pal['sel_bg'] if st == 'selected' else pal['border'],
+            lightcolor=c['bg'], darkcolor=pal['border'],
+            focuscolor=pal['sel_bg'],
+            relief='raised', borderwidth=1, padding=(6, 2),
+            font='TkDefaultFont',
+        )
+        style.map(
+            sname,
+            background=[('disabled', pal['bg']), ('pressed', c['activebackground']),
+                        ('active', c['activebackground']), ('!disabled', c['bg'])],
+            foreground=[('disabled', pal['btn_disabled_fg']), ('pressed', c['activeforeground']),
+                        ('active', c['activeforeground']), ('!disabled', c['fg'])],
+        )
+
+
 def _configure_theme_styles(style, pal, metrics):
     style.configure('.', background=pal['bg'], foreground=pal['fg'], fieldbackground=pal['field_bg'],
                     bordercolor=pal['border'], troughcolor=pal['bg'], focuscolor=pal['sel_bg'])
@@ -397,17 +486,23 @@ def _configure_theme_styles(style, pal, metrics):
     style.map('Menubar.TMenubutton',
               background=[('active', pal['btn_active']), ('pressed', pal['sel_bg']), ('disabled', pal['bg'])],
               foreground=[('active', pal['fg']), ('pressed', pal['sel_fg']), ('disabled', pal['btn_disabled_fg'])])
+    _configure_genre_styles(style, pal)
+
+
+_THEME_PARENTS = {}
 
 
 def ensure_app_themes(root):
     """Create isolated 'epub-light' and 'epub-dark' derived ttk themes once so switching never leaks stale styles."""
     style = ttk.Style(root)
     existing = set(style.theme_names())
-    light_parent = 'vista' if (sys.platform == 'win32' and 'vista' in existing) else ('aqua' if (sys.platform == 'darwin' and 'aqua' in existing) else 'clam')
+    light_parent = _light_theme_parent(sys.platform, existing)
     if 'epub-light' not in existing:
         style.theme_create('epub-light', parent=light_parent)
     if 'epub-dark' not in existing:
         style.theme_create('epub-dark', parent='clam')
+    _THEME_PARENTS['epub-light'] = light_parent
+    _THEME_PARENTS['epub-dark'] = 'clam'
     return style
 
 
@@ -521,10 +616,36 @@ class ScrollableFrame(ttk.Frame):
         attach_scoped_wheel(self.winfo_toplevel())
 
 
+def _relayout_row_widgets(widgets, avail_w, prefix=None):
+    """Place widgets in horizontal rows, wrapping cleanly whenever avail_w is narrower than one row."""
+    max_w = max(int(avail_w or 0) - 4, 180)
+    if prefix is not None:
+        prefix.grid_forget()
+    for w in widgets:
+        w.grid_forget()
+    row, col, used = 0, 0, 0
+    if prefix is not None:
+        pw = max(1, prefix.winfo_reqwidth()) + 6
+        prefix.grid(row=0, column=0, padx=(2, 4), pady=2, sticky='w')
+        col, used = 1, pw
+    for w in widgets:
+        if not getattr(w, '_wrap_visible', True):
+            continue
+        ww = max(1, w.winfo_reqwidth()) + 6
+        if col > 0 and used + ww > max_w:
+            row += 1
+            col = 0
+            used = 0
+        w.grid(row=row, column=col, padx=2, pady=2, sticky='w')
+        col += 1
+        used += ww
+
+
 class WrapToolbar(ttk.Frame):
     """Responsive toolbar that wraps buttons cleanly into multiple rows on narrow/high-DPI screens."""
-    def __init__(self, parent, items):
+    def __init__(self, parent, items, prefix_text=None):
         super().__init__(parent)
+        self.prefix_lbl = ttk.Label(self, text=prefix_text) if prefix_text else None
         self.buttons = [ttk.Button(self, text=t, command=c) for t, c in items]
         self._last_w = 0
         self.bind('<Configure>', self._on_configure)
@@ -536,19 +657,7 @@ class WrapToolbar(ttk.Frame):
             self._relayout(event.width)
 
     def _relayout(self, avail_w):
-        max_w = max(avail_w - 4, 240)
-        for b in self.buttons:
-            b.grid_forget()
-        row, col, used = 0, 0, 0
-        for b in self.buttons:
-            bw = b.winfo_reqwidth() + 6
-            if col > 0 and used + bw > max_w:
-                row += 1
-                col = 0
-                used = 0
-            b.grid(row=row, column=col, padx=2, pady=2, sticky='w')
-            col += 1
-            used += bw
+        _relayout_row_widgets(self.buttons, avail_w, prefix=self.prefix_lbl)
 
 
 def _norm_change_val(val):
@@ -653,27 +762,33 @@ class GenreSelector(ttk.Frame):
         self._last_width = 0
         self._palette = THEMES['light']
 
-        # Top controls: filter + view mode + Clear Selection + Suggest Genres
+        # Top controls: responsive wrapping filter + view mode + Clear Selection + Suggest Genres
         top = ttk.Frame(self)
         top.pack(fill='x', pady=(0, 2))
-        ttk.Label(top, text='Filter:').pack(side='left')
+        self._top_bar = top
+        self._top_last_w = 0
+        self._top_filter_grp = ttk.Frame(top)
+        ttk.Label(self._top_filter_grp, text='Filter:').pack(side='left')
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add('write', lambda *_: self.render())
-        ttk.Entry(top, textvariable=self.filter_var, width=14).pack(side='left', padx=(2, 4))
+        ttk.Entry(self._top_filter_grp, textvariable=self.filter_var, width=13).pack(side='left', padx=(2, 2))
         self.view_var = tk.StringVar(value='Alphabetical')
         vcb = ttk.Combobox(top, textvariable=self.view_var, values=('Alphabetical', 'Grouped'), state='readonly', width=12)
-        vcb.pack(side='left', padx=2)
         vcb.bind('<<ComboboxSelected>>', lambda e: self.render())
-        ttk.Button(top, text='Clear Selection', command=self.clear_selection).pack(side='left', padx=2)
+        self.clear_btn = ttk.Button(top, text='Clear Selection', command=self.clear_selection)
         self.suggest_btn = ttk.Button(top, text='Suggest Genres', command=on_suggest)
-        self.suggest_btn.pack(side='left', padx=2)
+        self._top_items = [self._top_filter_grp, vcb, self.clear_btn, self.suggest_btn]
+        top.bind('<Configure>', self._on_top_configure)
+        _relayout_row_widgets(self._top_items, 480)
 
-        # Suggestion status & actions bar
+        # Suggestion status & actions bar (responsive wrapping)
         self.sugg_bar = ttk.Frame(self)
+        self._sugg_last_w = 0
         self.status_lbl = ttk.Label(self.sugg_bar, text='', style='Muted.TLabel')
-        self.status_lbl.pack(side='left', padx=(0, 6))
         self.accept_btn = ttk.Button(self.sugg_bar, text='Accept All Suggestions', command=on_accept_all)
         self.dismiss_btn = ttk.Button(self.sugg_bar, text='Dismiss Suggestions', command=on_dismiss)
+        self._sugg_items = [self.status_lbl, self.accept_btn, self.dismiss_btn]
+        self.sugg_bar.bind('<Configure>', self._on_sugg_configure)
 
         # Scrollable wrapping pill area
         wrap = ttk.Frame(self, relief='sunken', borderwidth=1)
@@ -734,6 +849,24 @@ class GenreSelector(ttk.Frame):
             pass
         return h
 
+    def _on_top_configure(self, event):
+        if abs(event.width - self._top_last_w) > 4:
+            self._top_last_w = event.width
+            _relayout_row_widgets(self._top_items, event.width)
+
+    def _on_sugg_configure(self, event):
+        if abs(event.width - self._sugg_last_w) > 4:
+            self._sugg_last_w = event.width
+            _relayout_row_widgets(self._sugg_items, event.width)
+
+    def _uses_ttk_chips(self):
+        try:
+            active_theme = ttk.Style(self).theme_use()
+        except tk.TclError:
+            active_theme = ''
+        parent_theme = _THEME_PARENTS.get(active_theme, active_theme or 'clam')
+        return _genre_chip_uses_ttk(parent_theme)
+
     def apply_palette(self, pal):
         self._palette = pal
         self.canvas.configure(background=pal['canvas'])
@@ -741,22 +874,7 @@ class GenreSelector(ttk.Frame):
         self.render()
 
     def _btn_style(self, state, change_state=None):
-        p = self._palette
-        is_dark = p.get('bg', '#ffffff').lower() not in ('#ffffff', '#f5f6f8', '#f0f0f0')
-        if change_state == 'pending_added':
-            return dict(bg='#b45309' if is_dark else '#fef3c7', fg='#ffffff' if is_dark else '#78350f',
-                        activebackground='#d97706' if is_dark else '#fde68a', activeforeground='#ffffff' if is_dark else '#78350f')
-        if change_state == 'saved_added':
-            return dict(bg='#166534' if is_dark else '#dcfce7', fg='#ffffff' if is_dark else '#14532d',
-                        activebackground='#15803d' if is_dark else '#bbf7d0', activeforeground='#ffffff' if is_dark else '#14532d')
-        if change_state in ('pending_removed', 'saved_removed'):
-            return dict(bg='#5c1d24' if is_dark else '#fee2e2', fg='#fecaca' if is_dark else '#991b1b',
-                        activebackground='#7f1d1d' if is_dark else '#fecaca', activeforeground='#ffffff' if is_dark else '#991b1b')
-        if state == 'selected':
-            return dict(bg=p['btn_sel_bg'], fg=p['btn_sel_fg'], activebackground=p['btn_sel_bg'], activeforeground=p['btn_sel_fg'])
-        if state == 'suggested':
-            return dict(bg=p['btn_sug_bg'], fg=p['btn_sug_fg'], activebackground=p['btn_sug_bg'], activeforeground=p['btn_sug_fg'])
-        return dict(bg=p['btn_unsel_bg'], fg=p['btn_unsel_fg'], activebackground=p['btn_unsel_bg'], activeforeground=p['btn_unsel_fg'])
+        return _genre_chip_colors(self._palette, state, change_state)
 
     def _open_genre_menu(self, genre_name, ev=None):
         if not self.on_context_action:
@@ -802,14 +920,12 @@ class GenreSelector(ttk.Frame):
     def _update_bars(self, status):
         if status or self.suggested or self.unmatched:
             self.status_lbl.config(text=status)
-            self.accept_btn.pack_forget()
-            self.dismiss_btn.pack_forget()
-            if self.suggested:
-                self.accept_btn.pack(side='left', padx=2)
-            if self.suggested or self.unmatched:
-                self.dismiss_btn.pack(side='left', padx=2)
+            self.status_lbl._wrap_visible = bool(status)
+            self.accept_btn._wrap_visible = bool(self.suggested)
+            self.dismiss_btn._wrap_visible = bool(self.suggested or self.unmatched)
             if not self.sugg_bar.winfo_ismapped():
                 self.sugg_bar.pack(fill='x', pady=(0, 2), before=self.canvas.master)
+            _relayout_row_widgets(self._sugg_items, self.sugg_bar.winfo_width() or self.winfo_width() or 480)
         else:
             self.sugg_bar.pack_forget()
         if self.unmatched:
@@ -865,6 +981,7 @@ class GenreSelector(ttk.Frame):
         sel_cf = {s.casefold() for s in self.selected}
         sug_cf = {s.casefold() for s in self.suggested}
         items = self._ordered_genres(self._all_genres())
+        use_ttk = self._uses_ttk_chips()
         for g in items:
             if flt and flt not in g.casefold():
                 continue
@@ -873,9 +990,18 @@ class GenreSelector(ttk.Frame):
             chg = self.change_states.get(gcf)
             chg_sym = {'pending_added': '● ', 'saved_added': '✓ ', 'pending_removed': '− ', 'saved_removed': '✕ '}.get(chg, '')
             prefix = chg_sym + ('★ ' if self.catalog.is_favorite(g) else ('↳ ' if self.view_var.get() == 'Grouped' and self.catalog.get_parents(g) else ''))
-            btn = tk.Button(self.inner, text=prefix + g, relief='raised', borderwidth=1, padx=6, pady=1, cursor='hand2',
-                            font='TkDefaultFont', command=lambda name=g: self._toggle(name), **self._btn_style(state, chg))
+            if use_ttk:
+                btn = ttk.Button(
+                    self.inner, text=prefix + g, cursor='hand2',
+                    style=_genre_style_name(state, chg),
+                    command=lambda name=g: self._toggle(name),
+                )
+            else:
+                btn = tk.Button(self.inner, text=prefix + g, relief='raised', borderwidth=1, padx=6, pady=1, cursor='hand2',
+                                font='TkDefaultFont', command=lambda name=g: self._toggle(name), **self._btn_style(state, chg))
             btn._genre_name = g
+            btn._genre_state = state
+            btn._genre_change_state = chg
             btn.bind('<Button-3>', lambda e, name=g: self._open_genre_menu(name, e))
             if sys.platform == 'darwin':
                 btn.bind('<Button-2>', lambda e, name=g: self._open_genre_menu(name, e))
@@ -1855,9 +1981,6 @@ class App(tk.Tk):
             right, style='Muted.TLabel', font=('TkDefaultFont', 8),
             text='Change indicators:  ● Unsaved edit   ✓ Saved in session   − Pending removal   ✕ Saved removal',
         )
-        self._actions_bar = cl = ttk.Frame(right)
-        cl.pack(fill='x', pady=2)
-        compact_actions = (self.winfo_screenwidth() / max(1.0, self.winfo_fpixels('1i'))) < 12
         action_items = (
             ('Review Online…', lambda: dialogs.open_review_online(self, self.cur) if self.cur else None),
             ('Manual Search…', lambda: dialogs.open_manual_search(self, self.cur) if self.cur else None),
@@ -1865,13 +1988,8 @@ class App(tk.Tk):
             ('Profiles…', lambda: dialogs.open_cleanup_profiles(self)),
             ('Clear unchecked…', self.clear_unchecked), ('Reset current', self.reset_cur),
         )
-        if compact_actions:
-            for index, (t, c) in enumerate(action_items):
-                ttk.Button(cl, text=t, command=c).grid(row=index // 3, column=index % 3, padx=2, sticky='ew')
-        else:
-            ttk.Label(cl, text='Actions:').pack(side='left', padx=4)
-            for t, c in action_items:
-                ttk.Button(cl, text=t, command=c).pack(side='left', padx=2)
+        self._actions_bar = cl = WrapToolbar(right, action_items, prefix_text='Actions:')
+        cl.pack(fill='x', pady=2)
         nb = ttk.Notebook(right)
         nb.pack(fill='both', expand=True)
         basic_sf, adv_sf = ScrollableFrame(nb), ScrollableFrame(nb)
@@ -2014,7 +2132,7 @@ class App(tk.Tk):
             self.field_lbls[k] = lbl_w
             self._default_field_labels[k] = label
             cbdg = tk.Label(lbl_row, text='', font=('TkDefaultFont', 8), padx=4, pady=0, bd=0)
-            cbdg.pack(side='left', padx=(4, 0))
+            # Only packed when non-empty to prevent stray boxes beside unchanged labels.
             self.change_badges[k] = cbdg
             pl = ttk.Label(lf, text='', style='Accent.TLabel', font=('TkDefaultFont', 8))
             pl.pack(anchor='w')
@@ -2078,23 +2196,55 @@ class App(tk.Tk):
                 v.trace_add('write', self.changed)
                 if k == 'title_sort':
                     w = ttk.Frame(parent)
+                    w.columnconfigure(0, weight=1)
                     ent_ts = ttk.Entry(w, textvariable=v)
-                    ent_ts.pack(side='left', fill='x', expand=True)
                     btn_ts = ttk.Button(w, text='Generate Title Sort', command=self.gen_title_sort)
-                    btn_ts.pack(side='left', padx=(4, 0))
+                    _ts_last = [0]
+
+                    def _relayout_ts(ev=None, _w=w, _e=ent_ts, _b=btn_ts, _last=_ts_last):
+                        aw = ev.width if ev is not None else (_w.winfo_width() or 420)
+                        if ev is not None and abs(aw - _last[0]) <= 4:
+                            return
+                        _last[0] = aw
+                        bw = max(1, _b.winfo_reqwidth()) + 8
+                        _e.grid_forget()
+                        _b.grid_forget()
+                        if aw >= bw + 180:
+                            _e.grid(row=0, column=0, sticky='ew')
+                            _b.grid(row=0, column=1, padx=(4, 0), sticky='e')
+                        else:
+                            _e.grid(row=0, column=0, sticky='ew')
+                            _b.grid(row=1, column=0, pady=(2, 0), sticky='w')
+
+                    w.bind('<Configure>', _relayout_ts)
+                    _relayout_ts()
                     self._aux_controls[k] = [ent_ts, btn_ts]
+                    self._title_sort_bar = w
                 elif k == 'author_sort':
                     w = ttk.Frame(parent)
+                    w.columnconfigure(0, weight=1)
                     ent_as = ttk.Entry(w, textvariable=v)
-                    ent_as.pack(side='left', fill='x', expand=True)
-                    btn_sw = ttk.Button(w, text='Swap', width=6, command=self.swap_sort)
-                    btn_sw.pack(side='left', padx=2)
-                    self.fmt = ttk.Combobox(w, values=batch.FORMATS, state='readonly', width=20)
+                    ent_as.grid(row=0, column=0, sticky='ew')
+                    ctrl_as = ttk.Frame(w)
+                    ctrl_as.grid(row=1, column=0, sticky='ew', pady=(2, 0))
+                    btn_sw = ttk.Button(ctrl_as, text='Swap', width=6, command=self.swap_sort)
+                    self.fmt = ttk.Combobox(ctrl_as, values=batch.FORMATS, state='readonly', width=18)
                     self.fmt.current(0)
-                    self.fmt.pack(side='left')
-                    btn_gs = ttk.Button(w, text='Generate', command=self.gen_sort)
-                    btn_gs.pack(side='left', padx=2)
+                    btn_gs = ttk.Button(ctrl_as, text='Generate', command=self.gen_sort)
+                    as_items = [btn_sw, self.fmt, btn_gs]
+                    _as_last = [0]
+
+                    def _relayout_as(ev=None, _c=ctrl_as, _items=as_items, _last=_as_last):
+                        aw = ev.width if ev is not None else (_c.winfo_width() or 420)
+                        if ev is not None and abs(aw - _last[0]) <= 4:
+                            return
+                        _last[0] = aw
+                        _relayout_row_widgets(_items, aw)
+
+                    ctrl_as.bind('<Configure>', _relayout_as)
+                    _relayout_as()
                     self._aux_controls[k] = [ent_as, btn_sw, self.fmt, btn_gs]
+                    self._author_sort_bar = ctrl_as
                 else:
                     w = ttk.Entry(parent, textvariable=v)
             else:
@@ -2216,6 +2366,7 @@ class App(tk.Tk):
             for cbdg in self.change_badges.values():
                 try:
                     cbdg.config(text='', bg=bg_neutral, fg=pal.get('muted', '#666666'))
+                    cbdg.pack_forget()
                 except tk.TclError:
                     pass
             if hasattr(self, 'genre_sel') and self.genre_sel.change_states:
@@ -2234,13 +2385,17 @@ class App(tk.Tk):
         for k, cbdg in self.change_badges.items():
             if k not in caps.writable_fields:
                 cbdg.config(text='', bg=bg_neutral, fg=pal.get('muted', '#666666'))
+                cbdg.pack_forget()
                 continue
             st_code = compute_field_change_state(s_orig.get(k), b.orig.get(k), b.fields.get(k))
             if st_code in style_map:
                 txt, bgc, fgc = style_map[st_code]
                 cbdg.config(text=txt, bg=bgc, fg=fgc)
+                if not cbdg.winfo_ismapped():
+                    cbdg.pack(side='left', padx=(4, 0))
             else:
                 cbdg.config(text='', bg=bg_neutral, fg=pal.get('muted', '#666666'))
+                cbdg.pack_forget()
 
         if hasattr(self, 'genre_sel'):
             new_gstates = compute_genre_change_states(
