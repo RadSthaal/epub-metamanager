@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: ""
+      expected_head_sha:
+        description: "Optional exact 40-hex commit SHA expected for release-artifacts provenance"
+        required: false
+        type: string
+        default: ""
       platforms:
         description: "Target runner platforms"
         required: false
@@ -70,6 +75,7 @@ jobs:
       verify_mode: ${{ steps.cfg.outputs.verify_mode }}
       release_tag: ${{ steps.cfg.outputs.release_tag }}
       build_run_id: ${{ steps.cfg.outputs.build_run_id }}
+      expected_head_sha: ${{ steps.cfg.outputs.expected_head_sha }}
       platforms: ${{ steps.cfg.outputs.platforms }}
       run_https_check: ${{ steps.cfg.outputs.run_https_check }}
       staged_artifact: ${{ steps.cfg.outputs.staged_artifact }}
@@ -87,10 +93,12 @@ jobs:
           IN_MODE: ${{ inputs.mode }}
           IN_TAG: ${{ inputs.release_tag }}
           IN_BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          IN_EXPECTED_SHA: ${{ inputs.expected_head_sha }}
           IN_PLATFORMS: ${{ inputs.platforms }}
           IN_HTTPS: ${{ inputs.run_https_check }}
           WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WR_RUN_ID: ${{ github.event.workflow_run.id }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -102,12 +110,14 @@ jobs:
               mode = (os.environ.get("IN_MODE") or "source").strip()
               tag = (os.environ.get("IN_TAG") or "").strip()
               build_run_id = (os.environ.get("IN_BUILD_RUN_ID") or "").strip()
+              expected_sha = (os.environ.get("IN_EXPECTED_SHA") or "").strip().lower()
               platforms = (os.environ.get("IN_PLATFORMS") or "all").strip()
               run_https = "true" if os.environ.get("IN_HTTPS", "true").lower() == "true" else "false"
           else:
               mode = "release-artifacts"
               tag = (os.environ.get("WR_BRANCH") or "").strip()
               build_run_id = (os.environ.get("WR_RUN_ID") or "").strip()
+              expected_sha = (os.environ.get("WR_HEAD_SHA") or "").strip().lower()
               platforms = "all"
               run_https = "true"
 
@@ -117,6 +127,8 @@ jobs:
               sys.exit(f"Invalid platforms: {platforms!r}")
           if build_run_id and not build_run_id.isdigit():
               sys.exit(f"Invalid build_run_id: {build_run_id!r}")
+          if expected_sha and not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
+              sys.exit(f"Invalid expected_head_sha: {expected_sha!r}")
           if mode == "release-artifacts" and not build_run_id:
               if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?", tag):
                   sys.exit(f"Provide either build_run_id or a valid release_tag for release-artifacts mode, got tag={tag!r}")
@@ -128,38 +140,127 @@ jobs:
               out.write(f"verify_mode={verify_mode}\n")
               out.write(f"release_tag={tag}\n")
               out.write(f"build_run_id={build_run_id}\n")
+              out.write(f"expected_head_sha={expected_sha}\n")
               out.write(f"platforms={platforms}\n")
               out.write(f"run_https_check={run_https}\n")
               out.write(f"staged_artifact={staged}\n")
-          print(f"Configured mode={mode} verify_mode={verify_mode} tag={tag} build_run_id={build_run_id} platforms={platforms} https={run_https}")
+          print(f"Configured mode={mode} verify_mode={verify_mode} tag={tag} build_run_id={build_run_id} expected_sha={expected_sha} platforms={platforms} https={run_https}")
           PY
 
-      - name: Download official release artifacts (no rebuild, read-only)
+      - name: Download and verify official release artifacts provenance (no rebuild, read-only)
         if: steps.cfg.outputs.mode == 'release-artifacts'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
           BUILD_RUN_ID: ${{ steps.cfg.outputs.build_run_id }}
+          EXPECTED_HEAD_SHA: ${{ steps.cfg.outputs.expected_head_sha }}
+          PLATFORMS: ${{ steps.cfg.outputs.platforms }}
+          VERIFIER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          mkdir -p staged_release
+          rm -rf raw_release staged_release
+          mkdir -p raw_release staged_release
           if [ -n "$BUILD_RUN_ID" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}" > run_meta.json
+            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}/artifacts" > artifacts_meta.json
+            if [ -n "$RELEASE_TAG" ]; then
+              gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" > tag_ref.json
+              TAG_OBJ_TYPE="$(python -c 'import json; print(json.load(open("tag_ref.json"))["object"]["type"])')"
+              TAG_OBJ_SHA="$(python -c 'import json; print(json.load(open("tag_ref.json"))["object"]["sha"])')"
+              if [ "$TAG_OBJ_TYPE" = "tag" ]; then
+                gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" > tag_obj.json
+                TAG_COMMIT_SHA="$(python -c 'import json; print(json.load(open("tag_obj.json"))["object"]["sha"])')"
+              else
+                TAG_COMMIT_SHA="$TAG_OBJ_SHA"
+              fi
+            else
+              TAG_COMMIT_SHA=""
+            fi
+            TAG_COMMIT_SHA="$TAG_COMMIT_SHA" python - <<'PY'
+          import json, os, sys
+          sys.path.insert(0, ".")
+          from tools.gui_visual_verify import verify_workflow_run_provenance
+          run_meta = json.loads(open("run_meta.json", encoding="utf-8").read())
+          tag_commit = (os.environ.get("TAG_COMMIT_SHA") or "").strip().lower()
+          exp_sha = (os.environ.get("EXPECTED_HEAD_SHA") or "").strip().lower() or tag_commit
+          if tag_commit and os.environ.get("EXPECTED_HEAD_SHA"):
+              assert tag_commit == os.environ["EXPECTED_HEAD_SHA"].strip().lower(), "Tag commit SHA disagrees with expected_head_sha"
+          prov = verify_workflow_run_provenance(
+              run_meta,
+              expected_repo=os.environ["GITHUB_REPOSITORY"],
+              expected_workflow_path=".github/workflows/release.yml",
+              expected_tag=os.environ.get("RELEASE_TAG", ""),
+              expected_head_sha=exp_sha,
+          )
+          prov["verifier_sha"] = os.environ.get("VERIFIER_SHA", "unknown").lower()
+          prov["tested_head_sha"] = prov["head_sha"]
+          open("verified_run_prov.json", "w", encoding="utf-8").write(json.dumps(prov, indent=2) + "\n")
+          print("Verified producer workflow run provenance:", prov)
+          PY
             gh run download "$BUILD_RUN_ID" \
               --repo "$GITHUB_REPOSITORY" \
-              --dir staged_release \
+              --dir raw_release \
               --pattern "release-*"
-            # Flatten nested artifact dirs into staged_release/ and generate checksums if absent.
-            find staged_release -mindepth 2 -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "SHA256SUMS.txt" \) -exec cp -f {} staged_release/ \;
-            if [ ! -f staged_release/SHA256SUMS.txt ]; then
-              (cd staged_release && sha256sum *.zip *.tar.gz | sort > SHA256SUMS.txt)
-            fi
+            python - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.gui_visual_verify import verify_staged_release_artifacts
+          arts = json.loads(open("artifacts_meta.json", encoding="utf-8").read()).get("artifacts", [])
+          prov_in = json.loads(open("verified_run_prov.json", encoding="utf-8").read())
+          plats = ("macOS-arm64", "macOS-x64") if os.environ.get("PLATFORMS") == "macos-only" else ("Windows-x64", "Linux-x64", "macOS-arm64", "macOS-x64")
+          prov = verify_staged_release_artifacts(
+              Path("raw_release"),
+              Path("staged_release"),
+              expected_platforms=plats,
+              artifact_records=arts,
+              provenance_meta=prov_in,
+          )
+          print("Staged producer-verified artifacts:", sorted(prov["archives"].keys()))
+          PY
           else
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > rel_meta.json
+            gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" > tag_ref.json
+            TAG_OBJ_TYPE="$(python -c 'import json; print(json.load(open("tag_ref.json"))["object"]["type"])')"
+            TAG_OBJ_SHA="$(python -c 'import json; print(json.load(open("tag_ref.json"))["object"]["sha"])')"
+            if [ "$TAG_OBJ_TYPE" = "tag" ]; then
+              gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" > tag_obj.json
+              TAG_COMMIT_SHA="$(python -c 'import json; print(json.load(open("tag_obj.json"))["object"]["sha"])')"
+            else
+              TAG_COMMIT_SHA="$TAG_OBJ_SHA"
+            fi
             gh release download "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --dir staged_release \
+              --dir raw_release \
               --pattern "*.zip" \
               --pattern "*.tar.gz" \
               --pattern "SHA256SUMS.txt"
+            TAG_COMMIT_SHA="$TAG_COMMIT_SHA" python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.gui_visual_verify import verify_staged_release_artifacts
+          tag_commit = os.environ["TAG_COMMIT_SHA"].strip().lower()
+          exp_sha = (os.environ.get("EXPECTED_HEAD_SHA") or "").strip().lower()
+          if exp_sha and tag_commit != exp_sha:
+              sys.exit(f"Release tag commit {tag_commit} does not match expected_head_sha {exp_sha}")
+          plats = ("macOS-arm64", "macOS-x64") if os.environ.get("PLATFORMS") == "macos-only" else ("Windows-x64", "Linux-x64", "macOS-arm64", "macOS-x64")
+          prov_in = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "head_branch": os.environ["RELEASE_TAG"],
+              "head_sha": tag_commit,
+              "tested_head_sha": tag_commit,
+              "verifier_sha": os.environ.get("VERIFIER_SHA", "unknown").lower(),
+              "source": "github-release",
+          }
+          prov = verify_staged_release_artifacts(
+              Path("raw_release"),
+              Path("staged_release"),
+              expected_platforms=plats,
+              provenance_meta=prov_in,
+          )
+          print("Staged release-verified artifacts:", sorted(prov["archives"].keys()))
+          PY
           fi
           ls -la staged_release
 
@@ -256,7 +357,7 @@ jobs:
               echo "ERROR: Expected exactly 1 archive for ${PLATFORM_TAG}.${ARCHIVE_EXT}, found ${#ARCH[@]}"
               exit 1
             fi
-            ARGS+=(--archive "${ARCH[0]}" --checksums staged_release/SHA256SUMS.txt)
+            ARGS+=(--archive "${ARCH[0]}" --checksums staged_release/SHA256SUMS.txt --provenance-json staged_release/provenance.json)
           fi
           if [ "${RUNNER_OS}" = "Linux" ]; then
             xvfb-run -a -s "-screen 0 1440x900x24" python tools/gui_visual_verify.py "${ARGS[@]}"

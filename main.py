@@ -1,4 +1,5 @@
-import argparse, sys
+import argparse, json, sys
+from pathlib import Path
 
 # Handle isolated archive worker subprocess BEFORE importing GUI/tkinter or app_logging.
 if len(sys.argv) >= 2 and sys.argv[1] == '--archive-worker':
@@ -24,7 +25,11 @@ def main():
     ap = argparse.ArgumentParser(prog=APP_NAME, description=f'{APP_NAME} v{APP_VERSION}')
     ap.add_argument('--portable', action='store_true', help='Store configuration and cache in a local data/ folder beside the app.')
     ap.add_argument('--config-dir', default=None, help='Explicit configuration directory override (for testing/isolation).')
-    ap.add_argument('--version', action='version', version=f'{APP_NAME} {APP_VERSION}')
+    ap.add_argument('--version', action='store_true', help='Print application name and version and exit.')
+    ap.add_argument(
+        '--version-out', default=None, metavar='PATH',
+        help='Optional path to write version text (useful for console-less Windows executables).',
+    )
     ap.add_argument('--gui-smoke-test', action='store_true', help='Run non-interactive GUI/cover/dialog smoke test and exit.')
     ap.add_argument(
         '--diagnostics-out', default=None, metavar='PATH',
@@ -34,8 +39,20 @@ def main():
         '--verify-https', nargs='?', const='default', default=None, metavar='URL',
         help='Explicitly test HTTPS TLS verification against a public endpoint (no credentials) and exit.',
     )
+    ap.add_argument(
+        '--verify-https-out', default=None, metavar='PATH',
+        help='Optional path to write structured JSON result from --verify-https.',
+    )
     ap.add_argument('files', nargs='*', help='Optional EPUB or PDF files/folders to load on startup.')
     args, _ = ap.parse_known_args()
+    if args.version:
+        ver_text = f'{APP_NAME} {APP_VERSION}'
+        if args.version_out:
+            out_p = Path(args.version_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(ver_text + '\n', encoding='utf-8')
+        print(ver_text)
+        sys.exit(0)
     try:
         configure_paths(portable=(True if args.portable else None), config_dir_override=args.config_dir)
     except EpubError as e:
@@ -63,9 +80,13 @@ def main():
         import net_tls
         target = net_tls.DEFAULT_VERIFY_URL if args.verify_https == 'default' else str(args.verify_https)
         res = net_tls.verify_public_https_endpoint(target)
+        if args.verify_https_out:
+            out_p = Path(args.verify_https_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, indent=2) + '\n', encoding='utf-8')
         print(
             f'HTTPS verify: backend={res["backend"]} tls_ok={res["tls_ok"]} '
-            f'http_status={res["http_status"]} detail={res["detail"]}'
+            f'endpoint_ok={res["endpoint_ok"]} http_status={res["http_status"]} detail={res["detail"]}'
         )
         sys.exit(0 if res['tls_ok'] else 1)
     if args.gui_smoke_test:

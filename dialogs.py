@@ -31,7 +31,7 @@ def _prep_dialog(app, title, w=None, h=None, modal=False, resizable=True):
 
 
 # ---- 1. Cover Browser Dialog (Section 7)
-def open_cover_browser(app, book):
+def open_cover_browser(app, book, *, discover_fn=None):
     caps = getattr(book, 'capabilities', documents.EPUB_CAPS)
     if not getattr(caps, 'supports_cover_replace', caps.supports_cover):
         messagebox.showinfo('Cover Browser unavailable',
@@ -250,8 +250,9 @@ def open_cover_browser(app, book):
         title, authors, isbns = book.fields['title'], list(book.fields['authors']), extract_isbns(book.fields, book.info)
 
         def worker():
-            covs = app.provider.discover_covers(title, authors, isbns, original_cover_bytes=orig_bytes,
-                                                cancel_event=app._combined_cancel(cancel_ev), force_refresh=force)
+            fn = discover_fn if discover_fn is not None else app.provider.discover_covers
+            covs = fn(title, authors, isbns, original_cover_bytes=orig_bytes,
+                      cancel_event=app._combined_cancel(cancel_ev), force_refresh=force)
 
             def finish():
                 if not d.winfo_exists():
@@ -1336,11 +1337,33 @@ def _resolve_java_launcher(configured=''):
     return shutil.which('java') or ''
 
 
+def _is_macos_java_stub(path_str: str) -> bool:
+    """Return True if path_str (or its symlink target) is the macOS Apple Java launcher shim."""
+    def _matches_stub(p: str) -> bool:
+        return (
+            p in ('/usr/bin/java', '/private/usr/bin/java')
+            or (p.startswith('/System/Library/Frameworks/JavaVM.framework/') and p.endswith('/java'))
+        )
+
+    raw = str(path_str or '').strip().replace('\\', '/').rstrip('/')
+    if not raw:
+        return False
+    if _matches_stub(raw):
+        return True
+    try:
+        resolved = os.path.realpath(path_str).replace('\\', '/').rstrip('/')
+        if resolved and _matches_stub(resolved):
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
     """Distinguish a Java launcher on PATH (notably macOS /usr/bin/java stub) from a verified JVM runtime.
 
-    Never executes macOS's /usr/bin/java stub directly so diagnostics do not trigger the OS
-    "Unable to locate a Java Runtime" dialog.
+    Never executes macOS's /usr/bin/java stub directly (even when explicitly configured or aliased)
+    so diagnostics do not trigger the OS "Unable to locate a Java Runtime" dialog.
     """
     cfg = (configured or '').strip()
     plat = sys.platform if platform_name is None else platform_name
@@ -1360,10 +1383,9 @@ def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
         combined = (out + '\n' + err).strip().lower()
         return 'version' in combined
 
-    # macOS stub guard: /usr/bin/java exists even when no JDK/JRE is installed.
-    is_mac_stub = (
-        plat == 'darwin' and not cfg and launcher.replace('\\', '/').rstrip('/') == '/usr/bin/java'
-    )
+    # macOS stub guard: /usr/bin/java (and aliases to it) exist even when no JDK/JRE is installed.
+    # Always guard resolved launcher identity regardless of whether `configured` was set.
+    is_mac_stub = (plat == 'darwin' and _is_macos_java_stub(launcher))
     if is_mac_stub:
         try:
             proc = runner(['/usr/libexec/java_home'], timeout=2.0)
@@ -1373,6 +1395,9 @@ def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
             home = home.strip()
             if proc.returncode == 0 and home:
                 real_java = Path(home) / 'bin' / 'java'
+                if _is_macos_java_stub(str(real_java)):
+                    return {'launcher': launcher, 'runtime': '', 'available': False,
+                            'status': 'no (macOS Java launcher stub only)'}
                 if real_java.is_file():
                     vp = runner([str(real_java), '-version'], timeout=2.0)
                     if vp.returncode == 0 and _has_version_text(vp):
@@ -1432,7 +1457,14 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
     ep = Path(epub_path)
     if not ep.is_file():
         return {'ok': False, 'error': f'EPUB file not found: {ep}', 'counts': {}, 'diagnostics': []}
-    java_exe = _resolve_java_launcher(java_path) if (java_path or '').strip() else detect_java_executable('')
+    if (java_path or '').strip():
+        resolved_cfg = _resolve_java_launcher(java_path)
+        if sys.platform == 'darwin' and _is_macos_java_stub(resolved_cfg):
+            java_exe = detect_java_executable(java_path)
+        else:
+            java_exe = resolved_cfg
+    else:
+        java_exe = detect_java_executable('')
     if not java_exe:
         return {
             'ok': False,

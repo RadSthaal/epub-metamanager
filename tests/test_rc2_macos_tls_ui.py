@@ -602,3 +602,181 @@ def test_cover_browser_uses_no_raw_tk_buttons():
     cb_start = src.index('def open_cover_browser(')
     cb_end = src.index('\ndef open_review_online(', cb_start)
     assert re.search(r'(?<![A-Za-z0-9_])tk\.Button\(', src[cb_start:cb_end]) is None
+
+
+# ---------------------------------------------------------------------------
+# Targeted RC2 Acceptance Regressions (Q1, J1, G1)
+# ---------------------------------------------------------------------------
+
+def test_q1_verify_https_rejects_plaintext_downgrade_and_proxy_407(tmp_path):
+    import io
+    import json
+    import os
+
+    # 1. Plaintext http:// CLI request must fail BEFORE network I/O (zero HTTP GETs)
+    hits = []
+
+    class _Plain(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            hits.append(1)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"docs":[]}')
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), _Plain)
+    thr = threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True)
+    thr.start()
+    try:
+        out_json = tmp_path / 'plain_https.json'
+        env = {k: v for k, v in os.environ.items() if not k.upper().endswith('_PROXY') and k not in ('SSL_CERT_FILE', 'SSL_CERT_DIR')}
+        env['NO_PROXY'] = '*'
+        proc = subprocess.run(
+            [sys.executable, '-B', str(Path(__file__).resolve().parent.parent / 'main.py'),
+             '--config-dir', str(tmp_path / 'cfg'),
+             '--verify-https', f'http://127.0.0.1:{srv.server_port}/',
+             '--verify-https-out', str(out_json)],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert proc.returncode != 0
+        assert 'tls_ok=True' not in proc.stdout
+        assert not hits
+        data = json.loads(out_json.read_text('utf-8'))
+        assert data['tls_ok'] is False
+        assert data['transport_verified'] is False
+        assert data['endpoint_ok'] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=2)
+
+    # 2. --version-out writes machine-readable version file
+    ver_file = tmp_path / 'ver.txt'
+    proc_v = subprocess.run(
+        [sys.executable, '-B', str(Path(__file__).resolve().parent.parent / 'main.py'),
+         '--version', '--version-out', str(ver_file)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert proc_v.returncode == 0
+    assert ver_file.read_text('utf-8').strip().startswith('EPUB MetaManager')
+
+    # 3. Proxy HTTP 407 must NOT report tls_ok=True
+    def _proxy_407(req, timeout=5):
+        raise urllib.error.HTTPError(req.full_url, 407, 'Proxy auth required', {}, io.BytesIO())
+
+    r407 = net_tls.verify_public_https_endpoint(opener=_proxy_407)
+    assert r407['ok'] is False
+    assert r407['tls_ok'] is False
+    assert r407['transport_verified'] is False
+    assert r407['http_status'] == 407
+
+    # 4. HTTPS -> HTTP redirect downgrade must be rejected
+    redir = net_tls._HttpsOnlyRedirectHandler()
+    req = urllib.request.Request('https://example.invalid/start')
+    with pytest.raises(net_tls.TLSConfigError, match='downgrade'):
+        redir.redirect_request(req, None, 302, 'Found', {}, 'http://example.invalid/insecure')
+    with pytest.raises(net_tls.TLSConfigError, match='downgrade'):
+        redir.redirect_request(req, None, 301, 'Moved', {}, 'file:///etc/passwd')
+
+    # 5. Verified origin TLS 200 vs 429 separation
+    ca_pem, leaf_pem, leaf_key = _generate_ca_and_leaf(tmp_path)
+    srv_ok, port_ok = _start_tls_server(leaf_pem, leaf_key, status_code=200)
+    srv_429, port_429 = _start_tls_server(leaf_pem, leaf_key, status_code=429)
+    try:
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(ca_pem)}, clear=False):
+            r200 = net_tls.verify_public_https_endpoint(f'https://127.0.0.1:{port_ok}/ok')
+            assert r200['tls_ok'] is True and r200['endpoint_ok'] is True and r200['transport_verified'] is True
+            r429 = net_tls.verify_public_https_endpoint(f'https://127.0.0.1:{port_429}/rl')
+            assert r429['tls_ok'] is True and r429['endpoint_ok'] is False and r429['transport_verified'] is True
+    finally:
+        srv_ok.shutdown(); srv_ok.server_close()
+        srv_429.shutdown(); srv_429.server_close()
+
+
+def test_j1_macos_java_stub_guard_blocks_explicit_and_aliased_shims(tmp_path):
+    # Empty, explicit /usr/bin/java, and explicit 'java' resolving to /usr/bin/java must NEVER invoke the shim.
+    for configured in ('', '/usr/bin/java', 'java'):
+        calls = []
+
+        def _runner(cmd, timeout=2.0):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 1, '', '')
+
+        with patch.object(dialogs, '_resolve_java_launcher', return_value='/usr/bin/java'):
+            res = dialogs.probe_java_runtime(configured, run_cmd=_runner, platform_name='darwin')
+        assert res['available'] is False
+        assert not any(c[0] == '/usr/bin/java' for c in calls), (configured, calls)
+
+    # Alias resolving via realpath to /usr/bin/java is also blocked
+    calls_alias = []
+    with patch.object(dialogs, '_resolve_java_launcher', return_value='/tmp/java-alias'), \
+         patch.object(dialogs.os.path, 'realpath', return_value='/usr/bin/java'):
+        res_alias = dialogs.probe_java_runtime(
+            '/tmp/java-alias',
+            run_cmd=lambda cmd, timeout=2.0: (calls_alias.append(list(cmd)) or subprocess.CompletedProcess(cmd, 1, '', '')),
+            platform_name='darwin',
+        )
+    assert res_alias['available'] is False
+    assert not any(c[0] == '/tmp/java-alias' for c in calls_alias)
+
+    # /usr/libexec/java_home pointing back to /usr/bin/java must be rejected without executing it
+    calls_loop = []
+
+    def _loop_runner(cmd, timeout=2.0):
+        calls_loop.append(list(cmd))
+        if cmd[0] == '/usr/libexec/java_home':
+            return subprocess.CompletedProcess(cmd, 0, '/usr\n', '')
+        return subprocess.CompletedProcess(cmd, 1, '', '')
+
+    with patch.object(dialogs, '_resolve_java_launcher', return_value='/usr/bin/java'):
+        res_loop = dialogs.probe_java_runtime('', run_cmd=_loop_runner, platform_name='darwin')
+    assert res_loop['available'] is False
+    assert calls_loop == [['/usr/libexec/java_home']]
+
+    # Legitimate custom JDK path continues to work
+    custom_java = tmp_path / 'myjdk' / 'bin' / 'java'
+    custom_java.parent.mkdir(parents=True)
+    custom_java.write_text('#!/bin/sh\n', encoding='utf-8')
+    res_custom = dialogs.probe_java_runtime(
+        str(custom_java),
+        run_cmd=lambda cmd, timeout=2.0: subprocess.CompletedProcess(cmd, 0, '', 'openjdk version "21.0.2"'),
+        platform_name='darwin',
+    )
+    assert res_custom['available'] is True
+    assert res_custom['runtime'] == str(custom_java)
+
+
+def test_g1_wrap_toolbar_no_shared_column_overflow_across_orders():
+    class _FakeBtn:
+        def __init__(self, w):
+            self.w = w
+            self.cell = None
+
+        def winfo_reqwidth(self):
+            return self.w
+
+        def grid_forget(self):
+            pass
+
+        def grid(self, **kw):
+            self.cell = kw
+
+    cases = [
+        ([180, 80, 80, 180], 300),
+        ([80, 180, 180, 80], 300),
+        ([60, 60, 60, 200], 260),
+        ([100, 50, 50, 100, 150], 280),
+        ([70, 140, 60, 160, 70], 260),
+        ([220, 40, 40, 40], 260),
+    ]
+    for widths, avail_w in cases:
+        btns = [_FakeBtn(w) for w in widths]
+        gui.WrapToolbar._relayout(SimpleNamespace(buttons=btns), avail_w)
+        cols = {}
+        for b in btns:
+            assert b.cell is not None
+            c = b.cell['column']
+            cols[c] = max(cols.get(c, 0), b.w + 2 * b.cell['padx'])
+        assert sum(cols.values()) <= avail_w, f'Overflow for {widths} in {avail_w}: {cols}'

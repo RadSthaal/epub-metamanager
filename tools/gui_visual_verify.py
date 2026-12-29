@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import html
@@ -9,16 +10,19 @@ import io
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -85,18 +89,140 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def _safe_extract_member_path(dest: Path, member_name: str) -> Path:
-    norm = member_name.replace('\\', '/')
+def _normalize_member_rel_posix(member_name: str) -> PurePosixPath:
+    """Validate and normalize an archive member path to a safe relative PurePosixPath."""
+    raw = str(member_name or '')
+    if not raw or '\x00' in raw:
+        raise ValueError(f'Refusing empty or NUL-containing archive entry: {member_name!r}')
+    norm = raw.replace('\\', '/')
     if norm.startswith('/') or re.match(r'^[A-Za-z]:', norm):
         raise ValueError(f'Refusing absolute archive entry: {member_name}')
-    parts = Path(norm).parts
+    # Strip trailing slash for directory entries, then normalize '.' segments.
+    stripped = norm.rstrip('/')
+    if not stripped or stripped == '.':
+        return PurePosixPath('.')
+    parts = [p for p in stripped.split('/') if p and p != '.']
     if '..' in parts:
         raise ValueError(f'Refusing path-traversal archive entry: {member_name}')
-    target = (dest / norm).resolve()
+    if not parts:
+        return PurePosixPath('.')
+    return PurePosixPath(*parts)
+
+
+def _safe_extract_member_path(dest: Path, member_name: str) -> Path:
+    rel = _normalize_member_rel_posix(member_name)
+    if rel == PurePosixPath('.'):
+        return dest.resolve()
+    target = (dest / Path(*rel.parts)).resolve()
     dest_resolved = dest.resolve()
     if target != dest_resolved and dest_resolved not in target.parents:
         raise ValueError(f'Archive entry escapes destination: {member_name}')
     return target
+
+
+def _validate_symlink_target_syntax(member_name: str, link_target: str) -> str:
+    raw = str(link_target or '')
+    if not raw or '\x00' in raw:
+        raise ValueError(f'Refusing empty or NUL symlink target: {member_name} -> {link_target!r}')
+    norm = raw.replace('\\', '/')
+    if norm.startswith('/') or re.match(r'^[A-Za-z]:', norm):
+        raise ValueError(f'Refusing absolute symlink in archive: {member_name} -> {link_target}')
+    return norm
+
+
+def _resolve_virtual_path(start_parts: list[str], rel_target: str, symlinks: dict[str, str], *, max_hops: int = 32) -> str:
+    """Resolve a relative path within a virtual archive tree, catching root escapes and cycles."""
+    queue = [p for p in rel_target.replace('\\', '/').split('/') if p and p != '.']
+    stack = list(start_parts)
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if part == '..':
+            if not stack:
+                raise ValueError(f'Symlink target escapes extraction root: {rel_target!r}')
+            stack.pop()
+            continue
+        stack.append(part)
+        cur = '/'.join(stack)
+        if cur in symlinks:
+            hops += 1
+            if hops > max_hops:
+                raise ValueError(f'Symlink cycle or excessive indirection detected at {cur!r}')
+            tgt = symlinks[cur]
+            stack.pop()  # replace symlink name with its parent directory
+            tgt_parts = [p for p in tgt.replace('\\', '/').split('/') if p and p != '.']
+            queue = tgt_parts + queue
+    return '/'.join(stack)
+
+
+def _preflight_validate_archive_entries(entries: list[dict]) -> None:
+    """Validate all archive entries (regular files, dirs, symlinks) before touching disk.
+
+    Rejects:
+    - Hardlinks and special devices/FIFOs
+    - Absolute paths, drive letters, NUL bytes, and '..' traversal in member names
+    - Duplicate or conflicting entry paths (including file/symlink vs. directory collisions)
+    - Symlinks whose target (direct or chained) escapes the extraction root or forms a cycle
+    - Any member whose parent directory traverses a symlink entry (regardless of entry order)
+    """
+    seen_kind: dict[str, str] = {}
+    seen_casefold: dict[str, str] = {}
+    symlinks: dict[str, str] = {}
+    non_sym_paths: list[str] = []
+
+    for ent in entries:
+        kind = ent['kind']
+        name = ent['name']
+        if kind not in ('dir', 'file', 'symlink'):
+            raise ValueError(f'Refusing unsupported archive entry type ({kind}): {name}')
+        rel = _normalize_member_rel_posix(name)
+        if rel == PurePosixPath('.'):
+            continue
+        key = rel.as_posix()
+        prev = seen_kind.get(key)
+        if prev is not None:
+            if prev == 'dir' and kind == 'dir':
+                continue
+            raise ValueError(f'Conflicting duplicate archive entry: {key}')
+        cf = key.casefold()
+        if cf in seen_casefold and seen_casefold[cf] != key:
+            raise ValueError(f'Case-colliding archive entries: {seen_casefold[cf]!r} and {key!r}')
+        seen_casefold[cf] = key
+        seen_kind[key] = kind
+        if kind == 'symlink':
+            tgt = _validate_symlink_target_syntax(name, ent['link_target'])
+            symlinks[key] = tgt
+        else:
+            non_sym_paths.append(key)
+
+    # Reject any file/dir/symlink placed beneath a symlinked parent directory (order-independent).
+    for key in list(seen_kind.keys()):
+        parts = key.split('/')
+        for i in range(1, len(parts)):
+            ancestor = '/'.join(parts[:i])
+            if ancestor in symlinks:
+                raise ValueError(f'Archive entry traverses symlink parent {ancestor!r}: {key!r}')
+            if seen_kind.get(ancestor) == 'file':
+                raise ValueError(f'Archive entry collides with file parent {ancestor!r}: {key!r}')
+
+    # Resolve every symlink target (including chained symlinks) inside the virtual root.
+    for skey, stgt in symlinks.items():
+        parent_parts = skey.split('/')[:-1]
+        _resolve_virtual_path(parent_parts, stgt, symlinks)
+
+
+def _create_verified_symlink(link_target: str, target_path: Path, dest_resolved: Path) -> None:
+    if target_path.exists() or target_path.is_symlink():
+        target_path.unlink()
+    os.symlink(link_target, target_path)
+    # Note: on Windows, resolving a relative symlink to a non-existent target succeeds lexically.
+    resolved = target_path.resolve()
+    if resolved != dest_resolved and dest_resolved not in resolved.parents:
+        try:
+            target_path.unlink()
+        except OSError:
+            pass
+        raise ValueError(f'Symlink escapes extraction destination: {target_path.name} -> {link_target}')
 
 
 def extract_release_archive(archive_path: Path, dest_dir: Path, *, checksums_path: Path | None = None) -> Path:
@@ -118,71 +244,324 @@ def extract_release_archive(archive_path: Path, dest_dir: Path, *, checksums_pat
     lname = arch.name.lower()
     if lname.endswith('.zip'):
         with zipfile.ZipFile(arch, 'r') as zf:
-            for info in zf.infolist():
-                target = _safe_extract_member_path(dest, info.filename)
+            infos = zf.infolist()
+            entries = []
+            for info in infos:
                 mode = (info.external_attr >> 16) & 0xFFFF
                 if stat.S_ISLNK(mode):
-                    link_target = zf.read(info.filename).decode('utf-8')
-                    if Path(link_target).is_absolute():
-                        raise ValueError(f'Refusing absolute symlink in archive: {info.filename} -> {link_target}')
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists() or target.is_symlink():
-                        target.unlink()
-                    os.symlink(link_target, target)
+                    entries.append({
+                        'kind': 'symlink',
+                        'name': info.filename,
+                        'link_target': zf.read(info.filename).decode('utf-8'),
+                        'info': info,
+                        'mode': mode,
+                    })
                 elif info.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
+                    entries.append({'kind': 'dir', 'name': info.filename, 'info': info, 'mode': mode})
                 else:
+                    entries.append({'kind': 'file', 'name': info.filename, 'info': info, 'mode': mode})
+            _preflight_validate_archive_entries(entries)
+
+            # Materialize directories and regular files first, then validated symlinks.
+            for ent in entries:
+                if ent['kind'] == 'dir':
+                    target = _safe_extract_member_path(dest, ent['name'])
+                    target.mkdir(parents=True, exist_ok=True)
+            for ent in entries:
+                if ent['kind'] == 'file':
+                    target = _safe_extract_member_path(dest, ent['name'])
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(zf.read(info.filename))
-                    if mode & 0o111 and sys.platform != 'win32':
+                    target.write_bytes(zf.read(ent['info'].filename))
+                    if ent['mode'] & 0o111 and sys.platform != 'win32':
                         try:
-                            os.chmod(target, mode & 0o777)
+                            os.chmod(target, ent['mode'] & 0o777)
                         except OSError:
                             pass
+            for ent in entries:
+                if ent['kind'] == 'symlink':
+                    target = _safe_extract_member_path(dest, ent['name'])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _create_verified_symlink(ent['link_target'], target, dest)
     elif lname.endswith(('.tar.gz', '.tgz')):
         with tarfile.open(arch, 'r:gz') as tf:
-            for member in tf.getmembers():
-                target = _safe_extract_member_path(dest, member.name)
+            members = tf.getmembers()
+            entries = []
+            for member in members:
+                if member.islnk():
+                    raise ValueError(f'Refusing hardlink in archive: {member.name} -> {member.linkname}')
                 if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
+                    entries.append({'kind': 'dir', 'name': member.name, 'member': member})
                 elif member.issym():
-                    if Path(member.linkname).is_absolute():
-                        raise ValueError(f'Refusing absolute symlink in tar: {member.name} -> {member.linkname}')
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists() or target.is_symlink():
-                        target.unlink()
-                    os.symlink(member.linkname, target)
+                    entries.append({'kind': 'symlink', 'name': member.name, 'link_target': member.linkname, 'member': member})
                 elif member.isfile():
+                    entries.append({'kind': 'file', 'name': member.name, 'member': member})
+                else:
+                    raise ValueError(f'Refusing unsupported special entry in archive: {member.name}')
+            _preflight_validate_archive_entries(entries)
+
+            for ent in entries:
+                if ent['kind'] == 'dir':
+                    target = _safe_extract_member_path(dest, ent['name'])
+                    target.mkdir(parents=True, exist_ok=True)
+            for ent in entries:
+                if ent['kind'] == 'file':
+                    target = _safe_extract_member_path(dest, ent['name'])
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    fobj = tf.extractfile(member)
+                    fobj = tf.extractfile(ent['member'])
                     if fobj is not None:
                         target.write_bytes(fobj.read())
                         if sys.platform != 'win32':
                             try:
-                                os.chmod(target, member.mode & 0o777)
+                                os.chmod(target, ent['member'].mode & 0o777)
                             except OSError:
                                 pass
+            for ent in entries:
+                if ent['kind'] == 'symlink':
+                    target = _safe_extract_member_path(dest, ent['name'])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _create_verified_symlink(ent['link_target'], target, dest)
     else:
         raise ValueError(f'Unsupported archive format: {arch.name}')
+
+    # Post-extraction defense-in-depth: confirm no extracted symlink escapes dest.
+    for p in dest.rglob('*'):
+        if p.is_symlink():
+            resolved = p.resolve()
+            if resolved != dest and dest not in resolved.parents:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                raise ValueError(f'Post-extraction symlink escaped destination: {p}')
     return dest
 
 
 def locate_frozen_executable(extracted_dir: Path, platform_name: str | None = None) -> Path:
     import app_info
     plat = sys.platform if platform_name is None else platform_name
-    base = Path(extracted_dir)
+    base = Path(extracted_dir).resolve()
     if plat == 'win32':
-        matches = sorted(base.rglob(f'{app_info.APP_NAME}.exe'))
+        raw_matches = sorted(base.rglob(f'{app_info.APP_NAME}.exe'))
     elif plat == 'darwin':
-        matches = sorted(base.rglob(f'{app_info.APP_NAME}.app/Contents/MacOS/{app_info.APP_NAME}'))
+        raw_matches = sorted(base.rglob(f'{app_info.APP_NAME}.app/Contents/MacOS/{app_info.APP_NAME}'))
     else:
-        matches = [
+        raw_matches = [
             p for p in sorted(base.rglob(app_info.APP_NAME))
-            if p.is_file() and p.parent.name == app_info.APP_NAME
+            if p.parent.name == app_info.APP_NAME
         ]
+    matches = []
+    for p in raw_matches:
+        if p.is_symlink() or not p.is_file():
+            continue
+        resolved = p.resolve()
+        if resolved != base and base in resolved.parents:
+            matches.append(resolved)
     if not matches:
-        raise FileNotFoundError(f'Could not locate {app_info.APP_NAME} executable under {base}')
+        raise FileNotFoundError(f'Could not locate regular {app_info.APP_NAME} executable under {base}')
+    if len(matches) > 1:
+        raise ValueError(f'Ambiguous executables found under {base}: {[m.name for m in matches]}')
     return matches[0]
+
+
+# ---------------------------------------------------------------------------
+# Artifact provenance verification (W1)
+# ---------------------------------------------------------------------------
+
+_SHA256_RE = re.compile(r'^[0-9a-fA-F]{40}$')
+
+
+def verify_workflow_run_provenance(
+    run_meta: dict,
+    *,
+    expected_repo: str,
+    expected_workflow_path: str = '.github/workflows/release.yml',
+    expected_tag: str = '',
+    expected_head_sha: str = '',
+    allowed_events: tuple[str, ...] = ('push', 'workflow_dispatch'),
+) -> dict:
+    """Strictly verify a GitHub Actions workflow run record before consuming its artifacts."""
+    if not isinstance(run_meta, dict):
+        raise ValueError('Invalid workflow run metadata (expected JSON object)')
+    repo_full = ((run_meta.get('repository') or {}).get('full_name') or '').strip()
+    head_repo_full = ((run_meta.get('head_repository') or {}).get('full_name') or '').strip()
+    if not expected_repo or repo_full != expected_repo:
+        raise ValueError(f'Workflow run repository mismatch: expected {expected_repo!r}, got {repo_full!r}')
+    if head_repo_full != expected_repo:
+        raise ValueError(f'Workflow run head_repository mismatch (refusing fork/untrusted source): {head_repo_full!r}')
+    wf_path = str(run_meta.get('path') or '').strip()
+    if wf_path != expected_workflow_path:
+        raise ValueError(f'Workflow path mismatch: expected {expected_workflow_path!r}, got {wf_path!r}')
+    status = str(run_meta.get('status') or '').strip()
+    conclusion = str(run_meta.get('conclusion') or '').strip()
+    if status != 'completed' or conclusion != 'success':
+        raise ValueError(f'Workflow run not successfully completed (status={status!r}, conclusion={conclusion!r})')
+    event = str(run_meta.get('event') or '').strip()
+    if event not in allowed_events:
+        raise ValueError(f'Untrusted workflow run event: {event!r} (allowed: {allowed_events})')
+    head_sha = str(run_meta.get('head_sha') or '').strip().lower()
+    if not _SHA256_RE.fullmatch(head_sha):
+        raise ValueError(f'Invalid workflow run head_sha: {head_sha!r}')
+    if expected_head_sha:
+        exp_sha = expected_head_sha.strip().lower()
+        if head_sha != exp_sha:
+            raise ValueError(f'Workflow run head_sha mismatch: expected {exp_sha}, got {head_sha}')
+    head_branch = str(run_meta.get('head_branch') or '').strip()
+    if event == 'push' and not head_branch.startswith('v'):
+        raise ValueError(f'Push workflow run must originate from a release tag v*, got {head_branch!r}')
+    if expected_tag and head_branch != expected_tag:
+        raise ValueError(f'Workflow run tag/branch mismatch: expected {expected_tag!r}, got {head_branch!r}')
+    return {
+        'run_id': str(run_meta.get('id') or ''),
+        'repository': repo_full,
+        'workflow_path': wf_path,
+        'event': event,
+        'status': status,
+        'conclusion': conclusion,
+        'head_sha': head_sha,
+        'head_branch': head_branch,
+    }
+
+
+def verify_staged_release_artifacts(
+    raw_dir: Path,
+    staged_dir: Path,
+    *,
+    expected_platforms: tuple[str, ...] = ('Windows-x64', 'Linux-x64', 'macOS-arm64', 'macOS-x64'),
+    artifact_records: list[dict] | None = None,
+    provenance_meta: dict | None = None,
+) -> dict:
+    """Validate downloaded producer artifacts without ever regenerating expected checksums from inputs."""
+    raw = Path(raw_dir).resolve()
+    staged = Path(staged_dir).resolve()
+    staged.mkdir(parents=True, exist_ok=True)
+    if not raw.is_dir():
+        raise FileNotFoundError(f'Raw downloaded artifact directory not found: {raw}')
+
+    # Walk recursively; refuse duplicate basenames (never silently overwrite via cp -f).
+    seen_files: dict[str, Path] = {}
+    for p in sorted(raw.rglob('*')):
+        if p.is_symlink():
+            raise ValueError(f'Refusing symlink in downloaded artifact directory: {p}')
+        if not p.is_file():
+            continue
+        if p.name in seen_files:
+            raise ValueError(f'Duplicate artifact basename detected: {p.name!r} ({seen_files[p.name]} vs {p})')
+        seen_files[p.name] = p
+
+    # Gather producer-supplied expected checksums ONLY (SHA256SUMS.txt or *.zip.sha256 / *.tar.gz.sha256).
+    producer_sums: dict[str, str] = {}
+    if 'SHA256SUMS.txt' in seen_files:
+        producer_sums.update(parse_sha256sums(seen_files['SHA256SUMS.txt']))
+    for name, path in sorted(seen_files.items()):
+        if name.endswith(('.zip.sha256', '.tar.gz.sha256')):
+            parsed = parse_sha256sums(path)
+            target_name = name[:-len('.sha256')]
+            if target_name not in parsed:
+                raise ValueError(f'Invalid producer checksum file {name}: missing hash for {target_name}')
+            if target_name in producer_sums and producer_sums[target_name] != parsed[target_name]:
+                raise ValueError(f'Conflicting producer checksums for {target_name}')
+            producer_sums[target_name] = parsed[target_name]
+
+    if not producer_sums:
+        raise ValueError('Missing producer-supplied checksum evidence (SHA256SUMS.txt or *.sha256); refusing to regenerate hashes from downloaded bytes')
+
+    # Map expected platforms to unique archives and verify against producer checksums.
+    ext_map = {
+        'Windows-x64': '.zip',
+        'Linux-x64': '.tar.gz',
+        'macOS-arm64': '.zip',
+        'macOS-x64': '.zip',
+    }
+    verified_archives: dict[str, dict] = {}
+    artifact_id_by_name = {}
+    for rec in (artifact_records or []):
+        aname = str(rec.get('name') or '')
+        aid = str(rec.get('id') or '')
+        if aname and aid:
+            artifact_id_by_name[aname] = aid
+
+    sums_lines: list[str] = []
+    for plat in expected_platforms:
+        ext = ext_map.get(plat, '.zip')
+        suffix = f'-{plat}{ext}'
+        matches = [n for n in seen_files if n.endswith(suffix)]
+        if len(matches) != 1:
+            raise ValueError(f'Expected exactly 1 archive for {plat} ({suffix}), found {len(matches)}: {matches}')
+        fname = matches[0]
+        expected_hash = producer_sums.get(fname)
+        if not expected_hash:
+            raise ValueError(f'Missing producer-supplied SHA-256 checksum for {fname}')
+        actual_hash = sha256_file(seen_files[fname])
+        if actual_hash != expected_hash:
+            raise ValueError(f'Producer checksum mismatch for {fname}: expected {expected_hash}, got {actual_hash}')
+        shutil.copy2(seen_files[fname], staged / fname)
+        sums_lines.append(f'{expected_hash}  {fname}')
+        verified_archives[plat] = {
+            'filename': fname,
+            'sha256': expected_hash,
+            'artifact_id': artifact_id_by_name.get(f'release-{plat}', ''),
+        }
+
+    (staged / 'SHA256SUMS.txt').write_text('\n'.join(sorted(sums_lines)) + '\n', encoding='utf-8')
+    prov = dict(provenance_meta or {})
+    prov['checksum_source'] = 'producer-verified'
+    prov['archives'] = verified_archives
+    (staged / 'provenance.json').write_text(json.dumps(prov, indent=2) + '\n', encoding='utf-8')
+    return prov
+
+
+# ---------------------------------------------------------------------------
+# Frozen diagnostics validator (Q2)
+# ---------------------------------------------------------------------------
+
+def _validate_frozen_diagnostics(diag_raw: str, *, require_native_truststore: bool = True) -> tuple[bool, str]:
+    """Validate packaged runtime dependencies and active TLS backend in smoke-test diagnostics."""
+    if not diag_raw or 'Packaged executable' not in diag_raw:
+        return False, 'missing Packaged executable header'
+    dep_line = next((ln.strip() for ln in diag_raw.splitlines() if 'Pillow=' in ln or ln.startswith('Dependencies:')), '')
+    tls_line = next((ln.strip() for ln in diag_raw.splitlines() if ln.startswith('TLS trust backend:')), '')
+    missing = []
+    for pkg in ('Pillow', 'truststore', 'certifi'):
+        m = re.search(rf'\b{pkg}=([^\s,;]+)', dep_line)
+        if not m:
+            missing.append(f'{pkg} (missing)')
+        elif m.group(1).lower() in ('not', 'none', 'missing', 'unavailable') or f'{pkg}=not installed' in dep_line:
+            missing.append(f'{pkg} (not installed)')
+    if missing:
+        return False, f'missing mandatory packaged dependencies: {", ".join(missing)}'
+    if not tls_line:
+        return False, 'missing TLS trust backend summary'
+    backend_val = tls_line.split(':', 1)[1].strip().lower()
+    if require_native_truststore and not backend_val.startswith('truststore'):
+        return False, f'native truststore backend not active ({tls_line})'
+    if 'invalid' in backend_val or 'unavailable' in backend_val:
+        return False, f'TLS backend unusable ({tls_line})'
+    return True, f'{tls_line} | {dep_line}'
+
+
+@contextlib.contextmanager
+def _deny_external_network():
+    """Block and count external socket/HTTP attempts during offline synthetic GUI verification (W4)."""
+    attempts: list[str] = []
+    orig_open = urllib.request.OpenerDirector.open
+    orig_conn = socket.create_connection
+
+    def _blocked_open(self, fullurl, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT):
+        target = getattr(fullurl, 'full_url', str(fullurl))
+        attempts.append(f'http:{target}')
+        raise RuntimeError(f'External HTTP request blocked during offline GUI verification: {target}')
+
+    def _blocked_conn(address, *args, **kwargs):
+        attempts.append(f'socket:{address}')
+        raise RuntimeError(f'External socket connection blocked during offline GUI verification: {address}')
+
+    urllib.request.OpenerDirector.open = _blocked_open
+    socket.create_connection = _blocked_conn
+    try:
+        yield attempts
+    finally:
+        urllib.request.OpenerDirector.open = orig_open
+        socket.create_connection = orig_conn
 
 
 # ---------------------------------------------------------------------------
@@ -293,8 +672,12 @@ def _find_win32_hwnd_for_pid(pid: int) -> int | None:
     return int(found[0]) if found else None
 
 
-def _find_macos_window_id_for_pid(pid: int) -> int | None:
-    """Resolve a visible CGWindowID belonging strictly to pid via CoreGraphics (no full-screen fallback)."""
+def _find_macos_window_id_for_pid(pid: int, *, title_contains: str | None = None) -> int | None:
+    """Resolve a visible CGWindowID belonging strictly to pid via CoreGraphics (no full-screen fallback).
+
+    When multiple layer-0 windows exist for `pid`, requires `title_contains` to disambiguate;
+    returns None if ambiguous so captures never record the wrong window.
+    """
     try:
         import ctypes
         cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
@@ -309,6 +692,8 @@ def _find_macos_window_id_for_pid(pid: int) -> int | None:
         cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         cf.CFStringCreateWithCString.restype = ctypes.c_void_p
         cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
         cf.CFNumberGetValue.restype = ctypes.c_bool
         cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         cf.CFRelease.argtypes = [ctypes.c_void_p]
@@ -322,6 +707,8 @@ def _find_macos_window_id_for_pid(pid: int) -> int | None:
         k_pid = cf.CFStringCreateWithCString(None, b'kCGWindowOwnerPID', kCFStringEncodingUTF8)
         k_num = cf.CFStringCreateWithCString(None, b'kCGWindowNumber', kCFStringEncodingUTF8)
         k_layer = cf.CFStringCreateWithCString(None, b'kCGWindowLayer', kCFStringEncodingUTF8)
+        k_name = cf.CFStringCreateWithCString(None, b'kCGWindowName', kCFStringEncodingUTF8)
+        candidates: list[tuple[int, str]] = []
         try:
             count = cf.CFArrayGetCount(arr)
             for i in range(count):
@@ -339,18 +726,40 @@ def _find_macos_window_id_for_pid(pid: int) -> int | None:
                 if l_ref:
                     cf.CFNumberGetValue(l_ref, kCFNumberInt64Type, ctypes.byref(win_layer))
                 if owner_pid.value == pid and win_layer.value == 0 and win_num.value > 0:
-                    return int(win_num.value)
+                    wname = ''
+                    name_ref = cf.CFDictionaryGetValue(d, k_name)
+                    if name_ref:
+                        buf = ctypes.create_string_buffer(512)
+                        if cf.CFStringGetCString(name_ref, buf, len(buf), kCFStringEncodingUTF8):
+                            wname = buf.value.decode('utf-8', errors='replace')
+                    candidates.append((int(win_num.value), wname))
         finally:
             cf.CFRelease(k_pid)
             cf.CFRelease(k_num)
             cf.CFRelease(k_layer)
+            cf.CFRelease(k_name)
             cf.CFRelease(arr)
+        if title_contains:
+            needle = title_contains.casefold()
+            matched = [wid for wid, wn in candidates if needle in wn.casefold()]
+            if len(matched) == 1:
+                return matched[0]
+            return None
+        if len(candidates) == 1:
+            return candidates[0][0]
+        return None
     except Exception:
         return None
-    return None
 
 
-def capture_specific_window(out_path: Path, *, hwnd: int | None = None, pid: int | None = None, xid: int | None = None) -> tuple[bool, str]:
+def capture_specific_window(
+    out_path: Path,
+    *,
+    hwnd: int | None = None,
+    pid: int | None = None,
+    xid: int | None = None,
+    title_contains: str | None = None,
+) -> tuple[bool, str]:
     """Capture ONLY the target application window. Refuses unsafe full-desktop fallbacks."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -373,9 +782,9 @@ def capture_specific_window(out_path: Path, *, hwnd: int | None = None, pid: int
 
     if sys.platform == 'darwin':
         target_pid = pid or os.getpid()
-        cg_id = _find_macos_window_id_for_pid(target_pid)
+        cg_id = _find_macos_window_id_for_pid(target_pid, title_contains=title_contains)
         if not cg_id:
-            return False, 'no macOS CGWindowID found for target process (refusing full-desktop capture)'
+            return False, 'no unambiguous macOS CGWindowID found for target window (refusing full-desktop capture)'
         try:
             proc = subprocess.run(['screencapture', '-x', '-l', str(cg_id), str(out)], capture_output=True, text=True, timeout=15)
             if proc.returncode != 0:
@@ -571,7 +980,21 @@ def _contrast_ratio(hex1: str, hex2: str) -> float:
     return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
 
 
-def run_source_verification(out_dir: Path, *, run_https_check: bool = True) -> dict:
+def _current_verifier_sha() -> str:
+    env_sha = os.environ.get('GITHUB_SHA', '').strip()
+    if _SHA256_RE.fullmatch(env_sha):
+        return env_sha.lower()
+    try:
+        proc = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=str(ROOT), capture_output=True, text=True, timeout=5)
+        out = (proc.stdout or '').strip().lower()
+        if proc.returncode == 0 and _SHA256_RE.fullmatch(out):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 'unknown'
+
+
+def run_source_verification(out_dir: Path, *, run_https_check: bool = True, provenance: dict | None = None) -> dict:
     import tkinter as tk
     from tkinter import ttk
     import app_info
@@ -587,9 +1010,14 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True) -> d
     tmp = Path(tempfile.mkdtemp(prefix='epub_mm_vis_src_'))
     orig_mac_appearance = get_macos_appearance()
     env_info = _collect_env_info()
+    verifier_sha = _current_verifier_sha()
+    prov = dict(provenance or {})
+    prov.setdefault('verifier_sha', verifier_sha)
+    prov.setdefault('tested_head_sha', verifier_sha)
     results = {
         'mode': 'source',
         'generated_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'provenance': prov,
         'environment': env_info,
         'widget_assertions': [],
         'visual_captures': [],
@@ -615,206 +1043,293 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True) -> d
         )
         app = gui.App(skip_wizard=True)
         try:
-            env_info['tcl_tk'] = f'{tk.TclVersion} / {tk.TkVersion}'
-            try:
-                env_info['tk_scaling'] = f'{float(app.tk.call("tk", "scaling")):.2f}'
-            except Exception:
-                env_info['tk_scaling'] = 'unknown'
-            env_info['screen'] = f'{app.winfo_screenwidth()}x{app.winfo_screenheight()}'
-
-            app.geometry('1088x700+40+40')
-            app.load_paths([ep], async_load=False)
-            app.update()
-            book = app.books[app.book_order[0]]
-            app.genre_sel.set_state(['Fantasy', 'Adventure'], suggested=['Horror'], status='1 suggestion found')
-
-            diag_raw = dialogs.build_diagnostic_report(app)
-            results['diagnostics'] = sanitize_public_text(diag_raw, extra_paths=[('<TEMP>', tmp)])
-
-            # --- Automated Widget / Diagnostics Assertions ---
-            style = ttk.Style(app)
-            add_check(
-                'widget_assertions', 'Diagnostics reports Pillow version',
-                STATUS_PASS if 'Pillow=not installed' not in diag_raw and 'Pillow=' in diag_raw else STATUS_FAIL,
-                next((ln for ln in diag_raw.splitlines() if ln.startswith('Dependencies:')), 'missing Dependencies line'),
-            )
-            add_check(
-                'widget_assertions', 'Diagnostics reports TLS backend',
-                STATUS_PASS if 'TLS trust backend:' in diag_raw else STATUS_FAIL,
-                next((ln for ln in diag_raw.splitlines() if ln.startswith('TLS trust backend:')), 'missing TLS line'),
-            )
-            add_check(
-                'widget_assertions', 'Diagnostics reports Java status',
-                STATUS_PASS if 'Java available:' in diag_raw else STATUS_FAIL,
-                next((ln for ln in diag_raw.splitlines() if 'Java available:' in ln), 'missing Java line'),
-            )
-            low_contrast = []
-            for mode in ('light', 'dark'):
-                pal = gui.THEMES[mode]
-                for st in ('unselected', 'selected', 'suggested'):
-                    c = gui._genre_chip_colors(pal, st, None)
-                    ratio = _contrast_ratio(c['bg'], c['fg'])
-                    if ratio < 4.5:
-                        low_contrast.append(f'{mode}/{st}={ratio:.2f}')
-            add_check(
-                'widget_assertions', 'Genre chip WCAG AA contrast (>= 4.5:1)',
-                STATUS_PASS if not low_contrast else STATUS_FAIL,
-                'All Light/Dark chip pairs >= 4.5:1' if not low_contrast else ', '.join(low_contrast),
-            )
-            if sys.platform == 'darwin':
-                lp = gui._light_theme_parent('darwin', style.theme_names())
-                add_check(
-                    'widget_assertions', 'macOS Light theme derives from clam',
-                    STATUS_PASS if lp == 'clam' else STATUS_FAIL,
-                    f'_light_theme_parent(darwin) -> {lp}',
-                )
-
-            def _capture_scene(scene_name, caption, target_win=None):
-                target = target_win or app
-                app.update_idletasks()
-                app.update()
-                time.sleep(0.35)
-                out_png = shots_dir / f'{scene_name}.png'
-                wid = None
+            with _deny_external_network() as blocked_net_calls:
+                env_info['tcl_tk'] = f'{tk.TclVersion} / {tk.TkVersion}'
                 try:
-                    wid = int(target.winfo_id())
+                    env_info['tk_scaling'] = f'{float(app.tk.call("tk", "scaling")):.2f}'
                 except Exception:
-                    wid = None
-                ok, detail = capture_specific_window(
-                    out_png,
-                    hwnd=wid if sys.platform == 'win32' else None,
-                    pid=os.getpid() if sys.platform == 'darwin' else None,
-                    xid=wid if sys.platform.startswith('linux') else None,
-                )
-                add_check(
-                    'visual_captures', scene_name,
-                    STATUS_PASS if ok else STATUS_UNAVAILABLE,
-                    f'{caption}: {detail}',
-                    file=f'screenshots/{scene_name}.png' if ok else '',
-                    caption=caption,
-                    window=f'{target.winfo_width()}x{target.winfo_height()}',
-                )
+                    env_info['tk_scaling'] = 'unknown'
+                env_info['screen'] = f'{app.winfo_screenwidth()}x{app.winfo_screenheight()}'
 
-            # 1. Light theme (1088x700 focused)
-            app.settings['theme'] = 'light'
-            app.apply_theme()
-            app.lift()
-            app.focus_force()
-            _capture_scene('main_light_1088x700', 'Main window — Light theme (1088x700, focused)')
-
-            # 2. Dark theme (1088x700 focused)
-            app.settings['theme'] = 'dark'
-            app.apply_theme()
-            app.lift()
-            app.focus_force()
-            _capture_scene('main_dark_1088x700', 'Main window — Dark theme (1088x700, focused)')
-            dark_ttk_ok = bool(app.genre_sel._buttons) and all(isinstance(b, ttk.Button) for b in app.genre_sel._buttons)
-            add_check(
-                'widget_assertions', 'Dark theme genre chips use styled ttk.Button',
-                STATUS_PASS if dark_ttk_ok else STATUS_FAIL,
-                f'{len(app.genre_sel._buttons)} genre chip button(s) checked',
-            )
-
-            # 3. Unfocused window (auxiliary Toplevel holds focus)
-            aux = tk.Toplevel(app)
-            aux.title('Focus Helper')
-            aux.geometry('180x80+1180+80')
-            aux.lift()
-            aux.focus_force()
-            _capture_scene('main_dark_unfocused_1088x700', 'Main window — Dark theme (1088x700, unfocused)')
-            aux.destroy()
-            app.lift()
-            app.focus_force()
-
-            # 4. System theme preference
-            app.settings['theme'] = 'system'
-            app.apply_theme()
-            resolved = app._resolved_theme()
-            _capture_scene('main_system_1088x700', f'Main window — System theme (resolved={resolved}, 1088x700)')
-
-            # 5. Cross-appearance scenarios (macOS OS appearance toggle)
-            if sys.platform == 'darwin' and orig_mac_appearance in ('light', 'dark'):
-                ok_d, msg_d = set_macos_appearance(True)
-                if ok_d:
-                    app.settings['theme'] = 'light'
-                    app.apply_theme()
-                    _capture_scene('main_light_under_dark_os', 'Light app theme under Dark macOS appearance')
-                else:
-                    add_check('visual_captures', 'main_light_under_dark_os', STATUS_UNAVAILABLE,
-                              f'Could not enable macOS Dark Mode: {msg_d}', caption='Light app theme under Dark OS')
-
-                ok_l, msg_l = set_macos_appearance(False)
-                if ok_l:
-                    app.settings['theme'] = 'dark'
-                    app.apply_theme()
-                    _capture_scene('main_dark_under_light_os', 'Dark app theme under Light macOS appearance')
-                else:
-                    add_check('visual_captures', 'main_dark_under_light_os', STATUS_UNAVAILABLE,
-                              f'Could not enable macOS Light Mode: {msg_l}', caption='Dark app theme under Light OS')
-            else:
-                reason = 'OS appearance toggle only applicable on macOS' if sys.platform != 'darwin' else 'Current macOS appearance unavailable'
-                add_check('visual_captures', 'main_light_under_dark_os', STATUS_UNAVAILABLE, reason,
-                          caption='Light app theme under Dark OS')
-                add_check('visual_captures', 'main_dark_under_light_os', STATUS_UNAVAILABLE, reason,
-                          caption='Dark app theme under Light OS')
-
-            # 6. Cover Browser dialog (synthetic image + text fallback thumbnails)
-            app.settings['theme'] = 'dark'
-            app.apply_theme()
-            before_dlgs = list(app._open_dialogs)
-            dialogs.open_cover_browser(app, book)
-            app.update()
-            cb_dlg = next((d for d in app._open_dialogs if d not in before_dlgs and d.winfo_exists()), None)
-            if cb_dlg is not None:
-                cb_dlg.update_idletasks()
-                cb_dlg.update()
-                _capture_scene('cover_browser_dark', 'Cover Browser dialog — Dark theme', target_win=cb_dlg)
-                cb_dlg.destroy()
-            else:
-                add_check('visual_captures', 'cover_browser_dark', STATUS_UNAVAILABLE,
-                          'Cover Browser dialog did not remain open', caption='Cover Browser dialog')
-            src_dialogs = Path(dialogs.__file__).read_text('utf-8')
-            cb_start = src_dialogs.index('def open_cover_browser(')
-            cb_end = src_dialogs.index('\ndef open_review_online(', cb_start)
-            no_raw_cb = re.search(r'(?<![A-Za-z0-9_])tk\.Button\(', src_dialogs[cb_start:cb_end]) is None
-            add_check(
-                'widget_assertions', 'Cover Browser uses no raw tk.Button widgets',
-                STATUS_PASS if no_raw_cb else STATUS_FAIL,
-                'Verified zero raw tk.Button calls inside open_cover_browser()',
-            )
-
-            # 7. Compact responsive layout check (800x600 @ scaling 1.33)
-            orig_scaling = app.tk.call('tk', 'scaling')
-            try:
-                app.tk.call('tk', 'scaling', 1.33)
-                app.apply_theme()
-                app.geometry('800x600+40+40')
-                app.update_idletasks()
+                app.geometry('1088x700+40+40')
+                app.load_paths([ep], async_load=False)
                 app.update()
-                app._actions_bar.reflow()
-                app.genre_sel.reflow_bars()
-                app.update_idletasks()
-                bar_right = app._actions_bar.winfo_rootx() + app._actions_bar.winfo_width() + 1
-                clipped = [
-                    str(b.cget('text')) for b in app._actions_bar.buttons
-                    if (not b.winfo_ismapped()) or (b.winfo_rootx() + b.winfo_width() > bar_right)
-                ]
-                add_check(
-                    'widget_assertions', 'Responsive Actions bar wrapping (800x600, scaling 1.33)',
-                    STATUS_PASS if not clipped else STATUS_FAIL,
-                    f'bar_w={app._actions_bar.winfo_width()}, clipped={clipped or "none"}',
-                )
-                _capture_scene('main_compact_800x600_scale133', 'Main window — Dark theme (800x600, scaling 1.33)')
-            finally:
-                app.tk.call('tk', 'scaling', orig_scaling)
+                book = app.books[app.book_order[0]]
+                app.genre_sel.set_state(['Fantasy', 'Adventure'], suggested=['Horror'], status='1 suggestion found')
 
-            # 8. Optional HTTPS TLS verification
+                diag_raw = dialogs.build_diagnostic_report(app)
+                results['diagnostics'] = sanitize_public_text(diag_raw, extra_paths=[('<TEMP>', tmp)])
+
+                # --- Automated Widget / Diagnostics Assertions ---
+                style = ttk.Style(app)
+                add_check(
+                    'widget_assertions', 'Diagnostics reports Pillow version',
+                    STATUS_PASS if 'Pillow=not installed' not in diag_raw and 'Pillow=' in diag_raw else STATUS_FAIL,
+                    next((ln for ln in diag_raw.splitlines() if ln.startswith('Dependencies:')), 'missing Dependencies line'),
+                )
+                add_check(
+                    'widget_assertions', 'Diagnostics reports TLS backend',
+                    STATUS_PASS if 'TLS trust backend:' in diag_raw else STATUS_FAIL,
+                    next((ln for ln in diag_raw.splitlines() if ln.startswith('TLS trust backend:')), 'missing TLS line'),
+                )
+                add_check(
+                    'widget_assertions', 'Diagnostics reports Java status',
+                    STATUS_PASS if 'Java available:' in diag_raw else STATUS_FAIL,
+                    next((ln for ln in diag_raw.splitlines() if 'Java available:' in ln), 'missing Java line'),
+                )
+                low_contrast = []
+                for mode in ('light', 'dark'):
+                    pal = gui.THEMES[mode]
+                    for st in ('unselected', 'selected', 'suggested'):
+                        c = gui._genre_chip_colors(pal, st, None)
+                        ratio = _contrast_ratio(c['bg'], c['fg'])
+                        if ratio < 4.5:
+                            low_contrast.append(f'{mode}/{st}={ratio:.2f}')
+                add_check(
+                    'widget_assertions', 'Genre chip WCAG AA contrast (>= 4.5:1)',
+                    STATUS_PASS if not low_contrast else STATUS_FAIL,
+                    'All Light/Dark chip pairs >= 4.5:1' if not low_contrast else ', '.join(low_contrast),
+                )
+                if sys.platform == 'darwin':
+                    lp = gui._light_theme_parent('darwin', style.theme_names())
+                    add_check(
+                        'widget_assertions', 'macOS Light theme derives from clam',
+                        STATUS_PASS if lp == 'clam' else STATUS_FAIL,
+                        f'_light_theme_parent(darwin) -> {lp}',
+                    )
+
+                def _capture_scene(scene_name, caption, target_win=None, title_contains=None):
+                    target = target_win or app
+                    app.update_idletasks()
+                    app.update()
+                    time.sleep(0.35)
+                    out_png = shots_dir / f'{scene_name}.png'
+                    wid = None
+                    try:
+                        wid = int(target.winfo_id())
+                    except Exception:
+                        wid = None
+                    ok, detail = capture_specific_window(
+                        out_png,
+                        hwnd=wid if sys.platform == 'win32' else None,
+                        pid=os.getpid() if sys.platform == 'darwin' else None,
+                        xid=wid if sys.platform.startswith('linux') else None,
+                        title_contains=title_contains,
+                    )
+                    add_check(
+                        'visual_captures', scene_name,
+                        STATUS_PASS if ok else STATUS_UNAVAILABLE,
+                        f'{caption}: {detail}',
+                        file=f'screenshots/{scene_name}.png' if ok else '',
+                        caption=caption,
+                        window=f'{target.winfo_width()}x{target.winfo_height()}',
+                    )
+
+                # 1. Light theme (1088x700 focused)
+                app.settings['theme'] = 'light'
+                app.apply_theme()
+                app.lift()
+                app.focus_force()
+                _capture_scene('main_light_1088x700', 'Main window — Light theme (1088x700, focused)',
+                               title_contains=app_info.APP_NAME)
+
+                # 2. Dark theme (1088x700 focused)
+                app.settings['theme'] = 'dark'
+                app.apply_theme()
+                app.lift()
+                app.focus_force()
+                _capture_scene('main_dark_1088x700', 'Main window — Dark theme (1088x700, focused)',
+                               title_contains=app_info.APP_NAME)
+                dark_ttk_ok = bool(app.genre_sel._buttons) and all(isinstance(b, ttk.Button) for b in app.genre_sel._buttons)
+                add_check(
+                    'widget_assertions', 'Dark theme genre chips use styled ttk.Button',
+                    STATUS_PASS if dark_ttk_ok else STATUS_FAIL,
+                    f'{len(app.genre_sel._buttons)} genre chip button(s) checked',
+                )
+
+                # 3. Unfocused window (auxiliary Toplevel holds focus)
+                aux = tk.Toplevel(app)
+                aux.title('Focus Helper')
+                aux.geometry('180x80+1180+80')
+                aux.lift()
+                aux.focus_force()
+                _capture_scene('main_dark_unfocused_1088x700', 'Main window — Dark theme (1088x700, unfocused)',
+                               title_contains=app_info.APP_NAME)
+                aux.destroy()
+                app.lift()
+                app.focus_force()
+
+                # 4. System theme preference
+                app.settings['theme'] = 'system'
+                app.apply_theme()
+                resolved = app._resolved_theme()
+                _capture_scene('main_system_1088x700', f'Main window — System theme (resolved={resolved}, 1088x700)',
+                               title_contains=app_info.APP_NAME)
+
+                # 5. Cross-appearance scenarios (macOS OS appearance toggle)
+                if sys.platform == 'darwin' and orig_mac_appearance in ('light', 'dark'):
+                    ok_d, msg_d = set_macos_appearance(True)
+                    if ok_d:
+                        app.settings['theme'] = 'light'
+                        app.apply_theme()
+                        _capture_scene('main_light_under_dark_os', 'Light app theme under Dark macOS appearance',
+                                       title_contains=app_info.APP_NAME)
+                    else:
+                        add_check('visual_captures', 'main_light_under_dark_os', STATUS_UNAVAILABLE,
+                                  f'Could not enable macOS Dark Mode: {msg_d}', caption='Light app theme under Dark OS')
+
+                    ok_l, msg_l = set_macos_appearance(False)
+                    if ok_l:
+                        app.settings['theme'] = 'dark'
+                        app.apply_theme()
+                        _capture_scene('main_dark_under_light_os', 'Dark app theme under Light macOS appearance',
+                                       title_contains=app_info.APP_NAME)
+                    else:
+                        add_check('visual_captures', 'main_dark_under_light_os', STATUS_UNAVAILABLE,
+                                  f'Could not enable macOS Light Mode: {msg_l}', caption='Dark app theme under Light OS')
+                else:
+                    reason = 'OS appearance toggle only applicable on macOS' if sys.platform != 'darwin' else 'Current macOS appearance unavailable'
+                    add_check('visual_captures', 'main_light_under_dark_os', STATUS_UNAVAILABLE, reason,
+                              caption='Light app theme under Dark OS')
+                    add_check('visual_captures', 'main_dark_under_light_os', STATUS_UNAVAILABLE, reason,
+                              caption='Dark app theme under Light OS')
+
+                # 6. Cover Browser dialog — strictly deterministic offline synthetic candidates (W4)
+                app.settings['theme'] = 'dark'
+                app.apply_theme()
+                orig_bytes = book.cover_bytes() or b''
+
+                def _synthetic_discover_covers(*_args, **_kwargs):
+                    return [
+                        CoverCandidate(
+                            source='Synthetic Local',
+                            url='',
+                            thumb_url='',
+                            width=320,
+                            height=480,
+                            file_size=len(orig_bytes),
+                            raw_bytes=orig_bytes,
+                            is_original=True,
+                            edition_title='The Synthetic Chronicle (Local Cover)',
+                            edition_format='EPUB',
+                            language='en',
+                        ),
+                        CoverCandidate(
+                            source='Synthetic Placeholder',
+                            url='',
+                            thumb_url='',
+                            width=0,
+                            height=0,
+                            file_size=0,
+                            raw_bytes=b'',
+                            is_original=False,
+                            edition_title='Synthetic Text Tile Fallback',
+                            edition_format='Paperback',
+                            language='en',
+                        ),
+                    ]
+
+                orig_discover = app.provider.discover_covers
+                app.provider.discover_covers = _synthetic_discover_covers
+                before_dlgs = list(app._open_dialogs)
+                try:
+                    dialogs.open_cover_browser(app, book, discover_fn=_synthetic_discover_covers)
+                    app.update()
+                    cb_dlg = next((d for d in app._open_dialogs if d not in before_dlgs and d.winfo_exists()), None)
+                    if cb_dlg is not None:
+                        # Wait briefly for worker thread to populate both synthetic tiles.
+                        deadline = time.monotonic() + 3.0
+                        tile_count = 0
+                        while time.monotonic() < deadline and cb_dlg.winfo_exists():
+                            cb_dlg.update_idletasks()
+                            cb_dlg.update()
+                            found_btns = []
+
+                            def _walk(w):
+                                for ch in w.winfo_children():
+                                    if isinstance(ch, ttk.Button) and str(ch.cget('text')) not in ('Use This Cover', 'Keep Original', 'Cancel', 'Refresh', 'Prev', 'Next', '◀', '▶'):
+                                        if isinstance(ch.master, tk.Frame) and getattr(ch.master, '_custom_bg', False):
+                                            found_btns.append(ch)
+                                    _walk(ch)
+
+                            _walk(cb_dlg)
+                            tile_count = len(found_btns)
+                            if tile_count >= 2:
+                                break
+                            time.sleep(0.05)
+                        add_check(
+                            'widget_assertions', 'Cover Browser renders deterministic synthetic tiles (offline)',
+                            STATUS_PASS if tile_count >= 2 else STATUS_FAIL,
+                            f'rendered {tile_count} synthetic tile(s) with zero external discovery',
+                        )
+                        _capture_scene('cover_browser_dark', 'Cover Browser dialog — Dark theme (synthetic)',
+                                       target_win=cb_dlg, title_contains='Cover Browser')
+                        cb_dlg.destroy()
+                    else:
+                        add_check('visual_captures', 'cover_browser_dark', STATUS_UNAVAILABLE,
+                                  'Cover Browser dialog did not remain open', caption='Cover Browser dialog')
+                finally:
+                    app.provider.discover_covers = orig_discover
+                src_dialogs = Path(dialogs.__file__).read_text('utf-8')
+                cb_start = src_dialogs.index('def open_cover_browser(')
+                cb_end = src_dialogs.index('\ndef open_review_online(', cb_start)
+                no_raw_cb = re.search(r'(?<![A-Za-z0-9_])tk\.Button\(', src_dialogs[cb_start:cb_end]) is None
+                add_check(
+                    'widget_assertions', 'Cover Browser uses no raw tk.Button widgets',
+                    STATUS_PASS if no_raw_cb else STATUS_FAIL,
+                    'Verified zero raw tk.Button calls inside open_cover_browser()',
+                )
+
+                # 7. Compact responsive layout check (800x600 @ scaling 1.33)
+                orig_scaling = app.tk.call('tk', 'scaling')
+                try:
+                    app.tk.call('tk', 'scaling', 1.33)
+                    app.apply_theme()
+                    app.geometry('800x600+40+40')
+                    app.update_idletasks()
+                    app.update()
+                    app.toolbar._relayout(790)
+                    app._actions_bar.reflow()
+                    app.genre_sel.reflow_bars()
+                    app.update_idletasks()
+                    tb_right = app.toolbar.winfo_rootx() + max(790, app.toolbar.winfo_width()) + 4
+                    tb_clipped = [
+                        str(b.cget('text')) for b in app.toolbar.buttons
+                        if (not b.winfo_ismapped()) or (b.winfo_rootx() + b.winfo_width() > tb_right)
+                    ]
+                    add_check(
+                        'widget_assertions', 'Responsive top toolbar wrapping (800x600, scaling 1.33)',
+                        STATUS_PASS if not tb_clipped else STATUS_FAIL,
+                        f'tb_w={app.toolbar.winfo_width()}, clipped={tb_clipped or "none"}',
+                    )
+                    bar_right = app._actions_bar.winfo_rootx() + app._actions_bar.winfo_width() + 1
+                    clipped = [
+                        str(b.cget('text')) for b in app._actions_bar.buttons
+                        if (not b.winfo_ismapped()) or (b.winfo_rootx() + b.winfo_width() > bar_right)
+                    ]
+                    add_check(
+                        'widget_assertions', 'Responsive Actions bar wrapping (800x600, scaling 1.33)',
+                        STATUS_PASS if not clipped else STATUS_FAIL,
+                        f'bar_w={app._actions_bar.winfo_width()}, clipped={clipped or "none"}',
+                    )
+                    _capture_scene('main_compact_800x600_scale133', 'Main window — Dark theme (800x600, scaling 1.33)',
+                                   title_contains=app_info.APP_NAME)
+                finally:
+                    app.tk.call('tk', 'scaling', orig_scaling)
+
+                add_check(
+                    'widget_assertions', 'Offline synthetic GUI verification made zero external network calls',
+                    STATUS_PASS if not blocked_net_calls else STATUS_FAIL,
+                    '0 external network attempts' if not blocked_net_calls else f'blocked: {blocked_net_calls[:5]}',
+                )
+
+            # 8. Optional explicit HTTPS TLS verification (strictly separate from offline synthetic scenes)
             if run_https_check:
                 hres = net_tls.verify_public_https_endpoint()
                 add_check(
                     'https_checks', 'Public HTTPS TLS verification (source)',
-                    STATUS_PASS if hres['tls_ok'] else STATUS_FAIL,
-                    f'backend={hres["backend"]} http_status={hres["http_status"]} {hres["detail"]}',
+                    STATUS_PASS if (hres['tls_ok'] and hres.get('transport_verified', True)) else STATUS_FAIL,
+                    f'backend={hres["backend"]} http_status={hres["http_status"]} endpoint_ok={hres.get("endpoint_ok")} {hres["detail"]}',
                 )
             else:
                 add_check('https_checks', 'Public HTTPS TLS verification (source)', STATUS_UNAVAILABLE,
@@ -845,14 +1360,22 @@ def run_frozen_verification(
     archive: Path | None = None,
     checksums: Path | None = None,
     run_https_check: bool = True,
+    provenance: dict | None = None,
+    require_native_truststore: bool = True,
 ) -> dict:
     shots_dir = out_dir / 'screenshots'
     shots_dir.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix='epub_mm_vis_frz_'))
     env_info = _collect_env_info()
+    prov = dict(provenance or {})
+    prov.setdefault('verifier_sha', _current_verifier_sha())
+    if archive is not None and Path(archive).is_file():
+        prov.setdefault('tested_archive', Path(archive).name)
+        prov.setdefault('tested_archive_sha256', sha256_file(Path(archive)))
     results = {
         'mode': 'frozen',
         'generated_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'provenance': prov,
         'environment': env_info,
         'widget_assertions': [],
         'visual_captures': [],
@@ -891,14 +1414,22 @@ def run_frozen_verification(
         ep = create_synthetic_epub(tmp)
         cfg = tmp / 'cfg'
         cfg.mkdir(parents=True, exist_ok=True)
+        ver_file = tmp / 'version.txt'
         diag_file = tmp / 'diagnostics.txt'
+        https_file = tmp / 'https_verify.json'
 
-        # 1. --version
-        p_ver = subprocess.run([str(exe), '--version'], capture_output=True, text=True, timeout=20)
+        # 1. --version (prefer --version-out file for console=False Windows executables)
+        p_ver = subprocess.run(
+            [str(exe), '--version', '--version-out', str(ver_file)],
+            capture_output=True, text=True, timeout=20,
+        )
+        ver_text = ver_file.read_text('utf-8', errors='replace').strip() if ver_file.is_file() else ''
+        if not ver_text:
+            ver_text = (p_ver.stdout or '').strip()
         add_check(
             'frozen_checks', 'Frozen --version',
-            STATUS_PASS if p_ver.returncode == 0 and p_ver.stdout.strip() else STATUS_FAIL,
-            f'rc={p_ver.returncode} stdout={p_ver.stdout.strip() or "(empty)"}',
+            STATUS_PASS if p_ver.returncode == 0 and bool(ver_text) else STATUS_FAIL,
+            f'rc={p_ver.returncode} version={ver_text or "(empty)"}',
         )
 
         # 2. Offline --gui-smoke-test --diagnostics-out
@@ -920,10 +1451,13 @@ def run_frozen_verification(
                 STATUS_PASS if ('Packaged executable' in diag_raw and 'Pillow=' in diag_raw and 'Pillow=not installed' not in diag_raw) else STATUS_FAIL,
                 next((ln for ln in diag_raw.splitlines() if ln.startswith('Dependencies:')), 'missing Dependencies line'),
             )
+            tls_diag_ok, tls_diag_detail = _validate_frozen_diagnostics(
+                diag_raw, require_native_truststore=require_native_truststore,
+            )
             add_check(
                 'frozen_checks', 'Frozen truststore & certifi diagnostics',
-                STATUS_PASS if ('truststore=' in diag_raw and 'certifi=' in diag_raw and 'TLS trust backend:' in diag_raw) else STATUS_FAIL,
-                next((ln for ln in diag_raw.splitlines() if ln.startswith('TLS trust backend:')), 'missing TLS line'),
+                STATUS_PASS if tls_diag_ok else STATUS_FAIL,
+                tls_diag_detail,
             )
             java_line = next((ln for ln in diag_raw.splitlines() if 'Java available:' in ln), '')
             add_check(
@@ -939,17 +1473,37 @@ def run_frozen_verification(
         else:
             add_check('frozen_checks', 'Frozen diagnostics output', STATUS_FAIL, 'diagnostics file was not created')
 
-        # 3. Public HTTPS TLS verification (explicit, credential-free)
+        # 3. Public HTTPS TLS verification (explicit, credential-free; prefers structured JSON file)
         if run_https_check:
             p_tls = subprocess.run(
-                [str(exe), '--config-dir', str(cfg), '--verify-https'],
+                [str(exe), '--config-dir', str(cfg), '--verify-https', '--verify-https-out', str(https_file)],
                 capture_output=True, text=True, timeout=30,
             )
-            out_tls = (p_tls.stdout or p_tls.stderr or '').strip()
+            if https_file.is_file():
+                try:
+                    hdata = json.loads(https_file.read_text('utf-8', errors='replace'))
+                    h_ok = (
+                        p_tls.returncode == 0
+                        and hdata.get('tls_ok') is True
+                        and hdata.get('transport_verified') is True
+                        and hdata.get('backend') not in (None, '', 'none', 'env-invalid')
+                    )
+                    h_detail = (
+                        f'rc={p_tls.returncode} backend={hdata.get("backend")} '
+                        f'tls_ok={hdata.get("tls_ok")} endpoint_ok={hdata.get("endpoint_ok")} '
+                        f'http_status={hdata.get("http_status")} {hdata.get("detail", "")}'
+                    )
+                except Exception as exc:
+                    h_ok = False
+                    h_detail = f'invalid --verify-https-out JSON ({type(exc).__name__}: {exc})'
+            else:
+                out_tls = (p_tls.stdout or p_tls.stderr or '').strip()
+                h_ok = (p_tls.returncode == 0 and 'tls_ok=True' in out_tls)
+                h_detail = f'rc={p_tls.returncode} {out_tls or "(empty output)"}'
             add_check(
                 'https_checks', 'Frozen --verify-https (public endpoint)',
-                STATUS_PASS if (p_tls.returncode == 0 and 'tls_ok=True' in out_tls) else STATUS_FAIL,
-                f'rc={p_tls.returncode} {out_tls}',
+                STATUS_PASS if h_ok else STATUS_FAIL,
+                h_detail,
             )
         else:
             add_check('https_checks', 'Frozen --verify-https (public endpoint)', STATUS_UNAVAILABLE,
@@ -981,7 +1535,7 @@ def run_frozen_verification(
                 time.sleep(3.0)
                 if proc.poll() is not None:
                     add_check(
-                        'visual_captures', f'frozen_main_{theme_name}', STATUS_UNAVAILABLE,
+                        'visual_captures', f'frozen_main_{theme_name}', STATUS_FAIL,
                         f'Frozen app exited prematurely (rc={proc.returncode})',
                         caption=f'Frozen app — {theme_name.title()} theme',
                     )
@@ -1048,10 +1602,26 @@ def render_reports(results: dict, out_dir: Path) -> None:
         (out_dir / 'app.log').write_text(results['app_log'] + '\n', encoding='utf-8')
 
     # Markdown summary (also written to $GITHUB_STEP_SUMMARY)
+    prov = results.get('provenance') or {}
+    prov_lines = []
+    if prov:
+        prov_lines = [
+            f'- **Verifier revision:** `{prov.get("verifier_sha", "unknown")}`',
+            f'- **Tested revision:** `{prov.get("tested_head_sha", "unknown")}`',
+        ]
+        if prov.get('head_branch'):
+            prov_lines.append(f'- **Tested tag/branch:** `{prov["head_branch"]}`')
+        if prov.get('run_id'):
+            prov_lines.append(f'- **Producer workflow run ID:** `{prov["run_id"]}`')
+        if prov.get('tested_archive'):
+            prov_lines.append(f'- **Tested archive:** `{prov["tested_archive"]}` (`{prov.get("tested_archive_sha256", "unknown")}`)')
+        if prov.get('checksum_source'):
+            prov_lines.append(f'- **Checksum source:** `{prov["checksum_source"]}`')
     lines = [
         f'# GUI & Visual Verification — `{results.get("mode", "unknown")}` ({env.get("os", "")} / {env.get("arch", "")})',
         '',
         f'- **Generated:** {results.get("generated_at", "")}',
+        *prov_lines,
         f'- **Python:** {env.get("python", "unknown")} | **Tcl/Tk:** {env.get("tcl_tk", "unknown")} | **Tk scaling:** {env.get("tk_scaling", "unknown")} | **Screen:** {env.get("screen", "unknown")}',
         f'- **Counts:** **{counts[STATUS_PASS]} passed** · **{counts[STATUS_FAIL]} failed** · **{counts[STATUS_UNAVAILABLE]} unavailable**',
         '',
@@ -1110,6 +1680,16 @@ def render_reports(results: dict, out_dir: Path) -> None:
             )
         rows_html.append('</tbody></table>')
 
+    prov_html = ''
+    if prov:
+        prov_html = (
+            f'<p><strong>Verifier SHA:</strong> <code>{html.escape(str(prov.get("verifier_sha", "unknown")))}</code> &middot; '
+            f'<strong>Tested SHA:</strong> <code>{html.escape(str(prov.get("tested_head_sha", "unknown")))}</code>'
+            + (f' &middot; <strong>Tag/Branch:</strong> <code>{html.escape(str(prov["head_branch"]))}</code>' if prov.get('head_branch') else '')
+            + (f' &middot; <strong>Run ID:</strong> <code>{html.escape(str(prov["run_id"]))}</code>' if prov.get('run_id') else '')
+            + (f' &middot; <strong>Archive:</strong> <code>{html.escape(str(prov["tested_archive"]))}</code>' if prov.get('tested_archive') else '')
+            + '</p>'
+        )
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"/><title>EPUB MetaManager Visual Verification — {html.escape(env.get("os", ""))}</title>
@@ -1119,6 +1699,7 @@ th{{background:#f6f8fa}}code{{background:#f6f8fa;padding:1px 4px;border-radius:3
 .note{{background:#fff8c5;border:1px solid #d4a72c;padding:10px 14px;border-radius:6px;margin:16px 0}}</style></head>
 <body>
 <h1>EPUB MetaManager — GUI &amp; Visual Verification ({html.escape(results.get("mode", ""))})</h1>
+{prov_html}
 <p><strong>Platform:</strong> {html.escape(env.get("os", ""))} ({html.escape(env.get("arch", ""))}) &middot;
 <strong>Python:</strong> {html.escape(env.get("python", ""))} &middot;
 <strong>Tcl/Tk:</strong> {html.escape(env.get("tcl_tk", ""))} &middot;
@@ -1140,13 +1721,20 @@ def main(argv=None) -> int:
     ap.add_argument('--executable', default=None, help='Path to frozen executable (frozen mode).')
     ap.add_argument('--archive', default=None, help='Path to official .zip/.tar.gz release artifact (frozen mode).')
     ap.add_argument('--checksums', default=None, help='Optional SHA256SUMS.txt for verifying --archive.')
+    ap.add_argument('--provenance-json', default=None, help='Optional producer-verified provenance.json to embed in reports.')
     ap.add_argument('--run-https-check', action='store_true', default=False, help='Perform explicit credential-free HTTPS TLS check.')
     ap.add_argument('--require-screenshots', action='store_true', default=False, help='Fail if zero validated screenshots were captured.')
     args = ap.parse_args(argv)
 
+    prov = None
+    if args.provenance_json:
+        prov_path = Path(args.provenance_json)
+        if prov_path.is_file():
+            prov = json.loads(prov_path.read_text('utf-8'))
+
     out_dir = Path(args.output_dir).resolve()
     if args.mode == 'source':
-        results = run_source_verification(out_dir, run_https_check=args.run_https_check)
+        results = run_source_verification(out_dir, run_https_check=args.run_https_check, provenance=prov)
     else:
         results = run_frozen_verification(
             out_dir,
@@ -1154,6 +1742,7 @@ def main(argv=None) -> int:
             archive=Path(args.archive) if args.archive else None,
             checksums=Path(args.checksums) if args.checksums else None,
             run_https_check=args.run_https_check,
+            provenance=prov,
         )
 
     render_reports(results, out_dir)

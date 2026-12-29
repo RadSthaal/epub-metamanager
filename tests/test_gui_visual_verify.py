@@ -192,3 +192,300 @@ def test_extract_release_archive_verifies_sha256_and_blocks_traversal(tmp_path):
         zf.writestr('../escape.txt', b'nope')
     with pytest.raises(ValueError, match='path-traversal'):
         gvv.extract_release_archive(evil, tmp_path / 'out_evil')
+
+
+# ---------------------------------------------------------------------------
+# Targeted RC2 Acceptance Regressions (W1, W2, W3, Q2, W4)
+# ---------------------------------------------------------------------------
+
+def test_w3_extract_release_archive_blocks_relative_chained_cycles_hardlinks_and_preserves_internal(tmp_path):
+    import io
+    import os
+    import stat
+    import tarfile
+    from unittest.mock import patch
+
+    # Detect whether OS permits unprivileged symlink creation (Linux/macOS always; Windows needs Dev Mode).
+    can_symlink = False
+    probe_link = tmp_path / '_sym_probe'
+    try:
+        os.symlink('target', probe_link)
+        can_symlink = True
+        probe_link.unlink()
+    except OSError:
+        can_symlink = False
+
+    # 1. Legitimate internal relative symlink allowed (ZIP & TAR.GZ)
+    z_ok = tmp_path / 'internal.zip'
+    with zipfile.ZipFile(z_ok, 'w') as zf:
+        zf.writestr('local.txt', b'ok')
+        zi = zipfile.ZipInfo('sub/link')
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, '../local.txt')
+
+    t_ok = tmp_path / 'internal.tar.gz'
+    with tarfile.open(t_ok, 'w:gz') as tf:
+        data = b'ok'
+        ti_f = tarfile.TarInfo('local.txt')
+        ti_f.size = len(data)
+        tf.addfile(ti_f, io.BytesIO(data))
+        ti_l = tarfile.TarInfo('sub/link')
+        ti_l.type = tarfile.SYMTYPE
+        ti_l.linkname = '../local.txt'
+        tf.addfile(ti_l)
+
+    if can_symlink:
+        gvv.extract_release_archive(z_ok, tmp_path / 'z_ok')
+        assert (tmp_path / 'z_ok' / 'sub' / 'link').is_symlink()
+        gvv.extract_release_archive(t_ok, tmp_path / 't_ok')
+        assert (tmp_path / 't_ok' / 'sub' / 'link').is_symlink()
+    else:
+        created = []
+        with patch.object(gvv, '_create_verified_symlink', side_effect=lambda lt, tp, _d: created.append((lt, tp.name))):
+            gvv.extract_release_archive(z_ok, tmp_path / 'z_ok')
+            gvv.extract_release_archive(t_ok, tmp_path / 't_ok')
+        assert created == [('../local.txt', 'link'), ('../local.txt', 'link')]
+
+    # 2. Direct relative escape rejected (ZIP & TAR.GZ)
+    z_esc = tmp_path / 'esc.zip'
+    with zipfile.ZipFile(z_esc, 'w') as zf:
+        zi = zipfile.ZipInfo('sub/link')
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, '../../sibling.txt')
+    with pytest.raises(ValueError, match='escapes'):
+        gvv.extract_release_archive(z_esc, tmp_path / 'z_esc')
+    assert not (tmp_path / 'z_esc' / 'sub' / 'link').exists()
+
+    t_esc = tmp_path / 'esc.tar.gz'
+    with tarfile.open(t_esc, 'w:gz') as tf:
+        ti_l = tarfile.TarInfo('sub/link')
+        ti_l.type = tarfile.SYMTYPE
+        ti_l.linkname = '../../sibling.txt'
+        tf.addfile(ti_l)
+    with pytest.raises(ValueError, match='escapes'):
+        gvv.extract_release_archive(t_esc, tmp_path / 't_esc')
+
+    # 3. Chained symlink escape rejected
+    z_chain = tmp_path / 'chain.zip'
+    with zipfile.ZipFile(z_chain, 'w') as zf:
+        zi1 = zipfile.ZipInfo('a/l1')
+        zi1.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi1, '../b')
+        zi2 = zipfile.ZipInfo('b')
+        zi2.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi2, '../outside.txt')
+    with pytest.raises(ValueError, match='escapes'):
+        gvv.extract_release_archive(z_chain, tmp_path / 'z_chain')
+
+    # 4. Symlink cycle rejected
+    z_cyc = tmp_path / 'cyc.zip'
+    with zipfile.ZipFile(z_cyc, 'w') as zf:
+        zi1 = zipfile.ZipInfo('a')
+        zi1.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi1, 'b')
+        zi2 = zipfile.ZipInfo('b')
+        zi2.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi2, 'a')
+    with pytest.raises(ValueError, match='cycle'):
+        gvv.extract_release_archive(z_cyc, tmp_path / 'z_cyc')
+
+    # 5. Hardlink rejected in TAR.GZ
+    t_hl = tmp_path / 'hl.tar.gz'
+    with tarfile.open(t_hl, 'w:gz') as tf:
+        ti_h = tarfile.TarInfo('hard')
+        ti_h.type = tarfile.LNKTYPE
+        ti_h.linkname = 'other'
+        tf.addfile(ti_h)
+    with pytest.raises(ValueError, match='hardlink'):
+        gvv.extract_release_archive(t_hl, tmp_path / 't_hl')
+
+    # 6. File extracted beneath a symlink parent directory rejected (order-independent)
+    z_dirlink = tmp_path / 'dirlink.zip'
+    with zipfile.ZipFile(z_dirlink, 'w') as zf:
+        zf.writestr('linkdir/payload.txt', b'bad')
+        zi = zipfile.ZipInfo('linkdir')
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, 'realdir')
+    with pytest.raises(ValueError, match='symlink parent'):
+        gvv.extract_release_archive(z_dirlink, tmp_path / 'z_dirlink')
+
+    # 7. Ambiguous executables rejected by locate_frozen_executable
+    import app_info
+    amb = tmp_path / 'amb'
+    for d in ('one', 'two'):
+        p = amb / d / app_info.APP_NAME / f'{app_info.APP_NAME}.exe'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'exe')
+    with pytest.raises(ValueError, match='Ambiguous'):
+        gvv.locate_frozen_executable(amb, platform_name='win32')
+
+
+def test_q2_frozen_verification_fails_missing_truststore_early_exit_and_supports_file_outputs(tmp_path):
+    import subprocess
+    from unittest.mock import Mock, patch
+
+    def _run_mock(*, missing=False, empty_stdout=False, early_exit=False, write_files=False):
+        exe = tmp_path / f'fixture_{missing}_{empty_stdout}_{early_exit}_{write_files}'
+        exe.write_bytes(b'stub')
+
+        def _fake_run(cmd, **_kw):
+            out = 'EPUB MetaManager 1.0.0-rc.2'
+            if '--version-out' in cmd and write_files:
+                Path(cmd[cmd.index('--version-out') + 1]).write_text('EPUB MetaManager 1.0.0-rc.2\n', 'utf-8')
+            if '--gui-smoke-test' in cmd:
+                Path(cmd[cmd.index('--diagnostics-out') + 1]).write_text(
+                    'Packaged executable\n'
+                    f'Dependencies: Pillow=13.0.0, truststore={"not installed" if missing else "0.10.5"}, certifi=2026.11.20\n'
+                    f'TLS trust backend: {"certifi (fallback CA bundle)" if missing else "truststore (native OS certificate store)"}\n'
+                    'Java available: no\n',
+                    'utf-8',
+                )
+                log = Path(cmd[cmd.index('--config-dir') + 1]) / 'logs' / 'app.log'
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.write_text('[INFO] epub_editor.app: Starting fixture\n', 'utf-8')
+            if '--verify-https' in cmd:
+                out = 'tls_ok=True http_status=200'
+                if '--verify-https-out' in cmd and write_files:
+                    Path(cmd[cmd.index('--verify-https-out') + 1]).write_text(
+                        json.dumps({
+                            'ok': True, 'tls_ok': True, 'endpoint_ok': True,
+                            'transport_verified': True, 'backend': 'truststore',
+                            'http_status': 200, 'detail': 'ok',
+                        }),
+                        'utf-8',
+                    )
+            return subprocess.CompletedProcess(cmd, 0, '' if empty_stdout else out, '')
+
+        child = Mock(pid=1234, returncode=(1 if early_exit else None))
+        child.poll.return_value = 1 if early_exit else None
+        with patch.object(gvv, 'create_synthetic_epub', return_value=tmp_path / 'fake.epub'), \
+             patch.object(gvv, '_collect_env_info', return_value={}), \
+             patch.object(gvv.subprocess, 'run', _fake_run), \
+             patch.object(gvv.subprocess, 'Popen', return_value=child), \
+             patch.object(gvv.time, 'sleep'), \
+             patch.object(gvv, 'capture_specific_window', return_value=(False, 'no display')):
+            return gvv.run_frozen_verification(tmp_path / 'out', executable=exe, run_https_check=True)
+
+    # Missing truststore / fallback MUST FAIL
+    res_miss = _run_mock(missing=True)
+    assert any(c['name'] == 'Frozen truststore & certifi diagnostics' and c['status'] == gvv.STATUS_FAIL for c in res_miss['frozen_checks'])
+
+    # Early exit (rc=1) MUST FAIL (not UNAVAILABLE)
+    res_early = _run_mock(early_exit=True)
+    assert all(c['status'] == gvv.STATUS_FAIL for c in res_early['visual_captures'])
+
+    # Windows console=False (empty stdout) passes using structured file outputs
+    res_files = _run_mock(empty_stdout=True, write_files=True)
+    assert any(c['name'] == 'Frozen --version' and c['status'] == gvv.STATUS_PASS for c in res_files['frozen_checks'])
+    assert any(c['name'] == 'Frozen --verify-https (public endpoint)' and c['status'] == gvv.STATUS_PASS for c in res_files['https_checks'])
+    # Live running process with unavailable capture stays UNAVAILABLE (never PASSED or falsely FAILED)
+    assert all(c['status'] == gvv.STATUS_UNAVAILABLE for c in res_files['visual_captures'])
+
+
+def test_w1_provenance_verification_and_producer_checksums(tmp_path):
+    sha_a = 'a' * 40
+    sha_b = 'b' * 40
+    base_meta = {
+        'id': 99999,
+        'repository': {'full_name': 'RadSthaal/epub-metamanager'},
+        'head_repository': {'full_name': 'RadSthaal/epub-metamanager'},
+        'path': '.github/workflows/release.yml',
+        'status': 'completed',
+        'conclusion': 'success',
+        'event': 'push',
+        'head_branch': 'v1.0.0-rc.2',
+        'head_sha': sha_a,
+    }
+    prov = gvv.verify_workflow_run_provenance(
+        base_meta,
+        expected_repo='RadSthaal/epub-metamanager',
+        expected_tag='v1.0.0-rc.2',
+        expected_head_sha=sha_a,
+    )
+    assert prov['head_sha'] == sha_a and prov['run_id'] == '99999'
+
+    # Reject wrong repo, fork head_repository, wrong workflow, failed run, untrusted event, mismatched SHA/tag
+    for patch_kw, msg in (
+        ({'repository': {'full_name': 'evil/repo'}}, 'repository mismatch'),
+        ({'head_repository': {'full_name': 'fork/epub-metamanager'}}, 'head_repository mismatch'),
+        ({'path': '.github/workflows/other.yml'}, 'path mismatch'),
+        ({'conclusion': 'failure'}, 'not successfully completed'),
+        ({'event': 'pull_request'}, 'Untrusted workflow run event'),
+        ({'head_sha': sha_b}, 'head_sha mismatch'),
+        ({'head_branch': 'v0.0.1'}, 'tag/branch mismatch'),
+    ):
+        bad = dict(base_meta, **patch_kw)
+        with pytest.raises(ValueError, match=msg):
+            gvv.verify_workflow_run_provenance(
+                bad,
+                expected_repo='RadSthaal/epub-metamanager',
+                expected_tag='v1.0.0-rc.2',
+                expected_head_sha=sha_a,
+            )
+
+    # Producer checksums required; duplicates & tampering rejected
+    raw = tmp_path / 'raw'
+    d1 = raw / 'release-macOS-arm64'
+    d1.mkdir(parents=True)
+    arch = d1 / 'EPUB-MetaManager-1.0.0-rc.2-macOS-arm64.zip'
+    arch.write_bytes(b'zipbytes')
+    good_h = hashlib.sha256(b'zipbytes').hexdigest()
+
+    # Missing producer checksum file fails closed
+    with pytest.raises(ValueError, match='Missing producer-supplied checksum'):
+        gvv.verify_staged_release_artifacts(raw, tmp_path / 's1', expected_platforms=('macOS-arm64',))
+
+    # Valid producer .sha256 succeeds and records provenance
+    (d1 / f'{arch.name}.sha256').write_text(f'{good_h}  {arch.name}\n', 'utf-8')
+    res = gvv.verify_staged_release_artifacts(
+        raw, tmp_path / 's2',
+        expected_platforms=('macOS-arm64',),
+        artifact_records=[{'name': 'release-macOS-arm64', 'id': 123456}],
+        provenance_meta={'tested_head_sha': sha_a, 'verifier_sha': sha_b, 'run_id': '99999'},
+    )
+    assert res['checksum_source'] == 'producer-verified'
+    assert res['archives']['macOS-arm64']['artifact_id'] == '123456'
+    assert res['verifier_sha'] == sha_b and res['tested_head_sha'] == sha_a
+
+    # Tampered archive fails
+    arch.write_bytes(b'TAMPERED')
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        gvv.verify_staged_release_artifacts(raw, tmp_path / 's3', expected_platforms=('macOS-arm64',))
+
+    # Duplicate basename across subdirectories fails
+    arch.write_bytes(b'zipbytes')
+    d2 = raw / 'dup'
+    d2.mkdir()
+    (d2 / arch.name).write_bytes(b'other')
+    with pytest.raises(ValueError, match='Duplicate artifact basename'):
+        gvv.verify_staged_release_artifacts(raw, tmp_path / 's4', expected_platforms=('macOS-arm64',))
+
+
+def test_w2_community_workflow_gates_and_w1_visual_workflow_provenance():
+    # W2: community workflow must NOT stage/upload binaries under always()
+    cm = (ROOT / '.github' / 'workflows' / 'macos-community-test-build.yml').read_text('utf-8')
+    assert 'if: always()' not in cm
+    assert 'if: success()' in cm
+    assert 'if: failure() || cancelled()' in cm
+    assert 'EPUB-MetaManager-unofficial-test-FAILED-diagnostics-' in cm
+    assert 'expected_sha' in cm
+    assert 'refs/tags/*' in cm
+    assert 'tls trust backend: truststore' in cm.lower()
+    assert '--verify-https-out' in cm
+    assert '--version-out' in cm
+
+    # W1: visual workflow must NEVER regenerate SHA256SUMS.txt from downloaded bytes
+    vw = (ROOT / '.github' / 'workflows' / 'gui-visual-verify.yml').read_text('utf-8')
+    assert 'sha256sum *.zip *.tar.gz' not in vw
+    assert 'verify_workflow_run_provenance' in vw
+    assert 'verify_staged_release_artifacts' in vw
+    assert '--provenance-json' in vw
+    assert 'expected_head_sha' in vw
+
+
+def test_w4_source_cover_browser_uses_deterministic_discover_fn():
+    import inspect
+    body = inspect.getsource(gvv.run_source_verification)
+    assert 'discover_fn=' in body
+    assert '_deny_external_network' in body
+    assert 'discover_covers' in body

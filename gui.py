@@ -709,25 +709,52 @@ class WrapToolbar(ttk.Frame):
             prefix.grid_forget()
         for b in self.buttons:
             b.grid_forget()
-        # Account for shared Tk grid column widths so sum(col_max.values()) never exceeds max_w.
-        placed = []
-        row, col, col_max = 0, 0, {}
+        # Collect widgets and measured widths (+6 safety margin covers padx=2 on both sides).
+        items = []
         if prefix is not None:
-            pw = max(1, prefix.winfo_reqwidth()) + 6
-            placed.append((prefix, 0, 0, pw))
-            col_max[0] = pw
-            col = 1
+            items.append((prefix, max(1, prefix.winfo_reqwidth()) + 6))
         for b in self.buttons:
-            bw = max(1, b.winfo_reqwidth()) + 6
-            cand_w = max(col_max.get(col, 0), bw)
-            projected = sum(v for k, v in col_max.items() if k != col) + cand_w
-            if col > 0 and projected > max_w:
-                row += 1
-                col = 0
-                cand_w = max(col_max.get(0, 0), bw)
-            col_max[col] = cand_w
-            placed.append((b, row, col, bw))
-            col += 1
+            items.append((b, max(1, b.winfo_reqwidth()) + 6))
+        if not items:
+            return
+        # Fixed-point column-width loop: ensures shared Tk grid column maxima never overflow max_w
+        # regardless of button width ordering across wrapped rows.
+        min_col_w = {}
+        placed = []
+        for _ in range(len(items) + 2):
+            placed = []
+            row, col, used_col_max = 0, 0, {}
+            for w, bw in items:
+                cand_w = max(used_col_max.get(col, 0), min_col_w.get(col, 0), bw)
+                projected = sum(
+                    max(used_col_max.get(k, 0), min_col_w.get(k, 0))
+                    for k in used_col_max if k != col
+                ) + cand_w
+                if col > 0 and projected > max_w:
+                    row += 1
+                    col = 0
+                used_col_max[col] = max(used_col_max.get(col, 0), bw)
+                placed.append((w, row, col, bw))
+                col += 1
+            actual_cols = {}
+            for _w, _r, cc, bw in placed:
+                if bw > actual_cols.get(cc, 0):
+                    actual_cols[cc] = bw
+            if len(actual_cols) <= 1 or sum(actual_cols.values()) <= max_w:
+                break
+            widened = False
+            for cc, aw in actual_cols.items():
+                if aw > min_col_w.get(cc, 0) and any(_r > 0 and _c == cc and _bw == aw for _w, _r, _c, _bw in placed):
+                    min_col_w[cc] = aw
+                    widened = True
+            if not widened:
+                for cc, aw in actual_cols.items():
+                    if aw > min_col_w.get(cc, 0):
+                        min_col_w[cc] = aw
+                        widened = True
+                        break
+            if not widened:
+                break
         for w, r, c, _ in placed:
             w.grid(row=r, column=c, padx=2, pady=2, sticky='w')
 
