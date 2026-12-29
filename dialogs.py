@@ -169,22 +169,40 @@ def open_cover_browser(app, book):
                 app._post(lambda err=str(e): prev_lbl.config(image='', text=f'Download failed: {err}') if d.winfo_exists() else None)
         threading.Thread(target=worker, daemon=True).start()
 
-    def _render_strip():
+    strip_cells = []
+
+    def _update_strip_borders():
+        pal = getattr(app, '_palette', None) or {'sel_bg': '#1e6fd9', 'border': '#cccccc'}
+        sel_bg = pal.get('sel_bg', '#1e6fd9')
+        unsel_border = pal.get('border', '#cccccc')
+        for i, cell in enumerate(strip_cells):
+            if cell.winfo_exists():
+                cell.configure(bg=sel_bg if i == idx[0] else unsel_border)
+
+    def _render_strip(restore_focus=False):
+        had_focus = restore_focus
+        try:
+            cur_focus = d.focus_get()
+            if cur_focus is not None and str(cur_focus).startswith(str(strip_inner)):
+                had_focus = True
+        except Exception:
+            pass
         for w in strip_inner.winfo_children():
             w.destroy()
+        strip_cells.clear()
         thumb_photos.clear()
         from PIL import Image
         from gui import make_tk_photo
         pal = getattr(app, '_palette', None) or {'field_bg': '#ffffff', 'field_fg': '#1a1a1a', 'sel_bg': '#1e6fd9', 'border': '#cccccc'}
         sel_bg = pal.get('sel_bg', '#1e6fd9')
         unsel_border = pal.get('border', '#cccccc')
-        cell_bg = pal.get('field_bg', '#ffffff')
-        cell_fg = pal.get('field_fg', '#1a1a1a')
+        focus_btn = None
         for i, c in enumerate(filtered):
             bg = sel_bg if i == idx[0] else unsel_border
             cell = tk.Frame(strip_inner, bg=bg, padx=2, pady=2)
             cell._custom_bg = True
             cell.pack(side='left', padx=3, pady=3)
+            strip_cells.append(cell)
             if c.raw_bytes:
                 try:
                     with Image.open(io.BytesIO(c.raw_bytes)) as raw_im:
@@ -195,30 +213,21 @@ def open_cover_browser(app, book):
                     im.thumbnail((56, 78))
                     ph = make_tk_photo(d, im)
                     thumb_photos.append(ph)
-                    b = tk.Label(
-                        cell, image=ph, bg=cell_bg, cursor='hand2', takefocus=True,
-                        highlightthickness=1, highlightbackground=bg, highlightcolor=sel_bg, bd=0,
-                    )
+                    b = ttk.Button(cell, image=ph, command=lambda n=i: _pick(n))
                 except Exception:
-                    b = tk.Label(
-                        cell, text=f'{i + 1}\n{c.source[:8]}', width=8, height=4,
-                        bg=cell_bg, fg=cell_fg, cursor='hand2', takefocus=True,
-                        highlightthickness=1, highlightbackground=bg, highlightcolor=sel_bg, bd=0,
-                    )
+                    b = ttk.Button(cell, text=f'{i + 1}\n{c.source[:8]}', width=8, command=lambda n=i: _pick(n))
             else:
-                b = tk.Label(
-                    cell, text=f'{i + 1}\n{c.source[:8]}', width=8, height=4,
-                    bg=cell_bg, fg=cell_fg, cursor='hand2', takefocus=True,
-                    highlightthickness=1, highlightbackground=bg, highlightcolor=sel_bg, bd=0,
-                )
-            b.bind('<Button-1>', lambda _e, n=i: _pick(n))
-            b.bind('<Return>', lambda _e, n=i: (_pick(n), 'break')[1])
-            b.bind('<space>', lambda _e, n=i: (_pick(n), 'break')[1])
-            b.pack()
+                b = ttk.Button(cell, text=f'{i + 1}\n{c.source[:8]}', width=8, command=lambda n=i: _pick(n))
+            b.bind('<Return>', lambda _e, w=b: (w.invoke(), 'break')[1])
+            b.pack(fill='both', expand=True)
+            if i == idx[0]:
+                focus_btn = b
+        if had_focus and focus_btn is not None and focus_btn.winfo_exists():
+            focus_btn.focus_set()
 
     def _pick(n):
         idx[0] = n
-        _render_strip()
+        _update_strip_borders()
         show_current()
 
     def apply_filters(*_):
@@ -1098,8 +1107,8 @@ def open_smart_batch_dialog(app):
             try:
                 res = batch.run_workflow(drafts, selected_steps, catalog=app.catalog, provider=app.provider,
                                          settings=settings, cancel_event=app._combined_cancel(cancel_ev))
-            except Exception:
-                _LOG.exception('Smart Batch preview failed')
+            except Exception as exc:
+                _LOG.warning('Smart Batch preview failed (%s)', type(exc).__name__)
                 res = None
 
             def done():
@@ -1328,7 +1337,7 @@ def _resolve_java_launcher(configured=''):
 
 
 def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
-    """Distinguish a Java launcher on PATH (notably macOS /usr/bin/java stub) from a working JVM runtime.
+    """Distinguish a Java launcher on PATH (notably macOS /usr/bin/java stub) from a verified JVM runtime.
 
     Never executes macOS's /usr/bin/java stub directly so diagnostics do not trigger the OS
     "Unable to locate a Java Runtime" dialog.
@@ -1336,23 +1345,20 @@ def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
     cfg = (configured or '').strip()
     plat = sys.platform if platform_name is None else platform_name
     runner = run_cmd or _run_java_probe
-    use_cache = (run_cmd is None and platform_name is None)
-
     launcher = _resolve_java_launcher(cfg)
 
     if not launcher:
         return {'launcher': '', 'runtime': '', 'available': False, 'status': 'no'}
 
-    cache_key = None
-    if use_cache:
-        try:
-            st = os.stat(launcher)
-            cache_key = (plat, launcher, cfg, st.st_mtime_ns, st.st_size)
-        except OSError:
-            cache_key = (plat, launcher, cfg, 0, 0)
-        cached = _JAVA_PROBE_CACHE.get(cache_key)
-        if cached is not None:
-            return dict(cached)
+    def _has_version_text(proc):
+        out = proc.stdout or ''
+        err = proc.stderr or ''
+        if isinstance(out, bytes):
+            out = out.decode('utf-8', errors='ignore')
+        if isinstance(err, bytes):
+            err = err.decode('utf-8', errors='ignore')
+        combined = (out + '\n' + err).strip().lower()
+        return 'version' in combined
 
     # macOS stub guard: /usr/bin/java exists even when no JDK/JRE is installed.
     is_mac_stub = (
@@ -1361,35 +1367,31 @@ def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
     if is_mac_stub:
         try:
             proc = runner(['/usr/libexec/java_home'], timeout=2.0)
-            home = (proc.stdout or '').strip()
+            home = proc.stdout or ''
+            if isinstance(home, bytes):
+                home = home.decode('utf-8', errors='ignore')
+            home = home.strip()
             if proc.returncode == 0 and home:
                 real_java = Path(home) / 'bin' / 'java'
                 if real_java.is_file():
-                    res = {'launcher': launcher, 'runtime': str(real_java), 'available': True, 'status': 'yes'}
-                else:
-                    res = {'launcher': launcher, 'runtime': '', 'available': False,
-                           'status': 'no (macOS Java launcher stub only)'}
-            else:
-                res = {'launcher': launcher, 'runtime': '', 'available': False,
-                       'status': 'no (macOS Java launcher stub only)'}
+                    vp = runner([str(real_java), '-version'], timeout=2.0)
+                    if vp.returncode == 0 and _has_version_text(vp):
+                        return {'launcher': launcher, 'runtime': str(real_java), 'available': True, 'status': 'yes'}
+            return {'launcher': launcher, 'runtime': '', 'available': False,
+                    'status': 'no (macOS Java launcher stub only)'}
         except (OSError, subprocess.SubprocessError):
-            res = {'launcher': launcher, 'runtime': '', 'available': False,
-                   'status': 'no (macOS Java launcher stub only)'}
-    else:
-        try:
-            proc = runner([launcher, '-version'], timeout=2.0)
-            if proc.returncode == 0:
-                res = {'launcher': launcher, 'runtime': launcher, 'available': True, 'status': 'yes'}
-            else:
-                res = {'launcher': launcher, 'runtime': '', 'available': False,
-                       'status': 'no (launcher found, runtime unusable)'}
-        except (OSError, subprocess.SubprocessError):
-            res = {'launcher': launcher, 'runtime': '', 'available': False,
-                   'status': 'no (launcher found, runtime unusable)'}
+            return {'launcher': launcher, 'runtime': '', 'available': False,
+                    'status': 'no (macOS Java launcher stub only)'}
 
-    if use_cache and cache_key is not None:
-        _JAVA_PROBE_CACHE[cache_key] = dict(res)
-    return res
+    try:
+        proc = runner([launcher, '-version'], timeout=2.0)
+        if proc.returncode == 0 and _has_version_text(proc):
+            return {'launcher': launcher, 'runtime': launcher, 'available': True, 'status': 'yes'}
+        return {'launcher': launcher, 'runtime': '', 'available': False,
+                'status': 'no (launcher found, runtime unverified)'}
+    except (OSError, subprocess.SubprocessError):
+        return {'launcher': launcher, 'runtime': '', 'available': False,
+                'status': 'no (launcher found, runtime unusable)'}
 
 
 def detect_java_executable(configured=''):
@@ -2370,7 +2372,7 @@ def open_content_cleanup(app, initial_domain='', initial_phrase=''):
                         ))
                         scan_state['items'].append((iid, bk, fnd))
                 except Exception as e:
-                    _LOG.exception('Content Cleanup scan failed for %s', bk.path.name)
+                    _LOG.warning('Content Cleanup scan failed (%s)', type(e).__name__)
                     errs.append(f'{bk.path.name}: {type(e).__name__}: {e}')
                 app.update_progress(idx, len(epub_books), 'Scanning EPUB content…')
         finally:
@@ -2489,7 +2491,7 @@ def open_content_cleanup(app, initial_domain='', initial_phrase=''):
                     bak_name = res['backup_path'].name if res.get('backup_path') else 'none'
                     ok_lines.append(f'{bk.path.name}: {res["applied"]} item(s) cleaned (backup: {bak_name}) {notice}')
                 except Exception as e:
-                    _LOG.exception('Content Cleanup apply failed for %s', bk.path.name)
+                    _LOG.warning('Content Cleanup apply failed (%s)', type(e).__name__)
                     fail_lines.append(f'{bk.path.name}: {e}')
                 app.update_progress(idx, len(items), 'Cleaning books…')
         finally:
@@ -2894,12 +2896,11 @@ def open_check_updates(app):
         except Exception as e:
             if net_tls.is_tls_error(e):
                 detail = net_tls.describe_tls_error(e)
-                _LOG.warning('Update check TLS verification failed: %s', detail)
+                _LOG.warning('op=update_check category=tls detail=%s', detail)
                 err_txt = f'Update check failed due to SSL/TLS certificate verification:\n{detail}'
             else:
-                safe_err = redact_secrets(str(e))
-                _LOG.warning('Update check failed: %s', safe_err)
-                err_txt = f'Update check failed (offline or network error):\n{safe_err}'
+                _LOG.warning('op=update_check category=network error=%s', type(e).__name__)
+                err_txt = f'Update check failed (offline or network error: {type(e).__name__}).'
             app._post(lambda txt=err_txt: lbl.config(text=txt) if d.winfo_exists() else None)
 
     threading.Thread(target=worker, daemon=True).start()

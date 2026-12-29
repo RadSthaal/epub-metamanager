@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import ssl
-import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,10 +15,11 @@ _LOG = logging.getLogger('epub_editor.tls')
 
 DEFAULT_VERIFY_URL = 'https://openlibrary.org/search.json?title=Dune&fields=key,title&limit=1'
 DEFAULT_USER_AGENT = 'EPUBMetaManager/1.0 (+https://github.com/RadSthaal/epub-metamanager)'
+_HASH_ENTRY_RE = re.compile(r'^[0-9a-f]{8}\.\d+$')
 
 
 class TLSConfigError(OSError):
-    """Raised when an explicit user TLS configuration (e.g. SSL_CERT_FILE/SSL_CERT_DIR) is invalid."""
+    """Raised when an explicit user TLS configuration (SSL_CERT_FILE/SSL_CERT_DIR) or fallback store is invalid."""
 
 
 def _enforce_strict_context(ctx: ssl.SSLContext) -> ssl.SSLContext:
@@ -28,99 +29,139 @@ def _enforce_strict_context(ctx: ssl.SSLContext) -> ssl.SSLContext:
     return ctx
 
 
-def _linux_ca_count(ctx: ssl.SSLContext) -> int:
+def _create_native_ssl_context() -> ssl.SSLContext:
+    """Default seam: construct standalone truststore.SSLContext using the native OS trust store."""
+    import truststore
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def _certifi_bundle_path() -> str:
+    """Default seam: resolve bundled certifi CA bundle path."""
+    import certifi
+    return str(certifi.where() or '').strip()
+
+
+def _validate_ca_pem_file(path: Path) -> list[str]:
+    """Read and validate a PEM file contains at least one CA certificate (BasicConstraints ca=True)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    if not path.is_file():
+        raise TLSConfigError(f'Configured TLS CA file does not exist or is not a regular file')
     try:
-        stats = ctx.cert_store_stats()
-        return int(stats.get('x509_ca', 0))
-    except Exception:
-        return 0
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise TLSConfigError('Configured TLS CA file is unreadable') from exc
+    if not raw.strip():
+        raise TLSConfigError('Configured TLS CA file is empty')
+    try:
+        certs = x509.load_pem_x509_certificates(raw)
+    except Exception as exc:
+        raise TLSConfigError('Configured TLS CA file contains invalid PEM certificate data') from exc
+    if not certs:
+        raise TLSConfigError('Configured TLS CA file contains no certificates')
+    pems: list[str] = []
+    for cert in certs:
+        try:
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+            if not bc.ca:
+                raise TLSConfigError('Configured TLS CA file contains a non-CA certificate')
+        except x509.ExtensionNotFound as exc:
+            raise TLSConfigError('Configured TLS CA file contains a certificate without CA BasicConstraints') from exc
+        pems.append(cert.public_bytes(serialization.Encoding.PEM).decode('ascii'))
+    return pems
+
+
+def _load_explicit_ca_pems(env_map) -> list[str]:
+    """Strictly validate SSL_CERT_FILE and SSL_CERT_DIR together (distinguishing absent vs. empty)."""
+    paths: list[Path] = []
+    if 'SSL_CERT_FILE' in env_map:
+        raw_file = str(env_map['SSL_CERT_FILE'])
+        if not raw_file.strip():
+            raise TLSConfigError('SSL_CERT_FILE is set but empty')
+        paths.append(Path(raw_file))
+    if 'SSL_CERT_DIR' in env_map:
+        raw_dir = str(env_map['SSL_CERT_DIR'])
+        if not raw_dir.strip():
+            raise TLSConfigError('SSL_CERT_DIR is set but empty')
+        for segment in raw_dir.split(os.pathsep):
+            if not segment.strip():
+                raise TLSConfigError('SSL_CERT_DIR contains an empty directory entry')
+            dpath = Path(segment)
+            if not dpath.is_dir():
+                raise TLSConfigError('Configured SSL_CERT_DIR entry does not exist or is not a directory')
+            try:
+                entries = sorted(p for p in dpath.iterdir() if _HASH_ENTRY_RE.fullmatch(p.name))
+            except OSError as exc:
+                raise TLSConfigError('Configured SSL_CERT_DIR entry is unreadable') from exc
+            if not entries:
+                raise TLSConfigError('Configured SSL_CERT_DIR contains no OpenSSL hashed CA entries')
+            paths.extend(entries)
+
+    pems: list[str] = []
+    for p in paths:
+        pems.extend(_validate_ca_pem_file(p))
+    return pems
 
 
 def build_ssl_context(
     env=None,
     *,
-    truststore_mod=None,
-    certifi_mod=None,
-    platform_name: str | None = None,
+    native_ctor=None,
+    certifi_path_fn=None,
 ) -> tuple[ssl.SSLContext, str]:
     """Build a strict SSLContext using Option B precedence:
 
-    1. Explicit SSL_CERT_FILE / SSL_CERT_DIR environment variables (strictly validated; never silently overridden).
-    2. Native OS certificate trust store via truststore (Security.framework on macOS, CryptoAPI on Windows,
-       OpenSSL system store on Linux).
-    3. Controlled certifi CA bundle fallback ONLY when truststore cannot initialize or a Linux system store
-       has zero loaded CA certificates.
-    4. Stdlib default context fallback if neither truststore nor certifi is installed.
+    1. Read and strictly validate SSL_CERT_FILE / SSL_CERT_DIR together before selecting any backend.
+       Never mask missing, empty, malformed, or non-CA explicit entries by falling back.
+    2. Prefer standalone truststore.SSLContext(PROTOCOL_TLS_CLIENT) (native OS trust store).
+       Never infer unavailability from certificate enumeration counts (directories may load lazily).
+    3. Use certifi CA bundle fallback ONLY on a recognized backend ImportError when no explicit CA
+       overrides are configured. Unexpected errors (e.g. PermissionError, RuntimeError) propagate.
+    4. When explicit CA roots are supplied and truststore is unavailable (ImportError), construct an
+       explicit-root-only ssl.SSLContext without broadening trust with certifi.
 
     Certificate chain validation and hostname verification are always enforced.
     """
     env_map = os.environ if env is None else env
-    plat = sys.platform if platform_name is None else platform_name
+    explicit_pems = _load_explicit_ca_pems(env_map)
+    ctor = _create_native_ssl_context if native_ctor is None else native_ctor
+    bundle_fn = _certifi_bundle_path if certifi_path_fn is None else certifi_path_fn
 
-    # Priority 1: Explicit user-configured CA overrides (strictly validated; never silently fall back).
-    cafile = str(env_map.get('SSL_CERT_FILE') or '').strip()
-    capath = str(env_map.get('SSL_CERT_DIR') or '').strip()
-    if cafile or capath:
-        if cafile and not Path(cafile).is_file():
-            raise TLSConfigError(f'Configured SSL_CERT_FILE does not exist or is not a file: {cafile}')
-        if capath and not Path(capath).is_dir():
-            raise TLSConfigError(f'Configured SSL_CERT_DIR does not exist or is not a directory: {capath}')
-        try:
-            ctx = ssl.create_default_context(cafile=cafile or None, capath=capath or None)
-        except Exception as exc:
-            raise TLSConfigError(f'Failed to load configured TLS CA certificates: {exc}') from exc
-        return _enforce_strict_context(ctx), 'env'
-
-    # Priority 2: Native operating-system certificate trust store via truststore.
-    fallback_reason = ''
+    backend = 'truststore'
     try:
-        ts = truststore_mod
-        if ts is None:
-            import truststore as ts  # type: ignore[no-redef]
-        ctx = ts.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        _enforce_strict_context(ctx)
-        if plat.startswith('linux'):
-            # Unwrap underlying OpenSSL store check if exposed; fall back only when store is genuinely empty.
-            inner = getattr(ctx, '_ctx', ctx)
-            ca_count = _linux_ca_count(inner)
-            if ca_count <= 0:
-                fallback_reason = 'Linux system OpenSSL trust store has no loaded CA certificates'
-                _LOG.warning('%s; falling back to bundled certifi CA certificates', fallback_reason)
-            else:
-                return ctx, 'truststore'
+        ctx = ctor()
+    except ImportError:
+        if explicit_pems:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            backend = 'explicit-openssl'
+            _LOG.info('TLS backend truststore unavailable; using explicit CA configuration only')
         else:
-            return ctx, 'truststore'
-    except Exception as exc:
-        fallback_reason = f'truststore unavailable ({type(exc).__name__}: {exc})'
-        _LOG.warning('%s; falling back to bundled certifi CA certificates', fallback_reason)
+            bundle = str(bundle_fn() or '').strip()
+            if not bundle or not Path(bundle).is_file():
+                raise TLSConfigError('Fallback certifi CA bundle is missing or unreadable')
+            try:
+                ctx = ssl.create_default_context(cafile=bundle)
+            except Exception as exc:
+                raise TLSConfigError('Failed to initialize fallback certifi CA bundle') from exc
+            backend = 'certifi'
+            _LOG.warning('TLS backend truststore unavailable; using bundled certifi CA fallback')
 
-    # Priority 3: Controlled certifi CA bundle fallback.
-    try:
-        cf = certifi_mod
-        if cf is None:
-            import certifi as cf  # type: ignore[no-redef]
-        bundle = str(cf.where() or '').strip()
-        if not bundle or not Path(bundle).is_file():
-            raise TLSConfigError(f'certifi CA bundle missing or unreadable: {bundle!r}')
-        ctx = ssl.create_default_context(cafile=bundle)
-        _enforce_strict_context(ctx)
-        _LOG.info('Using certifi CA bundle fallback (%s)', fallback_reason or 'primary backend unavailable')
-        return ctx, 'certifi'
-    except Exception as exc:
-        _LOG.warning('certifi fallback unavailable (%s: %s); using stdlib default SSL context', type(exc).__name__, exc)
+    for pem in explicit_pems:
+        try:
+            ctx.load_verify_locations(cadata=pem)
+        except Exception as exc:
+            raise TLSConfigError('Failed to load validated explicit CA certificate') from exc
 
-    # Priority 4: Stdlib default fallback (still strictly verifying).
-    ctx = ssl.create_default_context()
-    return _enforce_strict_context(ctx), 'stdlib'
+    if explicit_pems and backend == 'truststore':
+        backend = 'truststore+explicit'
+
+    return _enforce_strict_context(ctx), backend
 
 
 def build_https_opener(*handlers, ssl_context: ssl.SSLContext | None = None, env=None) -> urllib.request.OpenerDirector:
     """Create a urllib OpenerDirector with strict shared TLS trust and default proxy support."""
     ctx = ssl_context if ssl_context is not None else build_ssl_context(env=env)[0]
-    if not isinstance(ctx, (ssl.SSLContext,)) and not (
-        getattr(ctx, 'verify_mode', None) == ssl.CERT_REQUIRED and getattr(ctx, 'check_hostname', False) is True
-    ):
-        raise TLSConfigError('Refusing to construct HTTPS opener with non-verifying SSL context')
     if getattr(ctx, 'verify_mode', None) != ssl.CERT_REQUIRED or getattr(ctx, 'check_hostname', False) is not True:
         raise TLSConfigError('Refusing to construct HTTPS opener without CERT_REQUIRED and check_hostname=True')
     return urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), *handlers)
@@ -129,22 +170,25 @@ def build_https_opener(*handlers, ssl_context: ssl.SSLContext | None = None, env
 def tls_backend_summary(env=None) -> str:
     """Return an offline, privacy-safe summary of the active TLS trust backend."""
     env_map = os.environ if env is None else env
-    has_file = bool(str(env_map.get('SSL_CERT_FILE') or '').strip())
-    has_dir = bool(str(env_map.get('SSL_CERT_DIR') or '').strip())
+    has_file = 'SSL_CERT_FILE' in env_map
+    has_dir = 'SSL_CERT_DIR' in env_map
     try:
         _ctx, backend = build_ssl_context(env=env_map)
-    except TLSConfigError as exc:
-        return f'invalid explicit configuration ({type(exc).__name__})'
+    except TLSConfigError:
+        return 'invalid explicit configuration (TLSConfigError)'
     except Exception as exc:
         return f'unavailable ({type(exc).__name__})'
-    if backend == 'env':
+    if backend == 'truststore+explicit':
         parts = [name for name, flag in (('SSL_CERT_FILE', has_file), ('SSL_CERT_DIR', has_dir)) if flag]
-        return f'env ({", ".join(parts)})'
+        return f'truststore + explicit ({", ".join(parts)})'
+    if backend == 'explicit-openssl':
+        parts = [name for name, flag in (('SSL_CERT_FILE', has_file), ('SSL_CERT_DIR', has_dir)) if flag]
+        return f'explicit OpenSSL ({", ".join(parts)})'
     if backend == 'truststore':
         return 'truststore (native OS certificate store)'
     if backend == 'certifi':
         return 'certifi (fallback CA bundle)'
-    return 'stdlib default OpenSSL store'
+    return backend
 
 
 def _walk_exception_chain(exc: BaseException | None):
@@ -156,7 +200,9 @@ def _walk_exception_chain(exc: BaseException | None):
         reason = getattr(cur, 'reason', None)
         if isinstance(reason, BaseException) and id(reason) not in seen:
             yield from _walk_exception_chain(reason)
-        nxt = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
+        nxt = getattr(cur, '__cause__', None)
+        if nxt is None and not getattr(cur, '__suppress_context__', False):
+            nxt = getattr(cur, '__context__', None)
         cur = nxt
 
 
@@ -169,21 +215,29 @@ def is_tls_error(exc: BaseException | None) -> bool:
 
 
 def describe_tls_error(exc: BaseException | None, secrets=None) -> str:
-    """Return a concise, actionable, secret-redacted description of a TLS failure."""
+    """Return a concise, allowlisted, privacy-safe TLS diagnostic description (never leaks raw exception text)."""
+    del secrets  # Static allowlisted strings only; never interpolate dynamic exception text.
+    found_ssl = None
     for item in _walk_exception_chain(exc):
         if isinstance(item, TLSConfigError):
-            return redact_secrets(str(item), secrets)
+            return 'invalid TLS CA configuration (check SSL_CERT_FILE / SSL_CERT_DIR)'
         if isinstance(item, ssl.SSLCertVerificationError):
-            msg = getattr(item, 'verify_message', None) or str(item)
-            low = msg.lower()
-            if 'hostname' in low or 'ip address mismatch' in low:
-                return redact_secrets(f'certificate hostname mismatch ({msg})', secrets)
-            if 'self-signed' in low or 'self signed' in low or 'local issuer' in low or 'unknown ca' in low:
-                return redact_secrets(f'untrusted certificate issuer ({msg})', secrets)
-            return redact_secrets(f'certificate verification failed ({msg})', secrets)
-        if isinstance(item, ssl.SSLError):
-            return redact_secrets(f'TLS handshake error ({item})', secrets)
-    return redact_secrets(str(exc or 'unknown TLS error'), secrets)
+            code = getattr(item, 'verify_code', None)
+            msg = str(getattr(item, 'verify_message', None) or '').lower()
+            if code in (62, 64, 2148204815) or 'hostname' in msg or 'ip address mismatch' in msg or 'cn_no_match' in msg:
+                return 'TLS certificate hostname mismatch (check server certificate or proxy configuration)'
+            if code in (10, 2148204801) or 'expired' in msg:
+                return 'TLS certificate expired (check system clock and server certificate)'
+            if code in (18, 19, 20, 21, 2148204809) or 'self-signed' in msg or 'self signed' in msg or 'local issuer' in msg or 'unknown ca' in msg:
+                return 'TLS certificate issuer untrusted (check system time, CA trust configuration, or organization CA)'
+            if code is not None:
+                return f'TLS certificate verification failed (code {code}; check system time or CA trust configuration)'
+            return 'TLS certificate verification failed (check system time or CA trust configuration)'
+        if isinstance(item, ssl.SSLError) and found_ssl is None:
+            found_ssl = item
+    if found_ssl is not None:
+        return 'TLS handshake error'
+    return 'TLS verification error'
 
 
 def verify_public_https_endpoint(
@@ -228,7 +282,6 @@ def verify_public_https_endpoint(
                 'detail': f'TLS verified and HTTPS request succeeded (HTTP {code})',
             }
     except urllib.error.HTTPError as exc:
-        # An HTTP error response proves TLS certificate verification & handshake succeeded.
         return {
             'ok': True,
             'tls_ok': True,
@@ -254,5 +307,5 @@ def verify_public_https_endpoint(
             'http_status': None,
             'backend': backend,
             'url': url,
-            'detail': f'Network/transport error (not a TLS certificate error): {redact_secrets(str(exc))}',
+            'detail': f'Network/transport error (not a TLS certificate error): {redact_secrets(type(exc).__name__)}',
         }

@@ -210,76 +210,221 @@ def validate_captured_image(path: Path, *, min_w: int = 200, min_h: int = 150, m
         return False, f'invalid PNG image ({type(exc).__name__}: {exc})'
 
 
-def capture_window_screenshot(out_path: Path, bbox: tuple[int, int, int, int] | None = None) -> tuple[bool, str]:
-    """Capture an actual screenshot using the platform's native capture mechanism; validate non-blank."""
+def _win32_print_window(hwnd: int, out_path: Path) -> tuple[bool, str]:
+    """Capture ONLY the target Win32 window via PrintWindow(PW_RENDERFULLCONTENT) — immune to overlapping windows."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        from PIL import Image
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False, 'GetWindowRect failed'
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w < 100 or h < 80:
+            return False, f'invalid window bounds ({w}x{h})'
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ('biSize', wintypes.DWORD), ('biWidth', wintypes.LONG), ('biHeight', wintypes.LONG),
+                ('biPlanes', wintypes.WORD), ('biBitCount', wintypes.WORD), ('biCompression', wintypes.DWORD),
+                ('biSizeImage', wintypes.DWORD), ('biXPelsPerMeter', wintypes.LONG),
+                ('biYPelsPerMeter', wintypes.LONG), ('biClrUsed', wintypes.DWORD),
+                ('biClrImportant', wintypes.DWORD),
+            ]
+
+        hwnd_dc = user32.GetWindowDC(hwnd)
+        if not hwnd_dc:
+            return False, 'GetWindowDC returned null'
+        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
+        bmp = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
+        old_obj = gdi32.SelectObject(mem_dc, bmp)
+        try:
+            PW_RENDERFULLCONTENT = 2
+            ok = user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
+            if not ok:
+                ok = user32.PrintWindow(hwnd, mem_dc, 0)
+            if not ok:
+                return False, 'PrintWindow failed'
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = w
+            bmi.biHeight = -h  # top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0  # BI_RGB
+            buf = ctypes.create_string_buffer(w * h * 4)
+            lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+            if lines != h:
+                return False, f'GetDIBits returned {lines}/{h} lines'
+            img = Image.frombuffer('RGB', (w, h), buf.raw, 'raw', 'BGRX', 0, 1)
+            img.save(out_path, format='PNG')
+        finally:
+            gdi32.SelectObject(mem_dc, old_obj)
+            gdi32.DeleteObject(bmp)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(hwnd, hwnd_dc)
+        return validate_captured_image(out_path)
+    except Exception as exc:
+        return False, f'PrintWindow error ({type(exc).__name__}: {exc})'
+
+
+def _find_win32_hwnd_for_pid(pid: int) -> int | None:
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    found = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        wpid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if wpid.value == pid and user32.GetWindowTextLengthW(hwnd) > 0:
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return int(found[0]) if found else None
+
+
+def _find_macos_window_id_for_pid(pid: int) -> int | None:
+    """Resolve a visible CGWindowID belonging strictly to pid via CoreGraphics (no full-screen fallback)."""
+    try:
+        import ctypes
+        cg = ctypes.CDLL('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics')
+        cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+        cg.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+        cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        kCFStringEncodingUTF8 = 0x08000100
+        kCFNumberInt64Type = 4
+        kCGWindowListOptionOnScreenOnly = 1
+        kCGWindowListExcludeDesktopElements = 16
+        arr = cg.CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, 0)
+        if not arr:
+            return None
+        k_pid = cf.CFStringCreateWithCString(None, b'kCGWindowOwnerPID', kCFStringEncodingUTF8)
+        k_num = cf.CFStringCreateWithCString(None, b'kCGWindowNumber', kCFStringEncodingUTF8)
+        k_layer = cf.CFStringCreateWithCString(None, b'kCGWindowLayer', kCFStringEncodingUTF8)
+        try:
+            count = cf.CFArrayGetCount(arr)
+            for i in range(count):
+                d = cf.CFArrayGetValueAtIndex(arr, i)
+                p_ref = cf.CFDictionaryGetValue(d, k_pid)
+                n_ref = cf.CFDictionaryGetValue(d, k_num)
+                l_ref = cf.CFDictionaryGetValue(d, k_layer)
+                if not p_ref or not n_ref:
+                    continue
+                owner_pid = ctypes.c_int64(0)
+                win_num = ctypes.c_int64(0)
+                win_layer = ctypes.c_int64(0)
+                cf.CFNumberGetValue(p_ref, kCFNumberInt64Type, ctypes.byref(owner_pid))
+                cf.CFNumberGetValue(n_ref, kCFNumberInt64Type, ctypes.byref(win_num))
+                if l_ref:
+                    cf.CFNumberGetValue(l_ref, kCFNumberInt64Type, ctypes.byref(win_layer))
+                if owner_pid.value == pid and win_layer.value == 0 and win_num.value > 0:
+                    return int(win_num.value)
+        finally:
+            cf.CFRelease(k_pid)
+            cf.CFRelease(k_num)
+            cf.CFRelease(k_layer)
+            cf.CFRelease(arr)
+    except Exception:
+        return None
+    return None
+
+
+def capture_specific_window(out_path: Path, *, hwnd: int | None = None, pid: int | None = None, xid: int | None = None) -> tuple[bool, str]:
+    """Capture ONLY the target application window. Refuses unsafe full-desktop fallbacks."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
 
-    err_reason = ''
-    try:
-        if sys.platform == 'win32':
-            from PIL import ImageGrab
-            if bbox is not None:
-                x1, y1, x2, y2 = bbox
-                img = ImageGrab.grab(bbox=(max(0, x1), max(0, y1), max(1, x2), max(1, y2)))
-            else:
-                img = ImageGrab.grab()
-            img.save(out, format='PNG')
-        elif sys.platform == 'darwin':
-            cmd = ['screencapture', '-x']
-            if bbox is not None:
-                x1, y1, x2, y2 = bbox
-                rx, ry = max(0, x1), max(0, y1)
-                rw, rh = max(1, x2 - rx), max(1, y2 - ry)
-                cmd.extend(['-R', f'{rx},{ry},{rw},{rh}'])
-            cmd.append(str(out))
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()
-                err_reason = f'screencapture unavailable ({detail})'
-        else:
-            # Linux / Xvfb: prefer ImageMagick `import`, fall back to `scrot`
-            captured = False
-            if shutil.which('import'):
-                proc = subprocess.run(['import', '-window', 'root', str(out)], capture_output=True, text=True, timeout=15)
-                if proc.returncode == 0 and out.is_file():
-                    captured = True
-                else:
-                    err_reason = (proc.stderr or proc.stdout or f'import exit {proc.returncode}').strip()
-            if not captured and shutil.which('scrot'):
-                proc = subprocess.run(['scrot', str(out)], capture_output=True, text=True, timeout=15)
-                if proc.returncode == 0 and out.is_file():
-                    captured = True
-                else:
-                    err_reason = (proc.stderr or proc.stdout or f'scrot exit {proc.returncode}').strip()
-            if not captured:
-                return False, err_reason or 'no Linux screenshot tool (import/scrot) available'
-            if bbox is not None and out.is_file():
-                try:
-                    from PIL import Image
-                    with Image.open(out) as im:
-                        iw, ih = im.size
-                        x1, y1, x2, y2 = bbox
-                        cx1, cy1 = max(0, min(x1, iw - 1)), max(0, min(y1, ih - 1))
-                        cx2, cy2 = max(cx1 + 1, min(x2, iw)), max(cy1 + 1, min(y2, ih))
-                        if (cx2 - cx1) >= 200 and (cy2 - cy1) >= 150:
-                            im.crop((cx1, cy1, cx2, cy2)).save(out, format='PNG')
-                except Exception:
-                    pass
-    except Exception as exc:
-        err_reason = f'{type(exc).__name__}: {exc}'
+    if sys.platform == 'win32':
+        import ctypes
+        target_hwnd = hwnd
+        if target_hwnd is None and pid is not None:
+            target_hwnd = _find_win32_hwnd_for_pid(pid)
+        if not target_hwnd:
+            return False, 'no target Win32 window handle found (refusing full-desktop capture)'
+        # Walk up to outer framed top-level HWND when given an inner Tk client HWND.
+        outer = ctypes.windll.user32.GetAncestor(target_hwnd, 2) or target_hwnd  # GA_ROOT = 2
+        ok, detail = _win32_print_window(int(outer), out)
+        if not ok and out.exists():
+            out.unlink()
+        return ok, detail
 
-    if err_reason:
+    if sys.platform == 'darwin':
+        target_pid = pid or os.getpid()
+        cg_id = _find_macos_window_id_for_pid(target_pid)
+        if not cg_id:
+            return False, 'no macOS CGWindowID found for target process (refusing full-desktop capture)'
+        try:
+            proc = subprocess.run(['screencapture', '-x', '-l', str(cg_id), str(out)], capture_output=True, text=True, timeout=15)
+            if proc.returncode != 0:
+                if out.exists():
+                    out.unlink()
+                return False, f'screencapture -l unavailable ({(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()})'
+        except Exception as exc:
+            if out.exists():
+                out.unlink()
+            return False, f'screencapture -l error ({type(exc).__name__}: {exc})'
+        ok, detail = validate_captured_image(out)
+        if not ok and out.exists():
+            out.unlink()
+        return ok, detail
+
+    # Linux (Xvfb): require window-specific `import -window <xid>` capture.
+    if not shutil.which('import'):
+        return False, 'ImageMagick import unavailable (refusing unsafe desktop capture)'
+    target_xid = xid
+    if target_xid is None and pid is not None and shutil.which('xdotool'):
+        try:
+            proc = subprocess.run(['xdotool', 'search', '--onlyvisible', '--pid', str(pid)], capture_output=True, text=True, timeout=5)
+            lines = [ln.strip() for ln in (proc.stdout or '').splitlines() if ln.strip().isdigit()]
+            if lines:
+                target_xid = int(lines[0])
+        except Exception:
+            pass
+    if not target_xid:
+        return False, 'no X11 window ID resolved for target window (refusing full-screen capture)'
+    try:
+        proc = subprocess.run(['import', '-window', str(target_xid), str(out)], capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            if out.exists():
+                out.unlink()
+            return False, f'import -window failed ({(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()})'
+    except Exception as exc:
         if out.exists():
             out.unlink()
-        return False, err_reason
-
+        return False, f'import -window error ({type(exc).__name__}: {exc})'
     ok, detail = validate_captured_image(out)
     if not ok and out.exists():
         out.unlink()
     return ok, detail
+
+
+def capture_window_screenshot(out_path: Path, bbox: tuple[int, int, int, int] | None = None, *, hwnd: int | None = None, pid: int | None = None, xid: int | None = None) -> tuple[bool, str]:
+    """Safe wrapper that requires window-specific capture and refuses full-desktop grabs."""
+    del bbox
+    return capture_specific_window(out_path, hwnd=hwnd, pid=pid, xid=xid)
 
 
 def _focus_and_locate_process_window(pid: int) -> tuple[bool, tuple[int, int, int, int] | None, str]:
@@ -530,7 +675,17 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True) -> d
                 app.update()
                 time.sleep(0.35)
                 out_png = shots_dir / f'{scene_name}.png'
-                ok, detail = capture_window_screenshot(out_png, bbox=_widget_bbox(target))
+                wid = None
+                try:
+                    wid = int(target.winfo_id())
+                except Exception:
+                    wid = None
+                ok, detail = capture_specific_window(
+                    out_png,
+                    hwnd=wid if sys.platform == 'win32' else None,
+                    pid=os.getpid() if sys.platform == 'darwin' else None,
+                    xid=wid if sys.platform.startswith('linux') else None,
+                )
                 add_check(
                     'visual_captures', scene_name,
                     STATUS_PASS if ok else STATUS_UNAVAILABLE,
@@ -636,21 +791,18 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True) -> d
                 app.geometry('800x600+40+40')
                 app.update_idletasks()
                 app.update()
-                pane_w = max(360, int(800 * 0.65))
-                app._actions_bar._relayout(pane_w)
-                gui._relayout_row_widgets(app.genre_sel._top_items, pane_w - 40)
+                app._actions_bar.reflow()
+                app.genre_sel.reflow_bars()
                 app.update_idletasks()
-                row_widths = {}
-                for b in app._actions_bar.buttons:
-                    r = int(b.grid_info()['row'])
-                    row_widths[r] = row_widths.get(r, 0) + b.winfo_reqwidth() + 6
-                if 0 in row_widths and app._actions_bar.prefix_lbl:
-                    row_widths[0] += app._actions_bar.prefix_lbl.winfo_reqwidth() + 6
-                overflow = any(rw > pane_w + 12 for rw in row_widths.values())
+                bar_right = app._actions_bar.winfo_rootx() + app._actions_bar.winfo_width() + 1
+                clipped = [
+                    str(b.cget('text')) for b in app._actions_bar.buttons
+                    if (not b.winfo_ismapped()) or (b.winfo_rootx() + b.winfo_width() > bar_right)
+                ]
                 add_check(
                     'widget_assertions', 'Responsive Actions bar wrapping (800x600, scaling 1.33)',
-                    STATUS_PASS if not overflow else STATUS_FAIL,
-                    f'row_widths={row_widths}, pane_w={pane_w}',
+                    STATUS_PASS if not clipped else STATUS_FAIL,
+                    f'bar_w={app._actions_bar.winfo_width()}, clipped={clipped or "none"}',
                 )
                 _capture_scene('main_compact_800x600_scale133', 'Main window — Dark theme (800x600, scaling 1.33)')
             finally:
@@ -834,23 +986,15 @@ def run_frozen_verification(
                         caption=f'Frozen app — {theme_name.title()} theme',
                     )
                 else:
-                    foc_ok, bbox, foc_msg = _focus_and_locate_process_window(proc.pid)
-                    if not foc_ok:
-                        add_check(
-                            'visual_captures', f'frozen_main_{theme_name}', STATUS_UNAVAILABLE,
-                            f'Frozen app ({theme_name}): {foc_msg}',
-                            caption=f'Frozen app — {theme_name.title()} theme (1088x700)',
-                        )
-                    else:
-                        out_png = shots_dir / f'frozen_main_{theme_name}.png'
-                        ok, detail = capture_window_screenshot(out_png, bbox=bbox)
-                        add_check(
-                            'visual_captures', f'frozen_main_{theme_name}',
-                            STATUS_PASS if ok else STATUS_UNAVAILABLE,
-                            f'Frozen app ({theme_name}): {detail}',
-                            file=f'screenshots/frozen_main_{theme_name}.png' if ok else '',
-                            caption=f'Frozen app — {theme_name.title()} theme (1088x700)',
-                        )
+                    out_png = shots_dir / f'frozen_main_{theme_name}.png'
+                    ok, detail = capture_specific_window(out_png, pid=proc.pid)
+                    add_check(
+                        'visual_captures', f'frozen_main_{theme_name}',
+                        STATUS_PASS if ok else STATUS_UNAVAILABLE,
+                        f'Frozen app ({theme_name}): {detail}',
+                        file=f'screenshots/frozen_main_{theme_name}.png' if ok else '',
+                        caption=f'Frozen app — {theme_name.title()} theme (1088x700)',
+                    )
             finally:
                 try:
                     proc.terminate()

@@ -31,7 +31,9 @@ def test_workflow_security_triggers_runners_and_retention():
     for plat in ('macOS-arm64', 'macOS-x64', 'Windows-x64', 'Linux-x64'):
         assert plat in txt
 
-    # Minimal permissions, pinned action SHAs, 14-day artifact retention, zero private secrets/tunnels
+    # Strictly read-only permissions, pinned action SHAs, 14-day artifact retention, zero private secrets/tunnels
+    assert 'contents: write' not in txt
+    assert 'actions: read' in txt
     assert 'persist-credentials: false' in txt
     assert 'retention-days: 14' in txt
     assert 'GITHUB_STEP_SUMMARY' in txt
@@ -43,6 +45,14 @@ def test_workflow_security_triggers_runners_and_retention():
     assert uses_lines
     for ln in uses_lines:
         assert re.search(r'@[0-9a-f]{40}\b', ln), f'Action not pinned to full SHA: {ln}'
+
+
+def test_capture_specific_window_refuses_without_target_handle(tmp_path):
+    out = tmp_path / 'nope.png'
+    ok, detail = gvv.capture_specific_window(out, hwnd=None, pid=None, xid=None)
+    assert ok is False
+    assert not out.exists()
+    assert 'refus' in detail.lower() or 'unavailable' in detail.lower() or 'no ' in detail.lower()
 
 
 def test_sanitize_public_text_strips_secrets_and_personal_paths():

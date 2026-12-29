@@ -617,28 +617,74 @@ class ScrollableFrame(ttk.Frame):
 
 
 def _relayout_row_widgets(widgets, avail_w, prefix=None):
-    """Place widgets in horizontal rows, wrapping cleanly whenever avail_w is narrower than one row."""
-    max_w = max(int(avail_w or 0) - 4, 180)
+    """Place widgets in horizontal rows using measured pixel positions (zero shared-column inflation)."""
+    container = widgets[0].master if widgets else (prefix.master if prefix is not None else None)
+    max_w = max(int(avail_w or 0) - 4, 160)
+    gap_x, gap_y = 4, 4
+    items = []
     if prefix is not None:
-        prefix.grid_forget()
+        items.append((prefix, True))
     for w in widgets:
+        if getattr(w, '_wrap_visible', True):
+            items.append((w, False))
+        else:
+            w.place_forget()
+            w.grid_forget()
+    x, y, row_h = 2, 2, 0
+    for w, is_prefix in items:
         w.grid_forget()
-    row, col, used = 0, 0, 0
-    if prefix is not None:
-        pw = max(1, prefix.winfo_reqwidth()) + 6
-        prefix.grid(row=0, column=0, padx=(2, 4), pady=2, sticky='w')
-        col, used = 1, pw
-    for w in widgets:
-        if not getattr(w, '_wrap_visible', True):
-            continue
-        ww = max(1, w.winfo_reqwidth()) + 6
-        if col > 0 and used + ww > max_w:
-            row += 1
-            col = 0
-            used = 0
-        w.grid(row=row, column=col, padx=2, pady=2, sticky='w')
-        col += 1
-        used += ww
+        try:
+            if isinstance(w, ttk.Label) and not is_prefix and len(str(w.cget('text'))) > 28:
+                w.configure(wraplength=max(140, max_w - 8))
+        except tk.TclError:
+            pass
+        ww = max(1, w.winfo_reqwidth())
+        wh = max(1, w.winfo_reqheight())
+        if x > 2 and x + ww > max_w:
+            x = 2
+            y += row_h + gap_y
+            row_h = 0
+        w.place(x=x, y=y)
+        x += ww + gap_x
+        row_h = max(row_h, wh)
+    total_h = (y + row_h + 2) if items else 0
+    if container is not None and total_h > 0:
+        try:
+            container.configure(height=total_h)
+        except tk.TclError:
+            pass
+    return total_h
+
+
+class FlowBar(ttk.Frame):
+    """Self-sizing wrapping container using measured .place() coordinates (never inflates via shared grid columns)."""
+    def __init__(self, parent, widgets=None, prefix=None):
+        super().__init__(parent, height=28)
+        self.prefix_lbl = prefix
+        self.buttons = list(widgets or [])
+        self._last_w = 0
+        self._relayout_pending = False
+        self.bind('<Configure>', self._on_configure)
+
+    def set_items(self, widgets, prefix=None):
+        self.buttons = list(widgets)
+        if prefix is not None:
+            self.prefix_lbl = prefix
+        self.reflow()
+
+    def _on_configure(self, event):
+        if abs(event.width - self._last_w) > 2:
+            self._last_w = event.width
+            self._relayout(event.width)
+
+    def _relayout(self, avail_w):
+        if avail_w and avail_w > 20:
+            self._last_w = avail_w
+        _relayout_row_widgets(self.buttons, avail_w or self.winfo_width() or 600, prefix=self.prefix_lbl)
+
+    def reflow(self):
+        w = self.winfo_width()
+        self._relayout(w if w > 20 else (self._last_w or 600))
 
 
 class WrapToolbar(ttk.Frame):
@@ -657,7 +703,33 @@ class WrapToolbar(ttk.Frame):
             self._relayout(event.width)
 
     def _relayout(self, avail_w):
-        _relayout_row_widgets(self.buttons, avail_w, prefix=self.prefix_lbl)
+        prefix = getattr(self, 'prefix_lbl', None)
+        max_w = max(int(avail_w or 0) - 4, 180)
+        if prefix is not None:
+            prefix.grid_forget()
+        for b in self.buttons:
+            b.grid_forget()
+        # Account for shared Tk grid column widths so sum(col_max.values()) never exceeds max_w.
+        placed = []
+        row, col, col_max = 0, 0, {}
+        if prefix is not None:
+            pw = max(1, prefix.winfo_reqwidth()) + 6
+            placed.append((prefix, 0, 0, pw))
+            col_max[0] = pw
+            col = 1
+        for b in self.buttons:
+            bw = max(1, b.winfo_reqwidth()) + 6
+            cand_w = max(col_max.get(col, 0), bw)
+            projected = sum(v for k, v in col_max.items() if k != col) + cand_w
+            if col > 0 and projected > max_w:
+                row += 1
+                col = 0
+                cand_w = max(col_max.get(0, 0), bw)
+            col_max[col] = cand_w
+            placed.append((b, row, col, bw))
+            col += 1
+        for w, r, c, _ in placed:
+            w.grid(row=r, column=c, padx=2, pady=2, sticky='w')
 
 
 def _norm_change_val(val):
@@ -762,33 +834,30 @@ class GenreSelector(ttk.Frame):
         self._last_width = 0
         self._palette = THEMES['light']
 
-        # Top controls: responsive wrapping filter + view mode + Clear Selection + Suggest Genres
-        top = ttk.Frame(self)
+        # Top controls: responsive wrapping FlowBar (filter + view mode + Clear Selection + Suggest Genres)
+        top = FlowBar(self)
         top.pack(fill='x', pady=(0, 2))
         self._top_bar = top
-        self._top_last_w = 0
         self._top_filter_grp = ttk.Frame(top)
         ttk.Label(self._top_filter_grp, text='Filter:').pack(side='left')
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add('write', lambda *_: self.render())
-        ttk.Entry(self._top_filter_grp, textvariable=self.filter_var, width=13).pack(side='left', padx=(2, 2))
+        ttk.Entry(self._top_filter_grp, textvariable=self.filter_var, width=12).pack(side='left', padx=(2, 2))
         self.view_var = tk.StringVar(value='Alphabetical')
         vcb = ttk.Combobox(top, textvariable=self.view_var, values=('Alphabetical', 'Grouped'), state='readonly', width=12)
         vcb.bind('<<ComboboxSelected>>', lambda e: self.render())
         self.clear_btn = ttk.Button(top, text='Clear Selection', command=self.clear_selection)
         self.suggest_btn = ttk.Button(top, text='Suggest Genres', command=on_suggest)
         self._top_items = [self._top_filter_grp, vcb, self.clear_btn, self.suggest_btn]
-        top.bind('<Configure>', self._on_top_configure)
-        _relayout_row_widgets(self._top_items, 480)
+        top.set_items(self._top_items)
 
-        # Suggestion status & actions bar (responsive wrapping)
-        self.sugg_bar = ttk.Frame(self)
-        self._sugg_last_w = 0
+        # Suggestion status & actions bar (responsive wrapping FlowBar)
+        self.sugg_bar = FlowBar(self)
         self.status_lbl = ttk.Label(self.sugg_bar, text='', style='Muted.TLabel')
         self.accept_btn = ttk.Button(self.sugg_bar, text='Accept All Suggestions', command=on_accept_all)
         self.dismiss_btn = ttk.Button(self.sugg_bar, text='Dismiss Suggestions', command=on_dismiss)
         self._sugg_items = [self.status_lbl, self.accept_btn, self.dismiss_btn]
-        self.sugg_bar.bind('<Configure>', self._on_sugg_configure)
+        self.sugg_bar.set_items(self._sugg_items)
 
         # Scrollable wrapping pill area
         wrap = ttk.Frame(self, relief='sunken', borderwidth=1)
@@ -850,14 +919,15 @@ class GenreSelector(ttk.Frame):
         return h
 
     def _on_top_configure(self, event):
-        if abs(event.width - self._top_last_w) > 4:
-            self._top_last_w = event.width
-            _relayout_row_widgets(self._top_items, event.width)
+        self._top_bar._relayout(event.width)
 
     def _on_sugg_configure(self, event):
-        if abs(event.width - self._sugg_last_w) > 4:
-            self._sugg_last_w = event.width
-            _relayout_row_widgets(self._sugg_items, event.width)
+        self.sugg_bar._relayout(event.width)
+
+    def reflow_bars(self):
+        self._top_bar.reflow()
+        if self.sugg_bar.winfo_ismapped():
+            self.sugg_bar.reflow()
 
     def _uses_ttk_chips(self):
         try:
@@ -974,6 +1044,13 @@ class GenreSelector(ttk.Frame):
         return out
 
     def render(self):
+        focused_genre = None
+        try:
+            cur_f = self.focus_get()
+            if cur_f is not None and str(cur_f).startswith(str(self.inner)):
+                focused_genre = getattr(cur_f, '_genre_name', None)
+        except Exception:
+            pass
         for w in self.inner.winfo_children():
             w.destroy()
         self._buttons = []
@@ -982,6 +1059,7 @@ class GenreSelector(ttk.Frame):
         sug_cf = {s.casefold() for s in self.suggested}
         items = self._ordered_genres(self._all_genres())
         use_ttk = self._uses_ttk_chips()
+        restore_btn = None
         for g in items:
             if flt and flt not in g.casefold():
                 continue
@@ -1002,14 +1080,33 @@ class GenreSelector(ttk.Frame):
             btn._genre_name = g
             btn._genre_state = state
             btn._genre_change_state = chg
-            btn.bind('<Button-3>', lambda e, name=g: self._open_genre_menu(name, e))
+
+            def _on_ret(_e, w=btn):
+                try:
+                    is_dis = ('disabled' in w.state()) if isinstance(w, ttk.Button) else (str(w.cget('state')) == 'disabled')
+                except tk.TclError:
+                    is_dis = True
+                if not is_dis:
+                    w.invoke()
+                return 'break'
+
+            def _on_ctx(e, name=g):
+                self._open_genre_menu(name, e)
+                return 'break'
+
+            btn.bind('<Return>', _on_ret)
+            btn.bind('<Button-3>', _on_ctx)
             if sys.platform == 'darwin':
-                btn.bind('<Button-2>', lambda e, name=g: self._open_genre_menu(name, e))
-                btn.bind('<Control-Button-1>', lambda e, name=g: self._open_genre_menu(name, e))
-            btn.bind('<Menu>', lambda e, name=g: self._open_genre_menu(name, e))
-            btn.bind('<Shift-F10>', lambda e, name=g: self._open_genre_menu(name, e))
+                btn.bind('<Button-2>', _on_ctx)
+                btn.bind('<Control-Button-1>', _on_ctx)
+            btn.bind('<Menu>', _on_ctx)
+            btn.bind('<Shift-F10>', _on_ctx)
             self._buttons.append(btn)
+            if focused_genre and g.casefold() == focused_genre.casefold():
+                restore_btn = btn
         self._layout_buttons(self.canvas.winfo_width() or 480)
+        if restore_btn is not None and restore_btn.winfo_exists():
+            restore_btn.focus_set()
 
     def _on_resize(self, e):
         if abs(e.width - self._last_width) > 4:
@@ -1429,6 +1526,11 @@ class App(tk.Tk):
                 pass
         if hasattr(self, 'genre_sel'):
             self.genre_sel.apply_palette(pal)
+            self.genre_sel.reflow_bars()
+        for bar_attr in ('_actions_bar', '_author_sort_bar'):
+            bar = getattr(self, bar_attr, None)
+            if bar is not None and hasattr(bar, 'reflow'):
+                bar.reflow()
         if hasattr(self, 'change_badges'):
             self._update_change_indicators()
         if self.cur:
@@ -1988,7 +2090,10 @@ class App(tk.Tk):
             ('Profiles…', lambda: dialogs.open_cleanup_profiles(self)),
             ('Clear unchecked…', self.clear_unchecked), ('Reset current', self.reset_cur),
         )
-        self._actions_bar = cl = WrapToolbar(right, action_items, prefix_text='Actions:')
+        self._actions_bar = cl = FlowBar(right)
+        cl_prefix = ttk.Label(cl, text='Actions:')
+        cl_btns = [ttk.Button(cl, text=t, command=c) for t, c in action_items]
+        cl.set_items(cl_btns, prefix=cl_prefix)
         cl.pack(fill='x', pady=2)
         nb = ttk.Notebook(right)
         nb.pack(fill='both', expand=True)
@@ -2225,24 +2330,13 @@ class App(tk.Tk):
                     w.columnconfigure(0, weight=1)
                     ent_as = ttk.Entry(w, textvariable=v)
                     ent_as.grid(row=0, column=0, sticky='ew')
-                    ctrl_as = ttk.Frame(w)
+                    ctrl_as = FlowBar(w)
                     ctrl_as.grid(row=1, column=0, sticky='ew', pady=(2, 0))
                     btn_sw = ttk.Button(ctrl_as, text='Swap', width=6, command=self.swap_sort)
                     self.fmt = ttk.Combobox(ctrl_as, values=batch.FORMATS, state='readonly', width=18)
                     self.fmt.current(0)
                     btn_gs = ttk.Button(ctrl_as, text='Generate', command=self.gen_sort)
-                    as_items = [btn_sw, self.fmt, btn_gs]
-                    _as_last = [0]
-
-                    def _relayout_as(ev=None, _c=ctrl_as, _items=as_items, _last=_as_last):
-                        aw = ev.width if ev is not None else (_c.winfo_width() or 420)
-                        if ev is not None and abs(aw - _last[0]) <= 4:
-                            return
-                        _last[0] = aw
-                        _relayout_row_widgets(_items, aw)
-
-                    ctrl_as.bind('<Configure>', _relayout_as)
-                    _relayout_as()
+                    ctrl_as.set_items([btn_sw, self.fmt, btn_gs])
                     self._aux_controls[k] = [ent_as, btn_sw, self.fmt, btn_gs]
                     self._author_sort_bar = ctrl_as
                 else:
@@ -2694,7 +2788,7 @@ class App(tk.Tk):
             self.photo = make_tk_photo(self, im)
             self.cover_lbl.config(image=self.photo, text='')
         except Exception as exc:
-            _LOG.warning('Could not render cover for %s: %s', getattr(b, 'path', b), exc)
+            _LOG.warning('Could not render cover image (%s)', type(exc).__name__)
             self.cover_lbl.config(image='', text='No cover')
 
     # ---------- online genre suggestions & full metadata enrichment

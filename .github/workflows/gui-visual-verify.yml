@@ -15,7 +15,12 @@ on:
           - release-artifacts
         default: source
       release_tag:
-        description: "Existing release tag (required when mode is release-artifacts, e.g. v1.0.0-rc.2)"
+        description: "Published release tag (used when mode is release-artifacts without build_run_id)"
+        required: false
+        type: string
+        default: ""
+      build_run_id:
+        description: "Optional Release Build (Draft) workflow run ID to download draft artifacts read-only"
         required: false
         type: string
         default: ""
@@ -35,9 +40,10 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: gui-visual-verify-${{ inputs.release_tag || github.event.workflow_run.head_branch || github.run_id }}
+  group: gui-visual-verify-${{ inputs.release_tag || inputs.build_run_id || github.event.workflow_run.head_branch || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -54,14 +60,16 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # contents: write is required only when downloading draft release assets via gh.
-    # No personal or API-provider secrets are accessed by this workflow.
+    # Strictly read-only permissions across the entire workflow.
+    # Draft builds are downloaded via actions: read (gh run download); published releases via contents: read.
     permissions:
-      contents: write
+      contents: read
+      actions: read
     outputs:
       mode: ${{ steps.cfg.outputs.mode }}
       verify_mode: ${{ steps.cfg.outputs.verify_mode }}
       release_tag: ${{ steps.cfg.outputs.release_tag }}
+      build_run_id: ${{ steps.cfg.outputs.build_run_id }}
       platforms: ${{ steps.cfg.outputs.platforms }}
       run_https_check: ${{ steps.cfg.outputs.run_https_check }}
       staged_artifact: ${{ steps.cfg.outputs.staged_artifact }}
@@ -78,9 +86,11 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IN_MODE: ${{ inputs.mode }}
           IN_TAG: ${{ inputs.release_tag }}
+          IN_BUILD_RUN_ID: ${{ inputs.build_run_id }}
           IN_PLATFORMS: ${{ inputs.platforms }}
           IN_HTTPS: ${{ inputs.run_https_check }}
           WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -91,11 +101,13 @@ jobs:
           if event == "workflow_dispatch":
               mode = (os.environ.get("IN_MODE") or "source").strip()
               tag = (os.environ.get("IN_TAG") or "").strip()
+              build_run_id = (os.environ.get("IN_BUILD_RUN_ID") or "").strip()
               platforms = (os.environ.get("IN_PLATFORMS") or "all").strip()
               run_https = "true" if os.environ.get("IN_HTTPS", "true").lower() == "true" else "false"
           else:
               mode = "release-artifacts"
               tag = (os.environ.get("WR_BRANCH") or "").strip()
+              build_run_id = (os.environ.get("WR_RUN_ID") or "").strip()
               platforms = "all"
               run_https = "true"
 
@@ -103,9 +115,11 @@ jobs:
               sys.exit(f"Invalid mode: {mode!r}")
           if platforms not in ("all", "macos-only"):
               sys.exit(f"Invalid platforms: {platforms!r}")
-          if mode == "release-artifacts":
+          if build_run_id and not build_run_id.isdigit():
+              sys.exit(f"Invalid build_run_id: {build_run_id!r}")
+          if mode == "release-artifacts" and not build_run_id:
               if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?", tag):
-                  sys.exit(f"Valid release_tag is required for release-artifacts mode, got {tag!r}")
+                  sys.exit(f"Provide either build_run_id or a valid release_tag for release-artifacts mode, got tag={tag!r}")
 
           verify_mode = "frozen" if mode == "release-artifacts" else "source"
           staged = f"gui-verify-staged-{os.environ['RUN_ID']}" if mode == "release-artifacts" else ""
@@ -113,26 +127,40 @@ jobs:
               out.write(f"mode={mode}\n")
               out.write(f"verify_mode={verify_mode}\n")
               out.write(f"release_tag={tag}\n")
+              out.write(f"build_run_id={build_run_id}\n")
               out.write(f"platforms={platforms}\n")
               out.write(f"run_https_check={run_https}\n")
               out.write(f"staged_artifact={staged}\n")
-          print(f"Configured mode={mode} verify_mode={verify_mode} tag={tag} platforms={platforms} https={run_https}")
+          print(f"Configured mode={mode} verify_mode={verify_mode} tag={tag} build_run_id={build_run_id} platforms={platforms} https={run_https}")
           PY
 
-      - name: Download official release artifacts (no rebuild)
+      - name: Download official release artifacts (no rebuild, read-only)
         if: steps.cfg.outputs.mode == 'release-artifacts'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
+          BUILD_RUN_ID: ${{ steps.cfg.outputs.build_run_id }}
         run: |
           set -euo pipefail
           mkdir -p staged_release
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --dir staged_release \
-            --pattern "*.zip" \
-            --pattern "*.tar.gz" \
-            --pattern "SHA256SUMS.txt"
+          if [ -n "$BUILD_RUN_ID" ]; then
+            gh run download "$BUILD_RUN_ID" \
+              --repo "$GITHUB_REPOSITORY" \
+              --dir staged_release \
+              --pattern "release-*"
+            # Flatten nested artifact dirs into staged_release/ and generate checksums if absent.
+            find staged_release -mindepth 2 -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "SHA256SUMS.txt" \) -exec cp -f {} staged_release/ \;
+            if [ ! -f staged_release/SHA256SUMS.txt ]; then
+              (cd staged_release && sha256sum *.zip *.tar.gz | sort > SHA256SUMS.txt)
+            fi
+          else
+            gh release download "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --dir staged_release \
+              --pattern "*.zip" \
+              --pattern "*.tar.gz" \
+              --pattern "SHA256SUMS.txt"
+          fi
           ls -la staged_release
 
       - name: Stage release artifacts for matrix runners
@@ -190,11 +218,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install Linux GUI/Xvfb and screenshot dependencies
+      - name: Install Linux GUI/Xvfb and window-specific screenshot dependencies
         if: steps.guard.outputs.skip == 'false' && runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk xvfb imagemagick
+          sudo apt-get install -y python3-tk xvfb imagemagick xdotool
 
       - name: Install Python dependencies
         if: steps.guard.outputs.skip == 'false'

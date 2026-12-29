@@ -130,7 +130,10 @@ MIN_COVER_DIM = 80
 
 
 class ProviderError(Exception):
-    pass
+    def __init__(self, message='', *, error_kind='service', http_code=None):
+        super().__init__(message)
+        self.error_kind = error_kind
+        self.http_code = http_code
 
 
 class LookupCancelled(Exception):
@@ -580,11 +583,10 @@ def download_cover(url, cache=None, timeout=12, opener=None, validate_net=True, 
     except Exception as e:
         if net_tls.is_tls_error(e):
             detail = net_tls.describe_tls_error(e)
-            _LOG.warning('Cover download TLS verification failed (%s): %s', prov or 'unknown', detail)
+            _LOG.warning('Cover download TLS verification failed (provider=%s, category=tls): %s', prov or 'cover', detail)
             raise CoverError(f'Cover download TLS certificate error: {detail}') from e
-        msg = redact_secrets(str(e))
-        _LOG.warning('Cover download failed (%s): %s', prov or 'unknown', msg)
-        raise CoverError(f'Cover download failed: {msg}') from e
+        _LOG.warning('Cover download failed (provider=%s, category=network, error=%s)', prov or 'cover', type(e).__name__)
+        raise CoverError(f'Cover download failed ({type(e).__name__})') from e
     res = validate_and_inspect_cover(raw)
     if cache is not None:
         cache.put_cover(url, res[0], provider=prov, headers=resp_headers, epoch=epoch)
@@ -723,22 +725,21 @@ class MetadataProvider:
             if e.code == 404:
                 parsed = None
             elif e.code == 429:
-                _LOG.warning('%s HTTP 429 (rate limit / quota exceeded)', self.name)
-                raise ProviderError(f'{self.name}: rate limit / quota exceeded (HTTP 429)') from e
+                _LOG.warning('provider=%s op=request category=rate http=%d', self.provider_id, e.code)
+                raise ProviderError(f'{self.name}: rate limit / quota exceeded (HTTP 429)', error_kind='rate', http_code=429) from e
             elif e.code in (401, 403):
-                _LOG.warning('%s HTTP %d (authentication rejected)', self.name, e.code)
-                raise ProviderError(f'{self.name}: authentication rejected (HTTP {e.code})') from e
+                _LOG.warning('provider=%s op=request category=auth http=%d', self.provider_id, e.code)
+                raise ProviderError(f'{self.name}: authentication rejected (HTTP {e.code})', error_kind='auth', http_code=e.code) from e
             else:
-                _LOG.warning('%s HTTP %d', self.name, e.code)
-                raise ProviderError(self._redact(f'{self.name}: HTTP {e.code}')) from e
+                _LOG.warning('provider=%s op=request category=http http=%d', self.provider_id, e.code)
+                raise ProviderError(f'{self.name}: HTTP {e.code}', error_kind='http', http_code=e.code) from e
         except (net_tls.TLSConfigError, urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             if net_tls.is_tls_error(e):
-                detail = net_tls.describe_tls_error(e, self._secret_values())
-                _LOG.warning('%s TLS verification failed: %s', self.name, detail)
-                raise ProviderError(self._redact(f'{self.name}: TLS certificate error ({detail})')) from e
-            msg = self._redact(str(e))
-            _LOG.warning('%s network error: %s', self.name, msg)
-            raise ProviderError(self._redact(f'{self.name}: network error ({msg})')) from e
+                detail = net_tls.describe_tls_error(e)
+                _LOG.warning('provider=%s op=request category=tls detail=%s', self.provider_id, detail)
+                raise ProviderError(f'{self.name}: TLS certificate error ({detail})', error_kind='tls') from e
+            _LOG.warning('provider=%s op=request category=network error=%s', self.provider_id, type(e).__name__)
+            raise ProviderError(f'{self.name}: network error ({type(e).__name__})', error_kind='network') from e
         with self._scope_lock:
             if use_cache and self.cache is not None and parsed is not None and self._cred_scope() == scope_before:
                 self.cache.set(ck, self.provider_id, cache_kind, parsed, headers=resp_headers, epoch=epoch)
@@ -806,15 +807,14 @@ class OpenLibraryProvider(MetadataProvider):
                 return STATUS_OK, 'Open Library responded normally.'
             return STATUS_UNAVAILABLE, 'Unexpected response from Open Library.'
         except ProviderError as e:
-            msg = self._redact(str(e))
-            if '429' in msg:
-                return STATUS_RATE, msg
-            if net_tls.is_tls_error(e) or 'tls certificate error' in msg.lower():
-                detail = net_tls.describe_tls_error(e, self._secret_values()) if net_tls.is_tls_error(e) else msg
-                return STATUS_TLS, self._redact(f'SSL/TLS certificate verification failed for Open Library: {detail}')
-            if 'network error' in msg.lower():
+            if e.error_kind == 'rate' or e.http_code == 429:
+                return STATUS_RATE, self._redact(str(e))
+            if e.error_kind == 'tls' or net_tls.is_tls_error(e):
+                detail = net_tls.describe_tls_error(e)
+                return STATUS_TLS, f'SSL/TLS certificate verification failed for Open Library: {detail}'
+            if e.error_kind == 'network':
                 return STATUS_NETWORK, 'Could not reach Open Library. Check your internet connection.'
-            return STATUS_UNAVAILABLE, msg
+            return STATUS_UNAVAILABLE, self._redact(str(e))
 
     def _work_json(self, work_key, cancel_event=None, force_refresh=False):
         if not work_key:
@@ -1054,14 +1054,14 @@ class GoogleBooksProvider(MetadataProvider):
             st, msg = self._classify_http_error(e.code, body)
             if st == STATUS_QUOTA and not self.api_key:
                 msg = 'Daily unauthenticated quota exceeded. Add a Google Books API key in Settings.'
-            _LOG.warning('Google Books test_connection HTTP %d: %s', e.code, self._redact(msg))
+            _LOG.warning('provider=%s op=test_connection category=http http=%d', self.provider_id, e.code)
             return st, self._redact(msg)
         except (net_tls.TLSConfigError, urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             if net_tls.is_tls_error(e):
-                detail = net_tls.describe_tls_error(e, self._secret_values())
-                _LOG.warning('Google Books TLS verification failed: %s', detail)
-                return STATUS_TLS, self._redact(f'SSL/TLS certificate verification failed for Google Books: {detail}')
-            _LOG.warning('Google Books test_connection network error: %s', self._redact(str(e)))
+                detail = net_tls.describe_tls_error(e)
+                _LOG.warning('provider=%s op=test_connection category=tls detail=%s', self.provider_id, detail)
+                return STATUS_TLS, f'SSL/TLS certificate verification failed for Google Books: {detail}'
+            _LOG.warning('provider=%s op=test_connection category=network error=%s', self.provider_id, type(e).__name__)
             return STATUS_NETWORK, 'Could not reach Google Books. Check your internet connection.'
 
     def _search(self, q, max_results=6, cancel_event=None, force_refresh=False):
@@ -1287,14 +1287,14 @@ class HardcoverProvider(MetadataProvider):
             except Exception:
                 pass
             st, msg = self._classify_http_error(e.code, ebody)
-            _LOG.warning('Hardcover test_connection HTTP %d: %s', e.code, self._redact(msg))
+            _LOG.warning('provider=%s op=test_connection category=http http=%d', self.provider_id, e.code)
             return st, self._redact(msg)
         except (net_tls.TLSConfigError, urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             if net_tls.is_tls_error(e):
-                detail = net_tls.describe_tls_error(e, self._secret_values())
-                _LOG.warning('Hardcover TLS verification failed: %s', detail)
-                return STATUS_TLS, self._redact(f'SSL/TLS certificate verification failed for Hardcover: {detail}')
-            _LOG.warning('Hardcover test_connection network error: %s', self._redact(str(e)))
+                detail = net_tls.describe_tls_error(e)
+                _LOG.warning('provider=%s op=test_connection category=tls detail=%s', self.provider_id, detail)
+                return STATUS_TLS, f'SSL/TLS certificate verification failed for Hardcover: {detail}'
+            _LOG.warning('provider=%s op=test_connection category=network error=%s', self.provider_id, type(e).__name__)
             return STATUS_NETWORK, 'Could not reach Hardcover. Check your internet connection.'
 
     def _gql(self, query, variables, cache_key, cache_kind='search', cancel_event=None, force_refresh=False):

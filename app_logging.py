@@ -32,7 +32,14 @@ class _RedactingFilter(logging.Filter):
             formatted = record.getMessage()
         except Exception:
             formatted = str(record.msg)
-        record.msg = redact_secrets(formatted, extras)
+        cleaned = redact_secrets(formatted, extras)
+        # Defense-in-depth scrubbing of personal user directories and URL query strings.
+        import re
+        cleaned = re.sub(r'[A-Za-z]:\\Users\\[^\\\s\'"]+', r'<HOME>', cleaned)
+        cleaned = re.sub(r'/Users/[^/\s\'"]+', r'<HOME>', cleaned)
+        cleaned = re.sub(r'/home/[^/\s\'"]+', r'<HOME>', cleaned)
+        cleaned = re.sub(r'(https?://[^\s?\'"<>]+)\?[^\s\'"<>]+', r'\1?[REDACTED]', cleaned, flags=re.I)
+        record.msg = cleaned
         record.args = ()
         return True
 

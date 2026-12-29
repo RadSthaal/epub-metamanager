@@ -153,7 +153,7 @@ def migrate_legacy_persistent_cache(legacy_dir):
                 can_remove = True
             else:
                 res['skipped_unrelated'] = True
-                _LOG.warning('Skipped removing %s because it contains unexpected tables: %s', db_path.name, sorted(tables))
+                _LOG.warning('Skipped removing legacy cache database (%d unexpected table(s))', len(tables))
         except (sqlite3.DatabaseError, OSError) as exc:
             res['errors'].append(str(exc))
         if can_remove:

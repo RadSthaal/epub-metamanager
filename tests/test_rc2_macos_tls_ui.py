@@ -173,60 +173,81 @@ def _make_fake_truststore(ca_count=1, fail=False):
 
 def test_tls_selects_truststore_by_default_and_enforces_strict_verification():
     fake_ts = _make_fake_truststore(ca_count=5)
-    ctx, backend = net_tls.build_ssl_context(env={}, truststore_mod=fake_ts, platform_name='darwin')
+    ctx, backend = net_tls.build_ssl_context(env={}, native_ctor=lambda: fake_ts.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
     assert backend == 'truststore'
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
 
 
-def test_tls_falls_back_to_certifi_only_when_primary_unavailable_or_linux_store_empty(tmp_path):
+def test_tls_falls_back_to_certifi_only_on_import_error_never_on_empty_count_or_other_errors(tmp_path):
     ca_pem, _, _ = _generate_ca_and_leaf(tmp_path)
-    fake_cf = SimpleNamespace(where=lambda: str(ca_pem))
 
-    # Case 1: truststore initialization raises
+    # Case 1: ImportError on native backend -> controlled certifi fallback
     ctx1, backend1 = net_tls.build_ssl_context(
-        env={}, truststore_mod=_make_fake_truststore(fail=True), certifi_mod=fake_cf, platform_name='darwin',
+        env={},
+        native_ctor=lambda: (_ for _ in ()).throw(ImportError('no truststore')),
+        certifi_path_fn=lambda: str(ca_pem),
     )
     assert backend1 == 'certifi'
     assert ctx1.verify_mode == ssl.CERT_REQUIRED
     assert ctx1.check_hostname is True
 
-    # Case 2: Linux system OpenSSL store has zero loaded CA certificates
-    ctx2, backend2 = net_tls.build_ssl_context(
-        env={}, truststore_mod=_make_fake_truststore(ca_count=0), certifi_mod=fake_cf, platform_name='linux',
+    # Case 2: Zero enumerated CA count MUST NOT trigger fallback (directory CAs may load lazily)
+    zero_ca_ts = _make_fake_truststore(ca_count=0)
+    _ctx2, backend2 = net_tls.build_ssl_context(
+        env={},
+        native_ctor=lambda: zero_ca_ts.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+        certifi_path_fn=lambda: (_ for _ in ()).throw(AssertionError('certifi fallback must not be called')),
     )
-    assert backend2 == 'certifi'
-    assert ctx2.verify_mode == ssl.CERT_REQUIRED
-    assert ctx2.check_hostname is True
+    assert backend2 == 'truststore'
 
-    # Case 3: Linux system OpenSSL store has loaded CAs -> keeps truststore
-    _ctx3, backend3 = net_tls.build_ssl_context(
-        env={}, truststore_mod=_make_fake_truststore(ca_count=120), certifi_mod=fake_cf, platform_name='linux',
+    # Case 3: PermissionError / RuntimeError propagate without falling back to certifi
+    for exc_cls in (PermissionError, RuntimeError):
+        with pytest.raises(exc_cls):
+            net_tls.build_ssl_context(
+                env={},
+                native_ctor=lambda e=exc_cls: (_ for _ in ()).throw(e('unexpected')),
+                certifi_path_fn=lambda: (_ for _ in ()).throw(AssertionError('must not fall back')),
+            )
+
+    # Case 4: Explicit CA roots + ImportError -> explicit-openssl (never broadened with certifi)
+    _ctx4, backend4 = net_tls.build_ssl_context(
+        env={'SSL_CERT_FILE': str(ca_pem)},
+        native_ctor=lambda: (_ for _ in ()).throw(ImportError('no truststore')),
+        certifi_path_fn=lambda: (_ for _ in ()).throw(AssertionError('certifi must not broaden explicit CA')),
     )
-    assert backend3 == 'truststore'
+    assert backend4 == 'explicit-openssl'
 
 
 def test_tls_explicit_env_ca_strict_and_never_silently_overridden(tmp_path):
     ca_pem, _, _ = _generate_ca_and_leaf(tmp_path)
-    # Valid explicit SSL_CERT_FILE succeeds with backend='env'
+    # Valid explicit SSL_CERT_FILE succeeds with explicit backend
     ctx, backend = net_tls.build_ssl_context(env={'SSL_CERT_FILE': str(ca_pem)})
-    assert backend == 'env'
+    assert 'explicit' in backend
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
 
-    # Missing file raises TLSConfigError (no fallback to truststore/certifi)
+    # Missing file / empty setting / missing dir / malformed PEM / non-CA cert all raise TLSConfigError
     with pytest.raises(net_tls.TLSConfigError):
         net_tls.build_ssl_context(env={'SSL_CERT_FILE': str(tmp_path / 'does-not-exist.pem')})
-
-    # Missing directory raises TLSConfigError
+    with pytest.raises(net_tls.TLSConfigError):
+        net_tls.build_ssl_context(env={'SSL_CERT_FILE': ''})
     with pytest.raises(net_tls.TLSConfigError):
         net_tls.build_ssl_context(env={'SSL_CERT_DIR': str(tmp_path / 'no-such-dir')})
-
-    # Corrupt PEM raises TLSConfigError
+    with pytest.raises(net_tls.TLSConfigError):
+        net_tls.build_ssl_context(env={'SSL_CERT_DIR': str(tmp_path / 'no-such-dir'), 'SSL_CERT_FILE': str(ca_pem)})
     bad_pem = tmp_path / 'corrupt.pem'
     bad_pem.write_text('NOT A VALID CERTIFICATE', encoding='utf-8')
     with pytest.raises(net_tls.TLSConfigError):
         net_tls.build_ssl_context(env={'SSL_CERT_FILE': str(bad_pem)})
+
+    # Valid hashed SSL_CERT_DIR (OpenSSL 8-hex-digit.0 layout)
+    hash_dir = tmp_path / 'hashed_ca'
+    hash_dir.mkdir()
+    (hash_dir / '0123abcd.0').write_bytes(ca_pem.read_bytes())
+    ctx_dir, backend_dir = net_tls.build_ssl_context(env={'SSL_CERT_DIR': str(hash_dir)})
+    assert 'explicit' in backend_dir
+    assert ctx_dir.verify_mode == ssl.CERT_REQUIRED
 
 
 def test_tls_refuses_non_verifying_ssl_context():
@@ -249,7 +270,7 @@ def test_tls_real_handshake_accepts_trusted_ca_rejects_untrusted_and_hostname_mi
 
         # 1. Trusted CA via SSL_CERT_FILE -> accepted
         ctx_ok, backend_ok = net_tls.build_ssl_context(env={'SSL_CERT_FILE': str(ca_pem)})
-        assert backend_ok == 'env'
+        assert 'explicit' in backend_ok
         res_ok = net_tls.verify_public_https_endpoint(url, opener=net_tls.build_https_opener(ssl_context=ctx_ok).open)
         assert res_ok['ok'] is True
         assert res_ok['tls_ok'] is True
@@ -280,7 +301,7 @@ def test_tls_real_handshake_accepts_trusted_ca_rejects_untrusted_and_hostname_mi
         srv.shutdown()
         srv.server_close()
 
-    # 3. Trusted CA, wrong hostname -> rejected (hostname mismatch)
+    # 3. Trusted CA, wrong hostname -> rejected (both via truststore and explicit OpenSSL)
     srv_hm, port_hm = _start_tls_server(bad_host_pem, bad_host_key, status_code=200)
     try:
         ctx_hm, _ = net_tls.build_ssl_context(env={'SSL_CERT_FILE': str(other_dir / 'ca.pem')})
@@ -290,7 +311,19 @@ def test_tls_real_handshake_accepts_trusted_ca_rejects_untrusted_and_hostname_mi
         )
         assert res_hm['ok'] is False
         assert res_hm['tls_ok'] is False
-        assert 'hostname' in res_hm['detail'].lower() or 'mismatch' in res_hm['detail'].lower()
+        assert 'tls' in res_hm['detail'].lower()
+
+        ctx_ossl, _ = net_tls.build_ssl_context(
+            env={'SSL_CERT_FILE': str(other_dir / 'ca.pem')},
+            native_ctor=lambda: (_ for _ in ()).throw(ImportError('force openssl')),
+        )
+        res_hm_ossl = net_tls.verify_public_https_endpoint(
+            f'https://127.0.0.1:{port_hm}/check',
+            opener=net_tls.build_https_opener(ssl_context=ctx_ossl).open,
+        )
+        assert res_hm_ossl['ok'] is False
+        assert res_hm_ossl['tls_ok'] is False
+        assert 'hostname' in res_hm_ossl['detail'].lower() or 'mismatch' in res_hm_ossl['detail'].lower()
     finally:
         srv_hm.shutdown()
         srv_hm.server_close()
@@ -366,7 +399,7 @@ def test_providers_distinguish_tls_errors_from_network_errors_and_log_safely(tmp
     for h in logging.getLogger('epub_editor').handlers:
         h.flush()
     log_text = (cfg_dir / 'logs' / 'app.log').read_text('utf-8')
-    assert 'TLS verification failed' in log_text
+    assert 'category=tls' in log_text
     assert 'Synthetic dialog warning' in log_text
     assert 'Synthetic cache warning' in log_text
     assert 'Startup check ok' in log_text
@@ -462,15 +495,12 @@ def test_gui_startup_offline_themes_genre_chips_and_responsive_layout(tmp_path):
 
                 row_widths = {}
                 for b in app._actions_bar.buttons:
-                    info = b.grid_info()
-                    r = int(info['row'])
-                    row_widths[r] = row_widths.get(r, 0) + b.winfo_reqwidth() + 6
-                prefix_w = app._actions_bar.prefix_lbl.winfo_reqwidth() + 6 if app._actions_bar.prefix_lbl else 0
-                if 0 in row_widths:
-                    row_widths[0] += prefix_w
-                assert all(rw <= pane_w + 12 for rw in row_widths.values()), (
-                    f'Actions bar overflow at scaling={scaling} {win_w}x{win_h} pane={pane_w}: {row_widths}'
-                )
+                    assert b.winfo_ismapped()
+                    right_edge = b.winfo_rootx() + b.winfo_width()
+                    bar_right = app._actions_bar.winfo_rootx() + max(pane_w, app._actions_bar.winfo_width()) + 4
+                    assert right_edge <= bar_right, (
+                        f'Actions button clipped at scaling={scaling} {win_w}x{win_h}: {b.cget("text")} {right_edge} > {bar_right}'
+                    )
     finally:
         app.tk.call('tk', 'scaling', orig_scaling)
         app.closing.set()
@@ -512,14 +542,16 @@ def test_probe_java_runtime_avoids_macos_stub_and_rejects_broken_launcher(tmp_pa
     assert res['status'].startswith('no')
     assert calls == [['/usr/libexec/java_home']]
 
-    # Case 2: macOS /usr/bin/java stub WITH real JDK home
+    # Case 2: macOS /usr/bin/java stub WITH real JDK home (verified via -version)
     fake_home = tmp_path / 'jdk'
     fake_bin = fake_home / 'bin' / 'java'
     fake_bin.parent.mkdir(parents=True)
     fake_bin.write_text('#!/bin/sh\n', encoding='utf-8')
 
     def _mac_with_jdk(cmd, timeout=2.0):
-        return subprocess.CompletedProcess(cmd, 0, f'{fake_home}\n', '')
+        if cmd[0] == '/usr/libexec/java_home':
+            return subprocess.CompletedProcess(cmd, 0, f'{fake_home}\n', '')
+        return subprocess.CompletedProcess(cmd, 0, '', 'openjdk version "21.0.1"')
 
     with patch.object(dialogs.shutil, 'which', return_value='/usr/bin/java'):
         res_ok = dialogs.probe_java_runtime('', run_cmd=_mac_with_jdk, platform_name='darwin')
