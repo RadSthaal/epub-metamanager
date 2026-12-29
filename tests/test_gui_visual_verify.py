@@ -55,6 +55,47 @@ def test_capture_specific_window_refuses_without_target_handle(tmp_path):
     assert 'refus' in detail.lower() or 'unavailable' in detail.lower() or 'no ' in detail.lower()
 
 
+def test_macos_community_test_build_workflow_invariants():
+    wf = ROOT / '.github' / 'workflows' / 'macos-community-test-build.yml'
+    txt = wf.read_text('utf-8')
+    # Manual dispatch only; never creates tags or GitHub Releases
+    assert 'workflow_dispatch:' in txt
+    assert re.search(r'^\s*push:\s*$', txt, re.M) is None
+    assert re.search(r'^\s*pull_request:\s*$', txt, re.M) is None
+    assert 'action-gh-release' not in txt
+    assert 'gh release create' not in txt
+    assert 'git tag' not in txt
+
+    # Strictly read-only, pinned SHAs, 14-day retention, free macos-15 ARM64 runner
+    assert 'contents: write' not in txt
+    assert 'contents: read' in txt
+    assert 'persist-credentials: false' in txt
+    assert 'retention-days: 14' in txt
+    assert 'macos-15' in txt
+    assert 'macOS-arm64' in txt
+    assert 'VT_API_KEY' not in txt
+    assert 'HARDCOVER' not in txt.upper()
+    uses_lines = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith('uses:')]
+    assert uses_lines
+    for ln in uses_lines:
+        assert re.search(r'@[0-9a-f]{40}\b', ln), f'Action not pinned to full SHA: {ln}'
+
+    # Reuses official packaging, verifies SHA-256, runs smoke + HTTPS tests, preserves Pillow disclosure
+    for required in (
+        'packaging/epub_metadata_editor.spec',
+        'packaging/generate_sbom.py',
+        'packaging/package_release.py',
+        'requirements-constraints.txt',
+        'shasum -a 256',
+        '--gui-smoke-test',
+        '--diagnostics-out',
+        '--verify-https',
+        'CVE-2026-137940',
+        'UNOFFICIAL',
+    ):
+        assert required in txt, f'Missing required safeguard/step: {required}'
+
+
 def test_sanitize_public_text_strips_secrets_and_personal_paths():
     synth_key = 'AIza' + 'SyntheticExampleKey9876543210123456'
     sample = (
