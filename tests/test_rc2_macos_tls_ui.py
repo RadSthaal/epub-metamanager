@@ -38,7 +38,7 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import app_logging
 import cache as cache_mod
@@ -104,6 +104,7 @@ def _generate_ca_and_leaf(tmp_path: Path, *, san_hosts=('localhost',), san_ips=(
             critical=True,
         )
         .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .sign(ca_key, hashes.SHA256())
     )
 
@@ -269,13 +270,23 @@ def test_tls_real_handshake_accepts_trusted_ca_rejects_untrusted_and_hostname_mi
     try:
         url = f'https://127.0.0.1:{port}/check'
 
-        # 1. Trusted CA via SSL_CERT_FILE -> accepted
+        # 1. Trusted CA via SSL_CERT_FILE -> accepted (both native truststore+explicit and explicit-openssl control)
         ctx_ok, backend_ok = net_tls.build_ssl_context(env={'SSL_CERT_FILE': str(ca_pem)})
         assert 'explicit' in backend_ok
         res_ok = net_tls.verify_public_https_endpoint(url, opener=net_tls.build_https_opener(ssl_context=ctx_ok).open)
         assert res_ok['ok'] is True
         assert res_ok['tls_ok'] is True
         assert res_ok['http_status'] == 200
+
+        ctx_ossl_ok, backend_ossl_ok = net_tls.build_ssl_context(
+            env={'SSL_CERT_FILE': str(ca_pem)},
+            native_ctor=lambda: (_ for _ in ()).throw(ImportError('diagnostic openssl control')),
+        )
+        assert backend_ossl_ok == 'explicit-openssl'
+        res_ossl_ok = net_tls.verify_public_https_endpoint(
+            url, opener=net_tls.build_https_opener(ssl_context=ctx_ossl_ok).open,
+        )
+        assert res_ossl_ok['ok'] is True and res_ossl_ok['tls_ok'] is True and res_ossl_ok['http_status'] == 200
 
         # 2. Untrusted issuer (default context does NOT trust ephemeral CA) -> rejected with NO fallback retry
         ctx_default, _ = net_tls.build_ssl_context(env={})
@@ -699,11 +710,14 @@ def test_q1_verify_https_rejects_plaintext_downgrade_and_proxy_407(tmp_path):
     plain_thr.start()
     plain_url = f'http://127.0.0.1:{plain_srv.server_port}/'
 
+    redirect_hits = []
+
     class _RedirectHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_a):
             pass
 
         def do_GET(self):
+            redirect_hits.append(1)
             self.send_response(302)
             self.send_header('Location', plain_url)
             self.end_headers()
@@ -723,6 +737,7 @@ def test_q1_verify_https_rejects_plaintext_downgrade_and_proxy_407(tmp_path):
     try:
         with patch.dict(os.environ, {'SSL_CERT_FILE': str(ca_pem)}, clear=False):
             r_dg = net_tls.verify_public_https_endpoint(f'https://127.0.0.1:{redir_srv.server_address[1]}/redir')
+            assert len(redirect_hits) == 1
             assert r_dg['tls_ok'] is False and r_dg['endpoint_ok'] is False and r_dg['transport_verified'] is False
             assert not plain_hits
             assert 'ca configuration' not in r_dg['detail'].lower()

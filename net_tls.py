@@ -232,11 +232,11 @@ def describe_tls_error(exc: BaseException | None, secrets=None) -> str:
         if isinstance(item, ssl.SSLCertVerificationError):
             code = getattr(item, 'verify_code', None)
             msg = str(getattr(item, 'verify_message', None) or '').lower()
-            if code in (62, 64, 2148204815) or 'hostname' in msg or 'ip address mismatch' in msg or 'cn_no_match' in msg:
+            if code in (62, 64, 2148204815, -67602) or 'hostname' in msg or 'ip address mismatch' in msg or 'cn_no_match' in msg:
                 return 'TLS certificate hostname mismatch (check server certificate or proxy configuration)'
-            if code in (10, 2148204801) or 'expired' in msg:
+            if code in (10, 2148204801, -67818) or 'expired' in msg:
                 return 'TLS certificate expired (check system clock and server certificate)'
-            if code in (18, 19, 20, 21, 2148204809) or 'self-signed' in msg or 'self signed' in msg or 'local issuer' in msg or 'unknown ca' in msg:
+            if code in (18, 19, 20, 21, 2148204809, -67843) or 'self-signed' in msg or 'self signed' in msg or 'local issuer' in msg or 'unknown ca' in msg:
                 return 'TLS certificate issuer untrusted (check system time, CA trust configuration, or organization CA)'
             if code is not None:
                 return f'TLS certificate verification failed (code {code}; check system time or CA trust configuration)'
