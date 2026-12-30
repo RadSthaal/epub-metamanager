@@ -133,7 +133,7 @@ jobs:
           xvfb-run -a "${exe[0]}" --config-dir smoke_cfg --gui-smoke-test smoke_cover.epub
           rm -rf unpacked smoke_cfg smoke_cover.epub
 
-      - name: Smoke-test built macOS bundle
+      - name: Smoke-test built macOS bundle (offline GUI + explicit public HTTPS check)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
@@ -141,6 +141,7 @@ jobs:
           "./dist/$APP.app/Contents/MacOS/$APP" --version
           python tools/package_fixture.py
           "./dist/$APP.app/Contents/MacOS/$APP" --config-dir smoke_cfg --gui-smoke-test smoke_cover.epub
+          "./dist/$APP.app/Contents/MacOS/$APP" --config-dir smoke_cfg --verify-https
           rm -rf smoke_cfg smoke_cover.epub
 
       - name: Upload release artifacts

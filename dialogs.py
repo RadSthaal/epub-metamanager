@@ -8,13 +8,15 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import mutations
-import app_info, app_logging, batch, content_cleanup, documents, epub_metadata as em, renamer
+import app_info, app_logging, batch, content_cleanup, documents, epub_metadata as em, net_tls, renamer
 from credentials import redact_secrets
 from epub_metadata import (APP_DESCRIPTION, APP_NAME, APP_VERSION, KEYS, LISTS, active_config_mode, app_base_dir,
                            cache_dir, clear_unchecked, list_backups, resource_base_dir, restore_backup, run_epubcheck,
                            save_settings, validate_epub)
 from providers import (CoverError, LookupCancelled, POLICY_FIELDS, PROVIDER_GUIDES, PROVIDER_LABELS, ProviderError,
                        download_cover, extract_isbns, plan_metadata_updates)
+
+_LOG = app_logging.get_logger('dialogs')
 
 
 def _fmt_val(k, v):
@@ -29,7 +31,7 @@ def _prep_dialog(app, title, w=None, h=None, modal=False, resizable=True):
 
 
 # ---- 1. Cover Browser Dialog (Section 7)
-def open_cover_browser(app, book):
+def open_cover_browser(app, book, *, discover_fn=None):
     caps = getattr(book, 'capabilities', documents.EPUB_CAPS)
     if not getattr(caps, 'supports_cover_replace', caps.supports_cover):
         messagebox.showinfo('Cover Browser unavailable',
@@ -167,16 +169,40 @@ def open_cover_browser(app, book):
                 app._post(lambda err=str(e): prev_lbl.config(image='', text=f'Download failed: {err}') if d.winfo_exists() else None)
         threading.Thread(target=worker, daemon=True).start()
 
-    def _render_strip():
+    strip_cells = []
+
+    def _update_strip_borders():
+        pal = getattr(app, '_palette', None) or {'sel_bg': '#1e6fd9', 'border': '#cccccc'}
+        sel_bg = pal.get('sel_bg', '#1e6fd9')
+        unsel_border = pal.get('border', '#cccccc')
+        for i, cell in enumerate(strip_cells):
+            if cell.winfo_exists():
+                cell.configure(bg=sel_bg if i == idx[0] else unsel_border)
+
+    def _render_strip(restore_focus=False):
+        had_focus = restore_focus
+        try:
+            cur_focus = d.focus_get()
+            if cur_focus is not None and str(cur_focus).startswith(str(strip_inner)):
+                had_focus = True
+        except Exception:
+            pass
         for w in strip_inner.winfo_children():
             w.destroy()
+        strip_cells.clear()
         thumb_photos.clear()
         from PIL import Image
         from gui import make_tk_photo
+        pal = getattr(app, '_palette', None) or {'field_bg': '#ffffff', 'field_fg': '#1a1a1a', 'sel_bg': '#1e6fd9', 'border': '#cccccc'}
+        sel_bg = pal.get('sel_bg', '#1e6fd9')
+        unsel_border = pal.get('border', '#cccccc')
+        focus_btn = None
         for i, c in enumerate(filtered):
-            bg = '#1e6fd9' if i == idx[0] else '#cccccc'
+            bg = sel_bg if i == idx[0] else unsel_border
             cell = tk.Frame(strip_inner, bg=bg, padx=2, pady=2)
+            cell._custom_bg = True
             cell.pack(side='left', padx=3, pady=3)
+            strip_cells.append(cell)
             if c.raw_bytes:
                 try:
                     with Image.open(io.BytesIO(c.raw_bytes)) as raw_im:
@@ -187,16 +213,21 @@ def open_cover_browser(app, book):
                     im.thumbnail((56, 78))
                     ph = make_tk_photo(d, im)
                     thumb_photos.append(ph)
-                    b = tk.Button(cell, image=ph, command=lambda n=i: _pick(n), relief='flat')
+                    b = ttk.Button(cell, image=ph, command=lambda n=i: _pick(n))
                 except Exception:
-                    b = tk.Button(cell, text=f'{i + 1}\n{c.source[:8]}', width=7, height=4, command=lambda n=i: _pick(n))
+                    b = ttk.Button(cell, text=f'{i + 1}\n{c.source[:8]}', width=8, command=lambda n=i: _pick(n))
             else:
-                b = tk.Button(cell, text=f'{i + 1}\n{c.source[:8]}', width=7, height=4, command=lambda n=i: _pick(n))
-            b.pack()
+                b = ttk.Button(cell, text=f'{i + 1}\n{c.source[:8]}', width=8, command=lambda n=i: _pick(n))
+            b.bind('<Return>', lambda _e, w=b: (w.invoke(), 'break')[1])
+            b.pack(fill='both', expand=True)
+            if i == idx[0]:
+                focus_btn = b
+        if had_focus and focus_btn is not None and focus_btn.winfo_exists():
+            focus_btn.focus_set()
 
     def _pick(n):
         idx[0] = n
-        _render_strip()
+        _update_strip_borders()
         show_current()
 
     def apply_filters(*_):
@@ -219,8 +250,9 @@ def open_cover_browser(app, book):
         title, authors, isbns = book.fields['title'], list(book.fields['authors']), extract_isbns(book.fields, book.info)
 
         def worker():
-            covs = app.provider.discover_covers(title, authors, isbns, original_cover_bytes=orig_bytes,
-                                                cancel_event=app._combined_cancel(cancel_ev), force_refresh=force)
+            fn = discover_fn if discover_fn is not None else app.provider.discover_covers
+            covs = fn(title, authors, isbns, original_cover_bytes=orig_bytes,
+                      cancel_event=app._combined_cancel(cancel_ev), force_refresh=force)
 
             def finish():
                 if not d.winfo_exists():
@@ -1076,8 +1108,8 @@ def open_smart_batch_dialog(app):
             try:
                 res = batch.run_workflow(drafts, selected_steps, catalog=app.catalog, provider=app.provider,
                                          settings=settings, cancel_event=app._combined_cancel(cancel_ev))
-            except Exception:
-                logging.getLogger(__name__).exception('Smart Batch preview failed')
+            except Exception as exc:
+                _LOG.warning('Smart Batch preview failed (%s)', type(exc).__name__)
                 res = None
 
             def done():
@@ -1285,18 +1317,111 @@ def open_validate_epub(app):
 
 
 # ---- 9a. Optional Local EPUBCheck Validation Dialog (Read-Only)
-def detect_java_executable(configured=''):
-    """Return a validated Java executable path if configured or found on PATH, else ''."""
+_JAVA_PROBE_CACHE = {}
+
+
+def _run_java_probe(cmd, timeout=2.0):
+    kwargs = {'capture_output': True, 'text': True, 'timeout': timeout}
+    if sys.platform == 'win32':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    return subprocess.run(cmd, **kwargs)
+
+
+def _resolve_java_launcher(configured=''):
     cfg = (configured or '').strip()
     if cfg:
         p = Path(cfg).expanduser()
         if p.is_file():
             return str(p)
-        found = shutil.which(cfg)
-        if found:
-            return found
-        return ''
+        return shutil.which(cfg) or ''
     return shutil.which('java') or ''
+
+
+def _is_macos_java_stub(path_str: str) -> bool:
+    """Return True if path_str (or its symlink target) is the macOS Apple Java launcher shim."""
+    def _matches_stub(p: str) -> bool:
+        return (
+            p in ('/usr/bin/java', '/private/usr/bin/java')
+            or (p.startswith('/System/Library/Frameworks/JavaVM.framework/') and p.endswith('/java'))
+        )
+
+    raw = str(path_str or '').strip().replace('\\', '/').rstrip('/')
+    if not raw:
+        return False
+    if _matches_stub(raw):
+        return True
+    try:
+        resolved = os.path.realpath(path_str).replace('\\', '/').rstrip('/')
+        if resolved and _matches_stub(resolved):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def probe_java_runtime(configured='', *, run_cmd=None, platform_name=None):
+    """Distinguish a Java launcher on PATH (notably macOS /usr/bin/java stub) from a verified JVM runtime.
+
+    Never executes macOS's /usr/bin/java stub directly (even when explicitly configured or aliased)
+    so diagnostics do not trigger the OS "Unable to locate a Java Runtime" dialog.
+    """
+    cfg = (configured or '').strip()
+    plat = sys.platform if platform_name is None else platform_name
+    runner = run_cmd or _run_java_probe
+    launcher = _resolve_java_launcher(cfg)
+
+    if not launcher:
+        return {'launcher': '', 'runtime': '', 'available': False, 'status': 'no'}
+
+    def _has_version_text(proc):
+        out = proc.stdout or ''
+        err = proc.stderr or ''
+        if isinstance(out, bytes):
+            out = out.decode('utf-8', errors='ignore')
+        if isinstance(err, bytes):
+            err = err.decode('utf-8', errors='ignore')
+        combined = (out + '\n' + err).strip().lower()
+        return 'version' in combined
+
+    # macOS stub guard: /usr/bin/java (and aliases to it) exist even when no JDK/JRE is installed.
+    # Always guard resolved launcher identity regardless of whether `configured` was set.
+    is_mac_stub = (plat == 'darwin' and _is_macos_java_stub(launcher))
+    if is_mac_stub:
+        try:
+            proc = runner(['/usr/libexec/java_home'], timeout=2.0)
+            home = proc.stdout or ''
+            if isinstance(home, bytes):
+                home = home.decode('utf-8', errors='ignore')
+            home = home.strip()
+            if proc.returncode == 0 and home:
+                real_java = Path(home) / 'bin' / 'java'
+                if _is_macos_java_stub(str(real_java)):
+                    return {'launcher': launcher, 'runtime': '', 'available': False,
+                            'status': 'no (macOS Java launcher stub only)'}
+                if real_java.is_file():
+                    vp = runner([str(real_java), '-version'], timeout=2.0)
+                    if vp.returncode == 0 and _has_version_text(vp):
+                        return {'launcher': launcher, 'runtime': str(real_java), 'available': True, 'status': 'yes'}
+            return {'launcher': launcher, 'runtime': '', 'available': False,
+                    'status': 'no (macOS Java launcher stub only)'}
+        except (OSError, subprocess.SubprocessError):
+            return {'launcher': launcher, 'runtime': '', 'available': False,
+                    'status': 'no (macOS Java launcher stub only)'}
+
+    try:
+        proc = runner([launcher, '-version'], timeout=2.0)
+        if proc.returncode == 0 and _has_version_text(proc):
+            return {'launcher': launcher, 'runtime': launcher, 'available': True, 'status': 'yes'}
+        return {'launcher': launcher, 'runtime': '', 'available': False,
+                'status': 'no (launcher found, runtime unverified)'}
+    except (OSError, subprocess.SubprocessError):
+        return {'launcher': launcher, 'runtime': '', 'available': False,
+                'status': 'no (launcher found, runtime unusable)'}
+
+
+def detect_java_executable(configured=''):
+    """Return a validated working Java runtime executable path if available, else ''."""
+    return probe_java_runtime(configured)['runtime']
 
 
 def detect_epubcheck_jar(configured=''):
@@ -1332,7 +1457,14 @@ def run_epubcheck_cli(epub_path, jar_path='', java_path='', timeout=120, cancel_
     ep = Path(epub_path)
     if not ep.is_file():
         return {'ok': False, 'error': f'EPUB file not found: {ep}', 'counts': {}, 'diagnostics': []}
-    java_exe = detect_java_executable(java_path)
+    if (java_path or '').strip():
+        resolved_cfg = _resolve_java_launcher(java_path)
+        if sys.platform == 'darwin' and _is_macos_java_stub(resolved_cfg):
+            java_exe = detect_java_executable(java_path)
+        else:
+            java_exe = resolved_cfg
+    else:
+        java_exe = detect_java_executable('')
     if not java_exe:
         return {
             'ok': False,
@@ -2272,7 +2404,7 @@ def open_content_cleanup(app, initial_domain='', initial_phrase=''):
                         ))
                         scan_state['items'].append((iid, bk, fnd))
                 except Exception as e:
-                    logging.getLogger(__name__).exception('Content Cleanup scan failed for %s', bk.path.name)
+                    _LOG.warning('Content Cleanup scan failed (%s)', type(e).__name__)
                     errs.append(f'{bk.path.name}: {type(e).__name__}: {e}')
                 app.update_progress(idx, len(epub_books), 'Scanning EPUB content…')
         finally:
@@ -2391,7 +2523,7 @@ def open_content_cleanup(app, initial_domain='', initial_phrase=''):
                     bak_name = res['backup_path'].name if res.get('backup_path') else 'none'
                     ok_lines.append(f'{bk.path.name}: {res["applied"]} item(s) cleaned (backup: {bak_name}) {notice}')
                 except Exception as e:
-                    logging.getLogger(__name__).exception('Content Cleanup apply failed for %s', bk.path.name)
+                    _LOG.warning('Content Cleanup apply failed (%s)', type(e).__name__)
                     fail_lines.append(f'{bk.path.name}: {e}')
                 app.update_progress(idx, len(items), 'Cleaning books…')
         finally:
@@ -2540,13 +2672,19 @@ def open_help_topic(app, topic):
     d.bind('<Escape>', lambda e: d.destroy())
 
 
-def _dep_version(mod_name):
+_DEP_IMPORT_MAP = {
+    'pillow': 'PIL',
+}
+
+
+def _dep_version(mod_name, import_name=None):
     try:
         import importlib.metadata
         return importlib.metadata.version(mod_name)
     except Exception:
+        target = import_name or _DEP_IMPORT_MAP.get(str(mod_name).lower(), mod_name)
         try:
-            m = __import__(mod_name)
+            m = __import__(target)
             return getattr(m, '__version__', 'installed')
         except Exception:
             return 'not installed'
@@ -2589,13 +2727,15 @@ def build_diagnostic_report(app):
         f'Theme: {app._resolved_theme()} (pref={app.settings.get("theme", "system")})',
         'Dependencies: '
         f'lxml={_dep_version("lxml")}, Pillow={_dep_version("Pillow")}, '
-        f'cryptography={_dep_version("cryptography")}, pypdf={_dep_version("pypdf")}',
+        f'cryptography={_dep_version("cryptography")}, pypdf={_dep_version("pypdf")}, '
+        f'truststore={_dep_version("truststore")}, certifi={_dep_version("certifi")}',
+        f'TLS trust backend: {net_tls.tls_backend_summary()}',
         f'Session cache (RAM): {cstats.get("meta_entries", 0)} metadata, '
         f'{cstats.get("cover_files", 0)} covers ({cstats.get("cover_bytes", 0) / 1024:.0f} KB)',
         f'Credential mode: {app.cred_store.mode}  |  Locked: {app.cred_store.is_locked}',
         f'Supported formats: EPUB 2/3, PDF, FB2/ZIP/FBZ/GZ/BZ2/XZ, CBZ, CBT, CB7 (RO), CBR (RO)',
         f'Optional EPUBCheck configured: {"yes" if detect_epubcheck_jar(app.settings.get("epubcheck_jar", "")) else "no"}  |  '
-        f'Java available: {"yes" if detect_java_executable(app.settings.get("java_path", "")) else "no"}',
+        f'Java available: {probe_java_runtime(app.settings.get("java_path", ""))["status"]}',
         f'Loaded documents: {len(app.books)}  |  Modified: {sum(1 for b in app.books.values() if b.dirty)}',
         f'Log file active: {"yes" if app_logging.log_file_path() else "no"}',
         'Providers:',
@@ -2758,7 +2898,7 @@ def open_check_updates(app):
         try:
             req = urllib.request.Request(api_url, headers={'User-Agent': f'{app_info.APP_ID}/{APP_VERSION}',
                                                            'Accept': 'application/vnd.github+json'})
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with net_tls.build_https_opener().open(req, timeout=6) as resp:
                 data = json.loads(resp.read(256 * 1024).decode('utf-8'))
             releases = [r for r in (data if isinstance(data, list) else []) if not r.get('draft')]
             if not releases:
@@ -2786,7 +2926,14 @@ def open_check_updates(app):
                         msg = f'You are up to date (current: v{APP_VERSION}, latest release: v{tag}{pre}).'
             app._post(lambda m_txt=msg: (lbl.config(text=m_txt), open_btn.config(state='normal')) if d.winfo_exists() else None)
         except Exception as e:
-            app._post(lambda err=str(e): lbl.config(text=f'Update check failed (offline or network error):\n{err}') if d.winfo_exists() else None)
+            if net_tls.is_tls_error(e):
+                detail = net_tls.describe_tls_error(e)
+                _LOG.warning('op=update_check category=tls detail=%s', detail)
+                err_txt = f'Update check failed due to SSL/TLS certificate verification:\n{detail}'
+            else:
+                _LOG.warning('op=update_check category=network error=%s', type(e).__name__)
+                err_txt = f'Update check failed (offline or network error: {type(e).__name__}).'
+            app._post(lambda txt=err_txt: lbl.config(text=txt) if d.winfo_exists() else None)
 
     threading.Thread(target=worker, daemon=True).start()
 

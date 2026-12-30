@@ -33,6 +33,8 @@ _REQUIRED_LICENSES = (
     'MIT-Anansi-ComicInfo.txt',
     'LICENSE-tinycss2.txt',
     'LICENSE-webencodings.txt',
+    'MIT-truststore.txt',
+    'MPL-2.0-certifi.txt',
 )
 _lic_dir = ROOT / 'LICENSES'
 if not _lic_dir.is_dir():
@@ -48,9 +50,18 @@ for doc_name in ('LICENSE', 'PRIVACY.md', 'THIRD_PARTY_NOTICES.md'):
         raise FileNotFoundError(f'Required root notice missing or empty: {p}')
     datas.append((str(p), '.'))
 
+import certifi
+_certifi_bundle = Path(certifi.where())
+if not _certifi_bundle.is_file() or not _certifi_bundle.read_bytes().strip():
+    raise FileNotFoundError(f'Required certifi CA bundle missing or empty: {_certifi_bundle}')
+datas.append((str(_certifi_bundle), 'certifi'))
+
 hiddenimports = [
     'app_info',
     'app_logging',
+    'net_tls',
+    'truststore',
+    'certifi',
     'documents',
     'content_cleanup',
     'content_search',

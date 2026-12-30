@@ -8,7 +8,7 @@ import datetime, email.utils, json, logging, os, sqlite3, threading, time
 from collections import OrderedDict
 from pathlib import Path
 
-_LOG = logging.getLogger(__name__)
+_LOG = logging.getLogger('epub_editor.cache')
 
 DEFAULT_SESSION_TTL = 1800      # 30 minutes default for Open Library / Hardcover when headers omit freshness
 MAX_SESSION_TTL = 3600          # Never hold any single entry longer than 1 hour in RAM
@@ -153,7 +153,7 @@ def migrate_legacy_persistent_cache(legacy_dir):
                 can_remove = True
             else:
                 res['skipped_unrelated'] = True
-                _LOG.warning('Skipped removing %s because it contains unexpected tables: %s', db_path.name, sorted(tables))
+                _LOG.warning('Skipped removing legacy cache database (%d unexpected table(s))', len(tables))
         except (sqlite3.DatabaseError, OSError) as exc:
             res['errors'].append(str(exc))
         if can_remove:

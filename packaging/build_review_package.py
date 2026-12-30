@@ -22,6 +22,8 @@ REQUIRED_NOTICES = (
     'LICENSES/MIT-Anansi-ComicInfo.txt',
     'LICENSES/LICENSE-tinycss2.txt',
     'LICENSES/LICENSE-webencodings.txt',
+    'LICENSES/MIT-truststore.txt',
+    'LICENSES/MPL-2.0-certifi.txt',
 )
 EXCLUDED_FILES = {
     'credentials.enc', 'credentials.json', 'settings.json', 'genres.json',

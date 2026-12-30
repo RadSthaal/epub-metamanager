@@ -1,0 +1,415 @@
+name: macOS Community Test Build (Unofficial)
+
+on:
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: "Target macOS architecture"
+        required: true
+        type: choice
+        options:
+          - macOS-arm64
+          - macOS-x64
+        default: macOS-arm64
+      run_visual_verify:
+        description: "Run frozen GUI & visual verification against the built archive"
+        required: false
+        type: boolean
+        default: true
+      expected_sha:
+        description: "Optional exact 40-hex commit SHA guard (fails if selected ref differs)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-community-test-${{ github.ref_name }}-${{ inputs.architecture || 'macOS-arm64' }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-candidate:
+    name: Unofficial Test Build (${{ inputs.architecture || 'macOS-arm64' }})
+    runs-on: ${{ inputs.architecture == 'macOS-x64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout selected branch (no merge or tag required)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Record metadata and verify runner architecture
+        id: meta
+        env:
+          PLATFORM_TAG: ${{ inputs.architecture || 'macOS-arm64' }}
+          COMMIT_SHA: ${{ github.sha }}
+          FULL_REF: ${{ github.ref }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ "$FULL_REF" == refs/tags/* ]]; then
+            echo "ERROR: Unofficial community test builds must run on a branch, not a release tag ($FULL_REF)."
+            exit 1
+          fi
+          if [ -n "$EXPECTED_SHA" ]; then
+            python -c "import re, sys; exp, act = sys.argv[1].strip().lower(), sys.argv[2].strip().lower(); assert re.fullmatch(r'[0-9a-f]{40}', exp), f'Invalid expected_sha: {exp!r}'; assert exp == act, f'Commit SHA mismatch: expected {exp}, got {act}'; print('Verified expected commit SHA:', act)" "$EXPECTED_SHA" "$COMMIT_SHA"
+          fi
+          if [ "$PLATFORM_TAG" = "macOS-x64" ]; then
+            EXP_ARCH="x86_64"
+          else
+            EXP_ARCH="arm64"
+          fi
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          APP_VER="$(python -c 'import app_info; print(app_info.APP_VERSION)')"
+          APP_NAME="$(python -c 'import app_info; print(app_info.APP_NAME)')"
+          python -c "import platform, sys; m = platform.machine(); print(f'Runner arch={m}, expected={sys.argv[1]}'); sys.exit(0 if m.lower() == sys.argv[1].lower() else 1)" "$EXP_ARCH"
+          {
+            echo "platform=$PLATFORM_TAG"
+            echo "expected_arch=$EXP_ARCH"
+            echo "short_sha=$SHORT_SHA"
+            echo "app_version=$APP_VER"
+            echo "app_name=$APP_NAME"
+            echo "run_url=$RUN_URL"
+          } >> "$GITHUB_OUTPUT"
+          echo "Preparing UNOFFICIAL test candidate: $APP_NAME $APP_VER ($PLATFORM_TAG) from $BRANCH_NAME @ $COMMIT_SHA"
+
+      - name: Install dependencies using official release constraints
+        run: python -m pip install --upgrade pip -r requirements-dev.txt -c requirements-constraints.txt
+
+      - name: Run automated test suite
+        run: python -m pytest -q tests
+
+      - name: Build standalone macOS bundle and generate CycloneDX SBOM
+        env:
+          PLATFORM_TAG: ${{ steps.meta.outputs.platform }}
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+        run: |
+          set -euo pipefail
+          python -m PyInstaller --noconfirm --clean packaging/epub_metadata_editor.spec
+          python packaging/generate_sbom.py \
+            --platform "$PLATFORM_TAG" \
+            --dist-dir "dist/${APP_NAME}.app" \
+            --output packaging/sbom.cdx.json
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          constraints = Path("requirements-constraints.txt").read_text("utf-8")
+          sbom = json.loads(Path("packaging/sbom.cdx.json").read_text("utf-8"))
+          comps = {str(c.get("name", "")).lower(): c for c in sbom.get("components", [])}
+          for pkg in ("truststore", "certifi", "pillow"):
+              m = re.search(rf"^{pkg}==([^\s;#]+)", constraints, re.I | re.M)
+              assert m, f"Missing constraint pin for {pkg}"
+              exp_ver = m.group(1)
+              rec = comps.get(pkg)
+              assert rec is not None, f"SBOM missing required component: {pkg}"
+              assert rec.get("scope") == "required", f"SBOM component {pkg} scope={rec.get('scope')!r}"
+              assert rec.get("version") == exp_ver, f"SBOM {pkg} version {rec.get('version')!r} != {exp_ver!r}"
+          print("SBOM mandatory runtime component checks PASSED")
+          PY
+          python packaging/package_release.py --platform "$PLATFORM_TAG"
+          cp packaging/sbom.cdx.json "release/sbom-${PLATFORM_TAG}.cdx.json"
+
+      - name: Verify generated archive SHA-256 checksum
+        id: verify_sha
+        env:
+          PLATFORM_TAG: ${{ steps.meta.outputs.platform }}
+        run: |
+          set -euo pipefail
+          cd release
+          shopt -s nullglob
+          zips=(*-"${PLATFORM_TAG}".zip)
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 archive for ${PLATFORM_TAG}, found ${#zips[@]}"
+            exit 1
+          fi
+          ZIP_NAME="${zips[0]}"
+          shasum -a 256 -c "${ZIP_NAME}.sha256"
+          ZIP_SHA="$(shasum -a 256 "$ZIP_NAME" | awk '{print $1}')"
+          echo "Verified SHA-256: $ZIP_SHA  $ZIP_NAME"
+          {
+            echo "zip_name=$ZIP_NAME"
+            echo "zip_sha=$ZIP_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run packaged GUI, diagnostics, and public HTTPS smoke tests
+        id: smoke
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+        run: |
+          set -euo pipefail
+          BIN="./dist/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
+          VER_OUT="$("$BIN" --version --version-out smoke_ver.txt)"
+          if [ -z "$VER_OUT" ] && [ -f smoke_ver.txt ]; then
+            VER_OUT="$(cat smoke_ver.txt)"
+          fi
+          test -n "$VER_OUT"
+          echo "VERSION: $VER_OUT"
+          python tools/package_fixture.py
+          mkdir -p smoke_cfg
+          SMOKE_OUT="$("$BIN" --config-dir smoke_cfg --gui-smoke-test --diagnostics-out smoke_diag.txt smoke_cover.epub)"
+          echo "GUI_SMOKE: $SMOKE_OUT"
+          APP_NAME="$APP_NAME" python - <<'PY'
+          import os, re
+          from pathlib import Path
+          constraints = Path("requirements-constraints.txt").read_text("utf-8")
+          diag = Path("smoke_diag.txt").read_text("utf-8")
+          assert "Packaged executable" in diag, "Expected Packaged executable mode"
+          dep_line = next((ln.strip() for ln in diag.splitlines() if "Pillow=" in ln or ln.startswith("Dependencies:")), "")
+          for label, cpkg in (("Pillow", "pillow"), ("truststore", "truststore"), ("certifi", "certifi")):
+              cm = re.search(rf"^{cpkg}==([^\s;#]+)", constraints, re.I | re.M)
+              assert cm, f"Missing constraint pin for {cpkg}"
+              exp_ver = cm.group(1)
+              dm = re.search(rf"\b{label}=([^\s,;]+)", dep_line)
+              assert dm is not None, f"Missing {label} version in diagnostics:\n{diag}"
+              assert f"{label}=not installed" not in dep_line, f"{label} is not installed in packaged build:\n{diag}"
+              assert dm.group(1) == exp_ver, f"{label} version mismatch: got {dm.group(1)!r}, expected {exp_ver!r}"
+          tls_line = next((ln.strip() for ln in diag.splitlines() if ln.startswith("TLS trust backend:")), "")
+          assert tls_line.lower().startswith("tls trust backend: truststore"), f"Expected native truststore backend, got: {tls_line!r}"
+          cacert_matches = list(Path(f"dist/{os.environ['APP_NAME']}.app").rglob("certifi/cacert.pem"))
+          assert cacert_matches and cacert_matches[0].stat().st_size > 1024, "Bundled certifi/cacert.pem missing or empty"
+          print("Diagnostics assertions PASSED")
+          PY
+          HTTPS_OUT="$("$BIN" --config-dir smoke_cfg --verify-https --verify-https-out https_verify.json)"
+          echo "HTTPS_VERIFY: $HTTPS_OUT"
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path("https_verify.json").read_text("utf-8"))
+          assert data.get("tls_ok") is True, f"TLS verification failed: {data}"
+          assert data.get("transport_verified") is True, f"Origin TLS transport not verified: {data}"
+          assert data.get("backend") == "truststore", f"Expected native truststore backend for HTTPS check, got: {data}"
+          assert data.get("endpoint_ok") is True, f"Expected positive application HTTPS response: {data}"
+          print("Public HTTPS verification assertions PASSED")
+          PY
+          {
+            echo "ver_out=$VER_OUT"
+            echo "smoke_out=$SMOKE_OUT"
+            echo "https_out=$HTTPS_OUT"
+          } >> "$GITHUB_OUTPUT"
+          rm -rf smoke_cfg smoke_cover.epub smoke_ver.txt
+
+      - name: Run frozen GUI & visual verification (optional)
+        id: vis
+        if: inputs.run_visual_verify == true
+        env:
+          PLATFORM_TAG: ${{ steps.meta.outputs.platform }}
+          EXPECTED_ZIP_NAME: ${{ steps.verify_sha.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p visual_verify_out
+          ZIP_PATH="release/${EXPECTED_ZIP_NAME}"
+          test -f "$ZIP_PATH"
+          python tools/gui_visual_verify.py \
+            --mode frozen \
+            --archive "$ZIP_PATH" \
+            --checksums release/SHA256SUMS.txt \
+            --run-https-check \
+            --output-dir visual_verify_out
+
+      - name: Stage unofficial test candidate bundle and summary
+        id: bundle
+        if: success()
+        env:
+          PLATFORM_TAG: ${{ steps.meta.outputs.platform }}
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          APP_VER: ${{ steps.meta.outputs.app_version }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ steps.meta.outputs.run_url }}
+          ZIP_NAME: ${{ steps.verify_sha.outputs.zip_name }}
+          ZIP_SHA: ${{ steps.verify_sha.outputs.zip_sha }}
+          VER_OUT: ${{ steps.smoke.outputs.ver_out }}
+          SMOKE_OUT: ${{ steps.smoke.outputs.smoke_out }}
+          HTTPS_OUT: ${{ steps.smoke.outputs.https_out }}
+          SHA_OUTCOME: ${{ steps.verify_sha.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          VIS_OUTCOME: ${{ steps.vis.outcome }}
+          RUN_VIS: ${{ inputs.run_visual_verify }}
+        run: |
+          set -euo pipefail
+          # Defense-in-depth publication gate: refuse staging unless every mandatory check succeeded.
+          test "$SHA_OUTCOME" = "success"
+          test "$SMOKE_OUTCOME" = "success"
+          if [ "$RUN_VIS" = "true" ]; then
+            test "$VIS_OUTCOME" = "success"
+          fi
+          shopt -s nullglob
+          zips=(release/*-"${PLATFORM_TAG}".zip)
+          if [ "${#zips[@]}" -ne 1 ] || [ "$(basename "${zips[0]}")" != "$ZIP_NAME" ]; then
+            echo "ERROR: Expected unique verified archive ${ZIP_NAME}, found ${zips[*]}"
+            exit 1
+          fi
+          rm -rf artifact_bundle
+          mkdir -p artifact_bundle
+          cp -f "release/${ZIP_NAME}" artifact_bundle/
+          cp -f "release/${ZIP_NAME}.sha256" artifact_bundle/
+          cp -f release/SHA256SUMS.txt artifact_bundle/
+          cp -f "release/sbom-${PLATFORM_TAG}.cdx.json" artifact_bundle/
+          if [ -d visual_verify_out ]; then
+            cp -R visual_verify_out artifact_bundle/visual_verify
+          fi
+          if [ -f smoke_diag.txt ]; then
+            python - <<'PY'
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, ".")
+          from tools.gui_visual_verify import sanitize_public_text
+          raw = Path("smoke_diag.txt").read_text("utf-8", errors="replace")
+          Path("artifact_bundle/diagnostics.txt").write_text(sanitize_public_text(raw) + "\n", "utf-8")
+          PY
+          fi
+          if [ -f https_verify.json ]; then
+            cp -f https_verify.json artifact_bundle/https_verify.json
+          fi
+          python - <<'PY'
+          import importlib.metadata as ilm, os, platform, tkinter as tk
+          from pathlib import Path
+
+          plat = os.environ["PLATFORM_TAG"]
+          app_name = os.environ["APP_NAME"]
+          app_ver = os.environ["APP_VER"]
+          branch = os.environ["BRANCH_NAME"]
+          sha = os.environ["COMMIT_SHA"]
+          run_url = os.environ["RUN_URL"]
+
+          zips = sorted(Path("artifact_bundle").glob(f"*-{plat}.zip"))
+          assert len(zips) == 1, f"Expected exactly 1 staged archive, found {zips}"
+          zip_name = zips[0].name
+          sha_val = Path(f"artifact_bundle/{zip_name}.sha256").read_text("utf-8").strip().split()[0]
+
+          deps = []
+          for pkg in ("truststore", "certifi", "pillow", "lxml", "cryptography", "pypdf", "tinycss2", "webencodings"):
+              try:
+                  deps.append(f"- `{pkg}` == `{ilm.version(pkg)}`")
+              except ilm.PackageNotFoundError:
+                  deps.append(f"- `{pkg}`: not installed")
+
+          lines = [
+              f"# UNOFFICIAL {app_name} {app_ver} Test Candidate ({plat})",
+              "",
+              f"> **IMPORTANT:** This is an **unofficial pre-release test candidate** built from branch `{branch}` for community testing only. It is **not** an official release, has **no** Git release tag, and is unsigned.",
+              "",
+              f"- **Source branch:** `{branch}`",
+              f"- **Exact source commit:** `{sha}`",
+              f"- **Application version:** `{app_ver}`",
+              f"- **Platform / runner:** `{plat}` (`{platform.platform()}`, arch `{platform.machine()}`)",
+              f"- **Python / Tcl/Tk:** `{platform.python_version()}` / `{tk.TclVersion} / {tk.TkVersion}`",
+              f"- **Workflow run:** {run_url}",
+              f"- **Archive:** `{zip_name}`",
+              f"- **Archive SHA-256:** `{sha_val}`",
+              "- **Retention:** 14 days",
+              "",
+              "## Installed Runtime Dependencies",
+              "",
+              *deps,
+              "",
+              "## Packaged Smoke Test Results",
+              "",
+              f"- **Version:** `{os.environ.get('VER_OUT') or 'not run'}`",
+              f"- **Offline GUI smoke test:** `{os.environ.get('SMOKE_OUT') or 'not run'}`",
+              f"- **Public HTTPS TLS check:** `{os.environ.get('HTTPS_OUT') or 'not run'}`",
+              "",
+              "## Security Advisory Disclosure (Pillow `CVE-2026-137940`)",
+              "",
+              f"This test build includes `Pillow 13.0.0`. Upstream advisory **CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9** affects integer division/modulo operations in `PIL.ImageMath`, which is **not used or reachable** by {app_name} or its runtime dependencies. An official patched Pillow release will be adopted when published on PyPI before the final release.",
+              "",
+              "## Download & Run Instructions (macOS Tester)",
+              "",
+              "1. Open the workflow run link above while signed in to a free GitHub account.",
+              f"2. Under **Artifacts**, download the `EPUB-MetaManager-unofficial-test-{plat}-{sha[:7]}` ZIP file.",
+              "3. Extract the downloaded artifact ZIP, then verify the inner release archive checksum in Terminal:",
+              "   ```sh",
+              f'   shasum -a 256 "{zip_name}"',
+              f"   # Expected: {sha_val}",
+              "   ```",
+              f"4. Extract `{zip_name}` and move `{app_name}.app` to Applications (or a test folder).",
+              f"5. Because this unofficial test build is **unsigned**, right-click `{app_name}.app` and choose **Open** on first launch (or allow it under **System Settings → Privacy & Security**).",
+              "6. Test:",
+              "   - Online metadata providers (e.g., Open Library connection test & search) and **Help → Diagnostics**.",
+              "   - Light, Dark, and System themes under both macOS Light and Dark appearance (focused and unfocused windows).",
+              "   - Genre chips, Cover Browser, Author Sort controls, and Actions/Genre toolbars.",
+              "   - Share your feedback (and sanitized Diagnostics text, if helpful) on Issues #11 and #12.",
+              "",
+          ]
+          Path("artifact_bundle/UNOFFICIAL_TEST_BUILD.md").write_text("\n".join(lines), "utf-8")
+          PY
+          cat artifact_bundle/UNOFFICIAL_TEST_BUILD.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unofficial test candidate artifact (14-day retention)
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: EPUB-MetaManager-unofficial-test-${{ steps.meta.outputs.platform }}-${{ steps.meta.outputs.short_sha }}
+          path: artifact_bundle/**
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Stage failure diagnostics only (no downloadable binary)
+        if: failure() || cancelled()
+        env:
+          PLATFORM_TAG: ${{ steps.meta.outputs.platform || inputs.architecture || 'macOS-arm64' }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          SHA_OUTCOME: ${{ steps.verify_sha.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          VIS_OUTCOME: ${{ steps.vis.outcome }}
+        run: |
+          set -euo pipefail
+          rm -rf failure_diagnostics
+          mkdir -p failure_diagnostics
+          python - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from tools.gui_visual_verify import sanitize_public_text
+          out = Path("failure_diagnostics")
+          for src_name, dst_name in (
+              ("smoke_diag.txt", "diagnostics.txt"),
+              ("https_verify.json", "https_verify.json"),
+              ("visual_verify_out/report.md", "visual_report.md"),
+              ("visual_verify_out/report.json", "visual_report.json"),
+              ("visual_verify_out/report.html", "visual_report.html"),
+              ("visual_verify_out/diagnostics.txt", "visual_diagnostics.txt"),
+              ("visual_verify_out/app.log", "visual_app.log"),
+          ):
+              sp = Path(src_name)
+              if sp.is_file():
+                  (out / dst_name).write_text(sanitize_public_text(sp.read_text("utf-8", errors="replace")) + "\n", "utf-8")
+          summary = [
+              "# Unofficial Test Build FAILED or Cancelled (Diagnostics Only)",
+              "",
+              "No downloadable application archive was staged or uploaded.",
+              "",
+              f"- **Branch:** `{os.environ.get('BRANCH_NAME', '')}`",
+              f"- **Commit:** `{os.environ.get('COMMIT_SHA', '')}`",
+              f"- **Platform:** `{os.environ.get('PLATFORM_TAG', '')}`",
+              f"- **Checksum step outcome:** `{os.environ.get('SHA_OUTCOME', 'skipped')}`",
+              f"- **Smoke test step outcome:** `{os.environ.get('SMOKE_OUTCOME', 'skipped')}`",
+              f"- **Visual verification outcome:** `{os.environ.get('VIS_OUTCOME', 'skipped')}`",
+              "",
+          ]
+          (out / "FAILURE_SUMMARY.md").write_text("\n".join(summary), "utf-8")
+          # Safety assertion: zero archives or app bundles may appear in failure diagnostics.
+          forbidden = [p for p in out.rglob("*") if p.suffix.lower() in (".zip", ".tar", ".gz", ".dmg", ".app", ".exe")]
+          assert not forbidden, f"Refusing to stage binary in failure diagnostics: {forbidden}"
+          PY
+          cat failure_diagnostics/FAILURE_SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure diagnostics only (no binaries, 14-day retention)
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: EPUB-MetaManager-unofficial-test-FAILED-diagnostics-${{ steps.meta.outputs.platform || inputs.architecture || 'macOS-arm64' }}-${{ steps.meta.outputs.short_sha || github.run_id }}
+          path: failure_diagnostics/**
+          retention-days: 14
+          if-no-files-found: warn

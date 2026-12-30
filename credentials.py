@@ -75,7 +75,7 @@ def password_guidance(password):
 def redact_secrets(text, secrets=None):
     """Redact API keys, Bearer tokens, and explicit secret values from text/URLs."""
     s = str(text or '')
-    s = re.sub(r'([?&]key=)[^&\s\'"]+', r'\1[REDACTED]', s, flags=re.I)
+    s = re.sub(r'((?:^|[?&\s,;(\'"])(?:api_?key|key|access_?token|token)\s*[=:]\s*)[^&\s\'"\],)]+', r'\1[REDACTED]', s, flags=re.I)
     s = re.sub(r'(Authorization["\']?\s*[:=]\s*["\']?(?:Bearer\s+)?)[^\s,\'"}\]]+', r'\1[REDACTED]', s, flags=re.I)
     s = re.sub(r'(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}', r'\1[REDACTED]', s, flags=re.I)
     for sec in secrets or ():

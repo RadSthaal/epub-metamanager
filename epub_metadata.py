@@ -1551,7 +1551,7 @@ def load_settings(path=None):
     except FileNotFoundError:
         return copy.deepcopy(DEFAULTS)
     except (OSError, ValueError) as e:
-        _LOG.warning('Could not load settings from %s: %s (using defaults)', path or config_path(), e)
+        _LOG.warning('Could not load settings (%s); using defaults', type(e).__name__)
         return _FallbackSettings(p)
     return validate_settings(loaded)
 
@@ -1559,7 +1559,7 @@ def load_settings(path=None):
 def save_settings(s, path=None):
     p = Path(path or config_path())
     if isinstance(s, _FallbackSettings) and s.unread_path == p.absolute():
-        _LOG.warning('Preserving unread settings at %s', p)
+        _LOG.warning('Preserving unread settings file')
         return False
     tmp = None
     try:
@@ -1574,7 +1574,7 @@ def save_settings(s, path=None):
         tmp = None
         return True
     except OSError as e:
-        _LOG.warning('Could not save settings to %s: %s', p, e)
+        _LOG.warning('Could not save settings (%s)', type(e).__name__)
         return False
     finally:
         if tmp is not None:

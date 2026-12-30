@@ -28,13 +28,19 @@ class _RedactingFilter(logging.Filter):
                 extras = list(_SECRETS_PROVIDER() or [])
             except Exception:
                 extras = []
-        if isinstance(record.msg, str):
-            record.msg = redact_secrets(record.msg, extras)
-        if record.args:
-            if isinstance(record.args, tuple):
-                record.args = tuple(redact_secrets(a, extras) if isinstance(a, str) else a for a in record.args)
-            elif isinstance(record.args, dict):
-                record.args = {k: (redact_secrets(v, extras) if isinstance(v, str) else v) for k, v in record.args.items()}
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            formatted = str(record.msg)
+        cleaned = redact_secrets(formatted, extras)
+        # Defense-in-depth scrubbing of personal user directories and URL query strings.
+        import re
+        cleaned = re.sub(r'[A-Za-z]:\\Users\\[^\\\s\'"]+', r'<HOME>', cleaned)
+        cleaned = re.sub(r'/Users/[^/\s\'"]+', r'<HOME>', cleaned)
+        cleaned = re.sub(r'/home/[^/\s\'"]+', r'<HOME>', cleaned)
+        cleaned = re.sub(r'(https?://[^\s?\'"<>]+)\?[^\s\'"<>]+', r'\1?[REDACTED]', cleaned, flags=re.I)
+        record.msg = cleaned
+        record.args = ()
         return True
 
 

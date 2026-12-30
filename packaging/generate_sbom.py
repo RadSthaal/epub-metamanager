@@ -33,6 +33,8 @@ RUNTIME_PACKAGES = {
     "pypdf": ("BSD-3-Clause", "direct-runtime"),
     "tinycss2": ("BSD-3-Clause", "direct-runtime"),
     "webencodings": ("BSD-3-Clause", "direct-runtime"),
+    "truststore": ("MIT", "direct-runtime"),
+    "certifi": ("MPL-2.0", "direct-runtime"),
     "cffi": ("MIT", "transitive-runtime"),
     "pycparser": ("BSD-3-Clause", "transitive-runtime"),
 }

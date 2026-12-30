@@ -1,15 +1,15 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:eae434c4-99f0-53ce-825b-fe6a43594764",
+  "serialNumber": "urn:uuid:328aa0d7-cabe-5186-a568-3a380679404a",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-25T14:33:28Z",
+    "timestamp": "2026-12-29T20:24:29Z",
     "component": {
       "type": "application",
-      "bom-ref": "app:EPUB-MetaManager@1.0.0-rc.1",
+      "bom-ref": "app:EPUB-MetaManager@1.0.0-rc.2",
       "name": "EPUB MetaManager",
-      "version": "1.0.0-rc.1",
+      "version": "1.0.0-rc.2",
       "description": "Lightweight, offline-first cross-platform desktop editor for EPUB, PDF, FB2, CBZ, CBT, CB7, and CBR metadata.",
       "licenses": [
         {
@@ -35,7 +35,7 @@
       "type": "library",
       "bom-ref": "embedded:archive_service",
       "name": "archive_service",
-      "version": "1.0.0-rc.1",
+      "version": "1.0.0-rc.2",
       "description": "Shared bounded archive reading, security policies & lossless comic conversion",
       "scope": "required",
       "licenses": [
@@ -292,6 +292,48 @@
         {
           "license": {
             "id": "BSD-3-Clause"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "direct-runtime"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/truststore@0.10.5",
+      "name": "truststore",
+      "version": "0.10.5",
+      "purl": "pkg:pypi/truststore@0.10.5",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "epub-metamanager:role",
+          "value": "direct-runtime"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:pypi/certifi@2026.11.20",
+      "name": "certifi",
+      "version": "2026.11.20",
+      "purl": "pkg:pypi/certifi@2026.11.20",
+      "scope": "required",
+      "licenses": [
+        {
+          "license": {
+            "id": "MPL-2.0"
           }
         }
       ],
