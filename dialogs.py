@@ -2718,13 +2718,30 @@ def build_diagnostic_report(app):
         os_line += f'  |  Libc: {osi["glibc"]}'
     if osi.get('wsl'):
         os_line += '  |  WSL: yes'
+    try:
+        tcl_patch = str(app.tk.call('info', 'patchlevel'))
+    except Exception:
+        tcl_patch = str(tk.TclVersion)
+    try:
+        tk_patch = str(app.tk.call('set', 'tk_patchLevel'))
+    except Exception:
+        tk_patch = str(tk.TkVersion)
+    try:
+        active_ttk = str(ttk.Style(app).theme_use())
+    except Exception:
+        active_ttk = 'unknown'
+    try:
+        import gui as _gui_mod
+        ttk_parent = _gui_mod._THEME_PARENTS.get(active_ttk, 'unknown')
+    except Exception:
+        ttk_parent = 'unknown'
     lines = [
         f'{APP_NAME} {APP_VERSION}',
         f'Execution mode: {"Packaged executable" if getattr(sys, "frozen", False) else "Source"}  |  Config mode: {mode}',
         os_line,
-        f'Python: {osi["python"]}  |  Tcl/Tk: {tk.TclVersion} / {tk.TkVersion}',
+        f'Python: {osi["python"]}  |  Tcl/Tk: {tcl_patch} / {tk_patch}',
         f'Display: {app.winfo_screenwidth()}x{app.winfo_screenheight()}  |  Tk scaling: {scaling}',
-        f'Theme: {app._resolved_theme()} (pref={app.settings.get("theme", "system")})',
+        f'Theme: {app._resolved_theme()} (pref={app.settings.get("theme", "system")}, ttk={active_ttk}, parent={ttk_parent})',
         'Dependencies: '
         f'lxml={_dep_version("lxml")}, Pillow={_dep_version("Pillow")}, '
         f'cryptography={_dep_version("cryptography")}, pypdf={_dep_version("pypdf")}, '

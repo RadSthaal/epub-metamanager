@@ -838,3 +838,60 @@ def test_g1_wrap_toolbar_no_shared_column_overflow_across_orders():
             c = b.cell['column']
             cols[c] = max(cols.get(c, 0), b.w + 2 * b.cell['padx'])
         assert sum(cols.values()) <= avail_w, f'Overflow for {widths} in {avail_w}: {cols}'
+
+
+def test_app_bootstraps_ttk_theme_exposes_menus_and_reports_diagnostics(tmp_path, monkeypatch):
+    import tkinter as tk
+    from tkinter import ttk
+    import logging
+    import epub_metadata as em
+
+    cfg = tmp_path / 'cfg'
+    em.configure_paths(config_dir_override=cfg)
+    settings = em.load_settings()
+    settings.update({'setup_wizard_seen': True, 'theme': 'dark'})
+    em.save_settings(settings)
+
+    app = gui.App(skip_wizard=True)
+    try:
+        style = ttk.Style(app)
+        assert style.theme_use() == 'epub-dark'
+        assert style.theme_use() != 'aqua'
+
+        # Verify all 7 top-level menus are exposed via _top_menu_specs
+        labels = [lbl for lbl, _k, _m in app._top_menu_specs]
+        assert labels == ['File', 'Edit', 'Metadata', 'Document', 'Batch', 'View', 'Help']
+
+        # Diagnostics includes active ttk theme, parent, and Tcl/Tk patchlevel
+        diag = dialogs.build_diagnostic_report(app)
+        assert 'Theme: dark (pref=dark, ttk=epub-dark, parent=clam)' in diag
+        assert 'Tcl/Tk:' in diag
+
+        # force_reapply succeeds and switches cleanly
+        app.apply_theme(force_reapply=True)
+        assert style.theme_use() == 'epub-dark'
+
+        # TclError during theme_use is logged rather than silently swallowed
+        warnings = []
+        monkeypatch.setattr(gui._LOG, 'warning', lambda msg, *args: warnings.append(msg % args if args else msg))
+        orig_use = style.theme_use
+
+        def _flaky_use(name=None):
+            if name == 'epub-dark':
+                raise tk.TclError('simulated switch failure')
+            return orig_use() if name is None else orig_use(name)
+
+        monkeypatch.setattr(style, 'theme_use', _flaky_use)
+        active = app._activate_ttk_theme(style, 'epub-dark', force_reapply=False)
+        assert active == 'clam'
+        assert any('falling back to clam' in w for w in warnings)
+    finally:
+        app.closing.set()
+        app.destroy()
+
+
+def test_macos_uses_native_menu_bar_without_duplicate_frame():
+    import inspect
+    src = inspect.getsource(gui.App.build_menus)
+    assert "use_themed_bar = (sys.platform == 'win32')" in src
+    assert 'self._top_menu_specs = list(top_menus)' in src

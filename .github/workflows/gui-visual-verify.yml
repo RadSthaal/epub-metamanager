@@ -42,6 +42,14 @@ on:
         required: false
         type: boolean
         default: true
+      capture_scope:
+        description: "Screenshot capture scope on isolated GitHub-hosted runners"
+        required: false
+        type: choice
+        options:
+          - window-and-fullscreen
+          - window-only
+        default: window-and-fullscreen
 
 permissions:
   contents: read
@@ -78,6 +86,7 @@ jobs:
       expected_head_sha: ${{ steps.cfg.outputs.expected_head_sha }}
       platforms: ${{ steps.cfg.outputs.platforms }}
       run_https_check: ${{ steps.cfg.outputs.run_https_check }}
+      capture_scope: ${{ steps.cfg.outputs.capture_scope }}
       staged_artifact: ${{ steps.cfg.outputs.staged_artifact }}
 
     steps:
@@ -101,6 +110,7 @@ jobs:
           IN_EXPECTED_SHA: ${{ inputs.expected_head_sha }}
           IN_PLATFORMS: ${{ inputs.platforms }}
           IN_HTTPS: ${{ inputs.run_https_check }}
+          IN_CAPTURE_SCOPE: ${{ inputs.capture_scope }}
           WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WR_RUN_ID: ${{ github.event.workflow_run.id }}
           WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -118,6 +128,7 @@ jobs:
               expected_sha = (os.environ.get("IN_EXPECTED_SHA") or "").strip().lower()
               platforms = (os.environ.get("IN_PLATFORMS") or "all").strip()
               run_https = "true" if os.environ.get("IN_HTTPS", "true").lower() == "true" else "false"
+              capture_scope = (os.environ.get("IN_CAPTURE_SCOPE") or "window-and-fullscreen").strip()
           else:
               mode = "release-artifacts"
               tag = (os.environ.get("WR_BRANCH") or "").strip()
@@ -125,11 +136,14 @@ jobs:
               expected_sha = (os.environ.get("WR_HEAD_SHA") or "").strip().lower()
               platforms = "all"
               run_https = "true"
+              capture_scope = "window-and-fullscreen"
 
           if mode not in ("source", "release-artifacts"):
               sys.exit(f"Invalid mode: {mode!r}")
           if platforms not in ("all", "macos-only"):
               sys.exit(f"Invalid platforms: {platforms!r}")
+          if capture_scope not in ("window-only", "window-and-fullscreen"):
+              sys.exit(f"Invalid capture_scope: {capture_scope!r}")
           if build_run_id and not build_run_id.isdigit():
               sys.exit(f"Invalid build_run_id: {build_run_id!r}")
           if expected_sha and not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
@@ -148,8 +162,9 @@ jobs:
               out.write(f"expected_head_sha={expected_sha}\n")
               out.write(f"platforms={platforms}\n")
               out.write(f"run_https_check={run_https}\n")
+              out.write(f"capture_scope={capture_scope}\n")
               out.write(f"staged_artifact={staged}\n")
-          print(f"Configured mode={mode} verify_mode={verify_mode} tag={tag} build_run_id={build_run_id} expected_sha={expected_sha} platforms={platforms} https={run_https}")
+          print(f"Configured mode={mode} verify_mode={verify_mode} tag={tag} build_run_id={build_run_id} expected_sha={expected_sha} platforms={platforms} https={run_https} capture_scope={capture_scope}")
           PY
 
       - name: Download and verify official release artifacts provenance (no rebuild, read-only)
@@ -324,11 +339,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install Linux GUI/Xvfb and window-specific screenshot dependencies
+      - name: Install Linux GUI/Xvfb and screenshot dependencies
         if: steps.guard.outputs.skip == 'false' && runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk xvfb imagemagick xdotool
+          sudo apt-get install -y python3-tk xvfb openbox imagemagick xdotool
 
       - name: Install Python dependencies
         if: steps.guard.outputs.skip == 'false'
@@ -349,12 +364,18 @@ jobs:
           PLATFORM_TAG: ${{ matrix.platform }}
           ARCHIVE_EXT: ${{ matrix.ext }}
           RUN_HTTPS: ${{ needs.prepare.outputs.run_https_check }}
+          CAPTURE_SCOPE: ${{ needs.prepare.outputs.capture_scope }}
         run: |
           set -euo pipefail
           OUT_DIR="visual_report_${PLATFORM_TAG}"
-          ARGS=(--mode "$VERIFY_MODE" --output-dir "$OUT_DIR")
+          ARGS=(--mode "$VERIFY_MODE" --output-dir "$OUT_DIR" --capture-scope "$CAPTURE_SCOPE")
           if [ "$RUN_HTTPS" = "true" ]; then
             ARGS+=(--run-https-check)
+          fi
+          if [ "$CAPTURE_SCOPE" = "window-and-fullscreen" ]; then
+            export EPUB_MM_ALLOW_FULLSCREEN_CAPTURE=1
+          else
+            unset EPUB_MM_ALLOW_FULLSCREEN_CAPTURE || true
           fi
           if [ "$VERIFY_MODE" = "frozen" ]; then
             ARCH=(staged_release/*-"${PLATFORM_TAG}.${ARCHIVE_EXT}")
@@ -365,7 +386,14 @@ jobs:
             ARGS+=(--archive "${ARCH[0]}" --checksums staged_release/SHA256SUMS.txt --provenance-json staged_release/provenance.json)
           fi
           if [ "${RUNNER_OS}" = "Linux" ]; then
-            xvfb-run -a -s "-screen 0 1440x900x24" python tools/gui_visual_verify.py "${ARGS[@]}"
+            xvfb-run -a -s "-screen 0 1440x900x24" bash -c '
+              set -euo pipefail
+              openbox --sm-disable >/tmp/openbox.log 2>&1 &
+              WM_PID=$!
+              trap "kill $WM_PID 2>/dev/null || true" EXIT
+              sleep 0.5
+              python tools/gui_visual_verify.py "$@"
+            ' _ "${ARGS[@]}"
           else
             python tools/gui_visual_verify.py "${ARGS[@]}"
           fi
