@@ -1646,7 +1646,8 @@ def render_reports(results: dict, out_dir: Path) -> None:
             continue
         lines.extend([f'## {title}', '', '| Check | Status | Detail |', '|---|---|---|'])
         for it in items:
-            lines.append(f'| `{it["name"]}` | **{it["status"]}** | {str(it.get("detail", "")).replace("|", "\\|")} |')
+            detail_cell = str(it.get('detail', '')).replace('|', '\\|')
+            lines.append(f'| `{it["name"]}` | **{it["status"]}** | {detail_cell} |')
         lines.append('')
 
     lines.extend([

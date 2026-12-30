@@ -141,6 +141,7 @@ def _start_tls_server(cert_file: Path, key_file: Path, status_code: int = 200):
     handler = type('_H', (_QuietHandler,), {'status_code': status_code})
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
     sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.minimum_version = ssl.TLSVersion.TLSv1_2
     sctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
     server.socket = sctx.wrap_socket(server.socket, server_side=True)
     port = server.server_address[1]
@@ -710,6 +711,7 @@ def test_q1_verify_https_rejects_plaintext_downgrade_and_proxy_407(tmp_path):
     ca_pem, leaf_pem, leaf_key = _generate_ca_and_leaf(tmp_path)
     redir_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _RedirectHandler)
     rctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    rctx.minimum_version = ssl.TLSVersion.TLSv1_2
     rctx.load_cert_chain(certfile=str(leaf_pem), keyfile=str(leaf_key))
     redir_srv.socket = rctx.wrap_socket(redir_srv.socket, server_side=True)
     redir_thr = threading.Thread(target=redir_srv.serve_forever, daemon=True)
