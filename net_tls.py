@@ -24,6 +24,10 @@ class TLSConfigError(OSError):
     """Raised when an explicit user TLS configuration (SSL_CERT_FILE/SSL_CERT_DIR) or fallback store is invalid."""
 
 
+class HTTPSDowngradeError(OSError):
+    """Raised when plaintext HTTP or a non-HTTPS redirect is attempted during HTTPS verification."""
+
+
 def _enforce_strict_context(ctx: ssl.SSLContext) -> ssl.SSLContext:
     """Guarantee certificate chain and hostname verification remain enabled."""
     ctx.check_hostname = True
@@ -211,7 +215,7 @@ def _walk_exception_chain(exc: BaseException | None):
 def is_tls_error(exc: BaseException | None) -> bool:
     """Return True if exc (or any wrapped reason/cause) is a TLS/certificate configuration or verification error."""
     for item in _walk_exception_chain(exc):
-        if isinstance(item, (TLSConfigError, ssl.SSLError)):
+        if isinstance(item, (TLSConfigError, HTTPSDowngradeError, ssl.SSLError)):
             return True
     return False
 
@@ -221,6 +225,8 @@ def describe_tls_error(exc: BaseException | None, secrets=None) -> str:
     del secrets  # Static allowlisted strings only; never interpolate dynamic exception text.
     found_ssl = None
     for item in _walk_exception_chain(exc):
+        if isinstance(item, HTTPSDowngradeError):
+            return 'refused non-HTTPS redirect or plaintext HTTP transport'
         if isinstance(item, TLSConfigError):
             return 'invalid TLS CA configuration (check SSL_CERT_FILE / SSL_CERT_DIR)'
         if isinstance(item, ssl.SSLCertVerificationError):
@@ -263,7 +269,7 @@ class _NoPlainHttpHandler(urllib.request.HTTPHandler):
     """Block any plaintext HTTP request during HTTPS verification."""
 
     def http_open(self, req):
-        raise TLSConfigError('Plaintext HTTP transport is prohibited during HTTPS verification')
+        raise HTTPSDowngradeError('Plaintext HTTP transport is prohibited during HTTPS verification')
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -273,7 +279,7 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         ok, reason = _validate_https_url(resolved)
         if not ok:
-            raise TLSConfigError(f'Refused HTTPS-to-non-HTTPS redirect downgrade ({reason})')
+            raise HTTPSDowngradeError(f'Refused HTTPS-to-non-HTTPS redirect downgrade ({reason})')
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 

@@ -28,8 +28,6 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from credentials import redact_secrets
-
 STATUS_PASS = 'PASSED'
 STATUS_FAIL = 'FAILED'
 STATUS_UNAVAILABLE = 'UNAVAILABLE'
@@ -65,7 +63,17 @@ def sanitize_public_text(text: str, *, extra_paths=()) -> str:
     out = re.sub(r'[A-Za-z]:\\Users\\[^\\\s\'"]+', r'<HOME>', out)
     out = re.sub(r'/Users/[^/\s\'"]+', r'<HOME>', out)
     out = re.sub(r'/home/[^/\s\'"]+', r'<HOME>', out)
-    return redact_secrets(out)
+    try:
+        from credentials import redact_secrets
+        return redact_secrets(out)
+    except Exception:
+        # Stdlib-only fallback so minimal CI jobs without third-party cryptography still redact secrets.
+        out = re.sub(r'(?i)(authorization\s*:\s*bearer\s+)\S+', r'\1[REDACTED]', out)
+        out = re.sub(r'(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}', r'\1[REDACTED]', out)
+        out = re.sub(r'\bAIza[0-9A-Za-z_-]{16,}\b', '[REDACTED]', out)
+        out = re.sub(r'(?i)([?&](?:key|api_key|token|access_token)=)[^&\s\'"]+', r'\1[REDACTED]', out)
+        out = re.sub(r'(?i)\b((?:api_?key|token|secret|password)\s*[=:]\s*)[^\s,&\'"]+', r'\1[REDACTED]', out)
+        return out
 
 
 def parse_sha256sums(path: Path) -> dict[str, str]:

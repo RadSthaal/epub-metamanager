@@ -672,25 +672,66 @@ def test_q1_verify_https_rejects_plaintext_downgrade_and_proxy_407(tmp_path):
     assert r407['transport_verified'] is False
     assert r407['http_status'] == 407
 
-    # 4. HTTPS -> HTTP redirect downgrade must be rejected
+    # 4. HTTPS -> HTTP redirect downgrade must be rejected with accurate non-CA error wording
     redir = net_tls._HttpsOnlyRedirectHandler()
     req = urllib.request.Request('https://example.invalid/start')
-    with pytest.raises(net_tls.TLSConfigError, match='downgrade'):
+    with pytest.raises(net_tls.HTTPSDowngradeError, match='downgrade'):
         redir.redirect_request(req, None, 302, 'Found', {}, 'http://example.invalid/insecure')
-    with pytest.raises(net_tls.TLSConfigError, match='downgrade'):
+    with pytest.raises(net_tls.HTTPSDowngradeError, match='downgrade'):
         redir.redirect_request(req, None, 301, 'Moved', {}, 'file:///etc/passwd')
 
-    # 5. Verified origin TLS 200 vs 429 separation
+    # Loopback HTTPS 302 -> plaintext HTTP downgrade must fail closed with zero plaintext hits
+    # and without misleadingly blaming CA configuration.
+    plain_hits = []
+
+    class _PlainTarget(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            plain_hits.append(1)
+            self.send_response(200)
+            self.end_headers()
+
+    plain_srv = http.server.HTTPServer(('127.0.0.1', 0), _PlainTarget)
+    plain_thr = threading.Thread(target=plain_srv.serve_forever, args=(0.01,), daemon=True)
+    plain_thr.start()
+    plain_url = f'http://127.0.0.1:{plain_srv.server_port}/'
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header('Location', plain_url)
+            self.end_headers()
+
     ca_pem, leaf_pem, leaf_key = _generate_ca_and_leaf(tmp_path)
+    redir_srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _RedirectHandler)
+    rctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    rctx.load_cert_chain(certfile=str(leaf_pem), keyfile=str(leaf_key))
+    redir_srv.socket = rctx.wrap_socket(redir_srv.socket, server_side=True)
+    redir_thr = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+    redir_thr.start()
+
+    # 5. Verified origin TLS 200 vs 429 separation
     srv_ok, port_ok = _start_tls_server(leaf_pem, leaf_key, status_code=200)
     srv_429, port_429 = _start_tls_server(leaf_pem, leaf_key, status_code=429)
     try:
         with patch.dict(os.environ, {'SSL_CERT_FILE': str(ca_pem)}, clear=False):
+            r_dg = net_tls.verify_public_https_endpoint(f'https://127.0.0.1:{redir_srv.server_address[1]}/redir')
+            assert r_dg['tls_ok'] is False and r_dg['endpoint_ok'] is False and r_dg['transport_verified'] is False
+            assert not plain_hits
+            assert 'ca configuration' not in r_dg['detail'].lower()
+            assert 'non-https' in r_dg['detail'].lower() and 'redirect' in r_dg['detail'].lower()
             r200 = net_tls.verify_public_https_endpoint(f'https://127.0.0.1:{port_ok}/ok')
             assert r200['tls_ok'] is True and r200['endpoint_ok'] is True and r200['transport_verified'] is True
             r429 = net_tls.verify_public_https_endpoint(f'https://127.0.0.1:{port_429}/rl')
             assert r429['tls_ok'] is True and r429['endpoint_ok'] is False and r429['transport_verified'] is True
     finally:
+        redir_srv.shutdown(); redir_srv.server_close()
+        plain_srv.shutdown(); plain_srv.server_close()
         srv_ok.shutdown(); srv_ok.server_close()
         srv_429.shutdown(); srv_429.server_close()
 

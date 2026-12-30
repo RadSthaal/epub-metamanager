@@ -489,3 +489,34 @@ def test_w4_source_cover_browser_uses_deterministic_discover_fn():
     assert 'discover_fn=' in body
     assert '_deny_external_network' in body
     assert 'discover_covers' in body
+
+
+def test_w1_gui_visual_verify_imports_and_runs_with_stdlib_only(tmp_path):
+    """Ensure minimal CI prepare jobs without third-party site-packages can import and run provenance helpers."""
+    import subprocess
+    import sys
+
+    script = (
+        'import hashlib, pathlib, sys\n'
+        f'sys.path.insert(0, {str(ROOT)!r})\n'
+        'from tools import gui_visual_verify as g\n'
+        'sha = "a" * 40\n'
+        'prov = g.verify_workflow_run_provenance(\n'
+        '    {"id": 1, "repository": {"full_name": "o/r"}, "head_repository": {"full_name": "o/r"},\n'
+        '     "path": ".github/workflows/release.yml", "status": "completed", "conclusion": "success",\n'
+        '     "event": "push", "head_branch": "v1.0.0-rc.2", "head_sha": sha},\n'
+        '    expected_repo="o/r", expected_tag="v1.0.0-rc.2", expected_head_sha=sha)\n'
+        'assert prov["head_sha"] == sha\n'
+        f'raw = pathlib.Path({str(tmp_path / "raw")!r}); d = raw / "release-macOS-arm64"; d.mkdir(parents=True)\n'
+        'z = d / "app-macOS-arm64.zip"; z.write_bytes(b"ok")\n'
+        'h = hashlib.sha256(b"ok").hexdigest()\n'
+        '(d / "app-macOS-arm64.zip.sha256").write_text(f"{h}  app-macOS-arm64.zip\\n", "utf-8")\n'
+        f'st = g.verify_staged_release_artifacts(raw, pathlib.Path({str(tmp_path / "staged")!r}), expected_platforms=("macOS-arm64",), provenance_meta=prov)\n'
+        'assert st["checksum_source"] == "producer-verified"\n'
+        'cleaned = g.sanitize_public_text("Authorization: Bearer SynthToken1234567890 https://example.invalid/?key=SynthKeyValue")\n'
+        'assert "SynthToken1234567890" not in cleaned and "SynthKeyValue" not in cleaned\n'
+        'print("STDLIB_ONLY_OK")\n'
+    )
+    proc = subprocess.run([sys.executable, '-I', '-S', '-c', script], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f'STDLIB probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
+    assert 'STDLIB_ONLY_OK' in proc.stdout

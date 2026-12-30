@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.0-rc.2 — macOS TLS, Theme & Layout Fixes (2026-12-30)
+
+*Targeted bugfix and compatibility prerelease addressing GitHub Issues #11 and #12.*
+
+### Fixed
+- **Shared HTTPS TLS trust & diagnostics (Issue #11 — `net_tls.py`, `providers.py`, `dialogs.py`, `cache.py`, `app_logging.py`):** Configured native operating-system certificate trust via `truststore` (`0.10.5`) with controlled `certifi` (`2026.11.20`) fallback only on backend `ImportError` and strict `SSL_CERT_FILE`/`SSL_CERT_DIR` validation (never disabling certificate/hostname verification or retrying rejected certificates under another trust policy). Routed metadata providers, cover downloads, and manual update checks through the shared opener, classified TLS failures distinctly from connectivity errors (`STATUS_TLS`), fixed packaged `Pillow` version reporting without `dist-info`, guarded macOS `/usr/bin/java` launcher stubs even when explicitly configured or aliased, and ensured structured credential-redacted logging propagates cleanly to `app.log`.
+- **macOS Light theme, genre chips, Cover Browser & responsive layout (Issue #12 — `gui.py`, `dialogs.py`):** Derived macOS `epub-light` from `clam` instead of `aqua`, replaced platform-conflicting genre chip controls with accessible styled `ttk.Button` controls meeting WCAG AA contrast across Light/Dark themes (with keyboard activation and focus restoration), migrated Cover Browser thumbnails to themed `ttk.Button` widgets, switched compact editor rows to measured `FlowBar` placement, and fixed `WrapToolbar` shared-grid wrapping across arbitrary button width orders.
+- **Explicit HTTPS verification CLI (`main.py`, `net_tls.py`):** Hardened `--verify-https` to refuse plaintext HTTP URLs and HTTPS-to-non-HTTPS redirect downgrades before network I/O (with dedicated non-CA downgrade diagnostics), require verified origin TLS handshakes (rejecting proxy HTTP `407`), separate `tls_ok` from `endpoint_ok`, and added `--version-out` / `--verify-https-out` file outputs for console-less Windows executables.
+
+### Added
+- **Cross-platform GUI & visual verification tooling (`tools/gui_visual_verify.py`, `.github/workflows/gui-visual-verify.yml`, `.github/workflows/macos-community-test-build.yml`):** Added automated read-only verification workflows with window-specific screenshot capture, blank/tiny image rejection, deterministic offline Cover Browser fixtures, safe preflight archive extraction (rejecting traversal, hardlinks, cycles, and escaping relative symlinks), strict producer provenance/checksum validation, stdlib-only `prepare`-job imports, and gated community test build artifact staging.
+
+### Known Limitations & Security Disclosure
+- **Pillow advisory (`CVE-2026-137940` / `GHSA-rr9w-vmjp-9cg9`):** As of 2026-12-30, `Pillow 13.0.0` remains the latest release on PyPI (fix targeted for `13.1.0`). The affected `PIL.ImageMath` integer division/modulo paths remain unused in EPUB MetaManager and its runtime dependencies; see [SECURITY.md](SECURITY.md).
+- **Native interactive macOS verification:** Automated macOS ARM64/Intel CI, packaged smoke checks, and runner screenshots do not replace interactive testing on physical macOS hardware (Aqua/Retina appearance switching, trackpad/keyboard workflows, VoiceOver). Issues #11 and #12 remain open pending reporter confirmation.
+
 ## 1.0.0-rc.1 — Integrated Document Workspace (2026-12-26)
 
 *Published public release candidate (`v1.0.0-rc.1`, commit `894da4ee07a5e2929d25bb25d0799205dcdb62fc`, official build run `51807926492`) summarizing all user-facing improvements since `v1.0.0-beta.5`.*
