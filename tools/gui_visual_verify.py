@@ -22,6 +22,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,6 +32,13 @@ if str(ROOT) not in sys.path:
 STATUS_PASS = 'PASSED'
 STATUS_FAIL = 'FAILED'
 STATUS_UNAVAILABLE = 'UNAVAILABLE'
+
+CAPTURE_SCOPE_WINDOW_ONLY = 'window-only'
+CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN = 'window-and-fullscreen'
+ALLOW_FULLSCREEN_ENV = 'EPUB_MM_ALLOW_FULLSCREEN_CAPTURE'
+VISUAL_REVIEW_REQUIRED = 'HUMAN_REVIEW_REQUIRED'
+VISUAL_REVIEW_NOT_CAPTURED = 'NOT_CAPTURED'
+REPRESENTATIVE_MENUS = ('File', 'Metadata', 'Document', 'Batch', 'Help')
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +846,274 @@ def capture_specific_window(
     return ok, detail
 
 
+def is_fullscreen_capture_authorized(
+    capture_scope: str,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Authorize full-screen capture ONLY with explicit CLI scope, workflow opt-in, and GitHub-hosted runner.
+
+    Disabled by default on local machines and self-hosted runners.
+    """
+    e = os.environ if env is None else env
+    if capture_scope != CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN:
+        return False, f'capture_scope={capture_scope!r} (window-only mode; full-screen disabled)'
+    runner_env = str(e.get('RUNNER_ENVIRONMENT', '')).strip().lower()
+    if runner_env == 'self-hosted':
+        return False, 'full-screen capture refused on self-hosted runner'
+    if str(e.get('GITHUB_ACTIONS', '')).strip().lower() != 'true':
+        return False, 'full-screen capture refused outside GitHub Actions'
+    if runner_env != 'github-hosted':
+        return False, f'full-screen capture requires RUNNER_ENVIRONMENT=github-hosted (got {runner_env or "unset"})'
+    if str(e.get(ALLOW_FULLSCREEN_ENV, '')).strip() != '1':
+        return False, f'full-screen capture requires explicit workflow opt-in ({ALLOW_FULLSCREEN_ENV}=1)'
+    return True, 'authorized (explicit workflow opt-in on isolated github-hosted runner)'
+
+
+def _fullscreen_method_for_platform(platform_name: str | None = None) -> str:
+    plat = platform_name or sys.platform
+    if plat == 'darwin':
+        return 'full-screen-macos'
+    if plat == 'win32':
+        return 'full-screen-win32'
+    return 'full-display-xvfb'
+
+
+def _window_method_for_platform(platform_name: str | None = None) -> str:
+    plat = platform_name or sys.platform
+    if plat == 'darwin':
+        return 'window-macos-cgwindow'
+    if plat == 'win32':
+        return 'window-win32-printwindow'
+    return 'window-x11-import'
+
+
+def capture_fullscreen(
+    out_path: Path,
+    *,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str, str]:
+    """Capture the full isolated runner display ONLY when explicitly authorized by workflow + CLI."""
+    method = _fullscreen_method_for_platform()
+    allowed, reason = is_fullscreen_capture_authorized(capture_scope, env=env)
+    if not allowed:
+        return False, reason, 'refused'
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+
+    if sys.platform == 'darwin':
+        try:
+            proc = subprocess.run(['screencapture', '-x', str(out)], capture_output=True, text=True, timeout=15)
+            if proc.returncode != 0:
+                if out.exists():
+                    out.unlink()
+                return False, f'screencapture failed ({(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()})', method
+        except Exception as exc:
+            if out.exists():
+                out.unlink()
+            return False, f'screencapture error ({type(exc).__name__}: {exc})', method
+        ok, detail = validate_captured_image(out)
+        if not ok and out.exists():
+            out.unlink()
+        return ok, detail, method
+
+    if sys.platform == 'win32':
+        try:
+            from PIL import ImageGrab
+            img = ImageGrab.grab(all_screens=False)
+            img.save(out, format='PNG')
+        except Exception as exc:
+            if out.exists():
+                out.unlink()
+            return False, f'ImageGrab failed ({type(exc).__name__}: {exc})', method
+        ok, detail = validate_captured_image(out)
+        if not ok and out.exists():
+            out.unlink()
+        return ok, detail, method
+
+    # Linux (isolated Xvfb virtual display)
+    if not shutil.which('import'):
+        return False, 'ImageMagick import unavailable for Xvfb full-display capture', method
+    try:
+        proc = subprocess.run(['import', '-window', 'root', str(out)], capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            if out.exists():
+                out.unlink()
+            return False, f'import -window root failed ({(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()})', method
+    except Exception as exc:
+        if out.exists():
+            out.unlink()
+        return False, f'import -window root error ({type(exc).__name__}: {exc})', method
+    ok, detail = validate_captured_image(out)
+    if not ok and out.exists():
+        out.unlink()
+    return ok, detail, method
+
+
+_WIN32_SHELL_CLASSES = frozenset({
+    'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'Progman', 'WorkerW',
+})
+
+
+def _minimize_other_win32_windows(
+    keep_pid: int,
+    *,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+    env: Mapping[str, str] | None = None,
+    user32_mod=None,
+) -> int:
+    """Minimize unrelated top-level windows on an isolated GitHub-hosted Windows runner.
+
+    Refuses to run unless full-screen capture is explicitly authorized so local desktops
+    and self-hosted runners are never disturbed.
+    """
+    allowed, _reason = is_fullscreen_capture_authorized(capture_scope, env=env)
+    if not allowed:
+        return 0
+    if user32_mod is None and sys.platform != 'win32':
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = user32_mod if user32_mod is not None else ctypes.windll.user32
+        minimized = []
+        SW_MINIMIZE = 6
+
+        if user32_mod is not None:
+            def _visit(hwnd):
+                if not user32.IsWindowVisible(hwnd):
+                    return
+                wpid = user32.get_window_pid(hwnd)
+                if wpid == keep_pid:
+                    return
+                cls = user32.get_window_class(hwnd)
+                if cls in _WIN32_SHELL_CLASSES:
+                    return
+                user32.ShowWindow(hwnd, SW_MINIMIZE)
+                minimized.append(hwnd)
+
+            for hwnd in user32.list_windows():
+                _visit(hwnd)
+            return len(minimized)
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            wpid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == keep_pid:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
+            if cls_buf.value in _WIN32_SHELL_CLASSES:
+                return True
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
+            minimized.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if minimized:
+            time.sleep(0.2)
+        return len(minimized)
+    except Exception:
+        return 0
+
+
+def _activate_process_frontmost(
+    pid: int,
+    *,
+    minimize_others: bool = False,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+) -> tuple[bool, str]:
+    """Best-effort activation of target app process prior to authorized full-screen capture."""
+    if sys.platform == 'darwin':
+        script = (
+            f'tell application "System Events" to set frontmost of '
+            f'(first process whose unix id is {int(pid)}) to true'
+        )
+        try:
+            proc = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=6)
+            if proc.returncode != 0:
+                return False, (proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()
+            time.sleep(0.35)
+            return True, 'activated via System Events'
+        except Exception as exc:
+            return False, f'{type(exc).__name__}: {exc}'
+    if sys.platform == 'win32':
+        if minimize_others:
+            _minimize_other_win32_windows(pid, capture_scope=capture_scope)
+        ok, _bbox, detail = _focus_and_locate_process_window(pid)
+        return ok, detail
+    if shutil.which('xdotool'):
+        try:
+            proc = subprocess.run(['xdotool', 'search', '--onlyvisible', '--pid', str(pid)], capture_output=True, text=True, timeout=5)
+            wids = [ln.strip() for ln in (proc.stdout or '').splitlines() if ln.strip().isdigit()]
+            if wids:
+                subprocess.run(['xdotool', 'windowactivate', '--sync', wids[0]], capture_output=True, text=True, timeout=5)
+                time.sleep(0.25)
+                return True, f'windowactivate {wids[0]}'
+        except Exception as exc:
+            return False, f'xdotool error ({type(exc).__name__}: {exc})'
+    return True, 'Xvfb session active'
+
+
+def _query_macos_menu_bar_items(pid: int) -> tuple[bool, list[str], str]:
+    """Query native macOS menu bar item names for the given process via System Events."""
+    if sys.platform != 'darwin':
+        return False, [], 'not macOS'
+    script = (
+        f'tell application "System Events"\n'
+        f'  set p to first process whose unix id is {int(pid)}\n'
+        f'  set frontmost of p to true\n'
+        f'  delay 0.25\n'
+        f'  get name of every menu bar item of menu bar 1 of p\n'
+        f'end tell'
+    )
+    try:
+        proc = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=8)
+        if proc.returncode != 0:
+            return False, [], (proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()
+        items = [part.strip() for part in (proc.stdout or '').split(',') if part.strip()]
+        return True, items, 'queried via System Events'
+    except Exception as exc:
+        return False, [], f'{type(exc).__name__}: {exc}'
+
+
+def _open_macos_menu(pid: int, menu_name: str) -> tuple[bool, str]:
+    """Click a native macOS menu bar item for `pid` via System Events."""
+    safe_name = str(menu_name).replace('\\', '\\\\').replace('"', '\\"')
+    script = (
+        f'tell application "System Events"\n'
+        f'  set p to first process whose unix id is {int(pid)}\n'
+        f'  set frontmost of p to true\n'
+        f'  click menu bar item "{safe_name}" of menu bar 1 of p\n'
+        f'end tell'
+    )
+    try:
+        proc = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=8)
+        if proc.returncode != 0:
+            return False, (proc.stderr or proc.stdout or f'exit {proc.returncode}').strip()
+        time.sleep(0.35)
+        return True, f'opened {menu_name} via System Events'
+    except Exception as exc:
+        return False, f'{type(exc).__name__}: {exc}'
+
+
+def _dismiss_macos_menu() -> None:
+    try:
+        subprocess.run(
+            ['osascript', '-e', 'tell application "System Events" to key code 53'],
+            capture_output=True, text=True, timeout=4,
+        )
+        time.sleep(0.15)
+    except Exception:
+        pass
+
+
 def capture_window_screenshot(out_path: Path, bbox: tuple[int, int, int, int] | None = None, *, hwnd: int | None = None, pid: int | None = None, xid: int | None = None) -> tuple[bool, str]:
     """Safe wrapper that requires window-specific capture and refuses full-desktop grabs."""
     del bbox
@@ -1002,7 +1278,13 @@ def _current_verifier_sha() -> str:
     return 'unknown'
 
 
-def run_source_verification(out_dir: Path, *, run_https_check: bool = True, provenance: dict | None = None) -> dict:
+def run_source_verification(
+    out_dir: Path,
+    *,
+    run_https_check: bool = True,
+    provenance: dict | None = None,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+) -> dict:
     import tkinter as tk
     from tkinter import ttk
     import app_info
@@ -1017,7 +1299,8 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
     shots_dir.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix='epub_mm_vis_src_'))
     orig_mac_appearance = get_macos_appearance()
-    env_info = _collect_env_info()
+    fs_allowed, fs_reason = is_fullscreen_capture_authorized(capture_scope)
+    env_info = _collect_env_info(capture_scope=capture_scope, os_appearance=orig_mac_appearance)
     verifier_sha = _current_verifier_sha()
     prov = dict(provenance or {})
     prov.setdefault('verifier_sha', verifier_sha)
@@ -1040,6 +1323,20 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
         entry.update(extra)
         results[bucket].append(entry)
 
+    def add_capture(scene_name, caption, ok, detail, *, method, active_theme='', os_appearance='', window='', out_png_rel=''):
+        add_check(
+            'visual_captures', scene_name,
+            STATUS_PASS if ok else STATUS_UNAVAILABLE,
+            f'{caption}: {detail}',
+            file=out_png_rel if ok else '',
+            caption=caption,
+            window=window,
+            capture_method=method,
+            active_theme=active_theme or env_info.get('active_theme', 'unknown'),
+            os_appearance=os_appearance or env_info.get('os_appearance', 'unknown'),
+            visual_review=VISUAL_REVIEW_REQUIRED if ok else VISUAL_REVIEW_NOT_CAPTURED,
+        )
+
     try:
         ep = create_synthetic_epub(tmp)
         cfg = tmp / 'cfg'
@@ -1052,7 +1349,15 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
         app = gui.App(skip_wizard=True)
         try:
             with _deny_external_network() as blocked_net_calls:
-                env_info['tcl_tk'] = f'{tk.TclVersion} / {tk.TkVersion}'
+                try:
+                    tcl_p = str(app.tk.call('info', 'patchlevel'))
+                except Exception:
+                    tcl_p = str(tk.TclVersion)
+                try:
+                    tk_p = str(app.tk.call('set', 'tk_patchLevel'))
+                except Exception:
+                    tk_p = str(tk.TkVersion)
+                env_info['tcl_tk'] = f'{tcl_p} / {tk_p}'
                 try:
                     env_info['tk_scaling'] = f'{float(app.tk.call("tk", "scaling")):.2f}'
                 except Exception:
@@ -1070,6 +1375,7 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
 
                 # --- Automated Widget / Diagnostics Assertions ---
                 style = ttk.Style(app)
+                env_info['active_theme'] = f'{app._resolved_theme()} (ttk={style.theme_use()})'
                 add_check(
                     'widget_assertions', 'Diagnostics reports Pillow version',
                     STATUS_PASS if 'Pillow=not installed' not in diag_raw and 'Pillow=' in diag_raw else STATUS_FAIL,
@@ -1085,6 +1391,25 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                     STATUS_PASS if 'Java available:' in diag_raw else STATUS_FAIL,
                     next((ln for ln in diag_raw.splitlines() if 'Java available:' in ln), 'missing Java line'),
                 )
+                add_check(
+                    'widget_assertions', 'Diagnostics reports active ttk theme',
+                    STATUS_PASS if 'ttk=' in diag_raw and 'parent=' in diag_raw else STATUS_FAIL,
+                    next((ln for ln in diag_raw.splitlines() if ln.startswith('Theme:')), 'missing Theme line'),
+                )
+                expected_menus = ('File', 'Edit', 'Metadata', 'Document', 'Batch', 'View', 'Help')
+                actual_menus = [lbl for lbl, _k, _m in getattr(app, '_top_menu_specs', ())]
+                add_check(
+                    'widget_assertions', 'Application exposes all 7 top-level menus',
+                    STATUS_PASS if tuple(actual_menus) == expected_menus else STATUS_FAIL,
+                    f'menus={actual_menus}',
+                )
+                if sys.platform == 'darwin':
+                    no_dup_bar = (app.menubar_frame is None) and bool(app.cget('menu'))
+                    add_check(
+                        'widget_assertions', 'macOS uses native menu bar (no duplicate window menu bar)',
+                        STATUS_PASS if no_dup_bar else STATUS_FAIL,
+                        f'menubar_frame={app.menubar_frame is not None} native_menu={bool(app.cget("menu"))}',
+                    )
                 low_contrast = []
                 for mode in ('light', 'dark'):
                     pal = gui.THEMES[mode]
@@ -1106,7 +1431,16 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                         f'_light_theme_parent(darwin) -> {lp}',
                     )
 
-                def _capture_scene(scene_name, caption, target_win=None, title_contains=None):
+                def _cur_theme_label():
+                    try:
+                        return f'{app._resolved_theme()} (pref={app.settings.get("theme", "system")}, ttk={style.theme_use()})'
+                    except Exception:
+                        return app._resolved_theme()
+
+                def _cur_os_appearance():
+                    return get_macos_appearance() or 'default'
+
+                def _capture_scene(scene_name, caption, target_win=None, title_contains=None, active_theme=None, os_appearance=None):
                     target = target_win or app
                     app.update_idletasks()
                     app.update()
@@ -1117,6 +1451,7 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                         wid = int(target.winfo_id())
                     except Exception:
                         wid = None
+                    method = _window_method_for_platform()
                     ok, detail = capture_specific_window(
                         out_png,
                         hwnd=wid if sys.platform == 'win32' else None,
@@ -1124,13 +1459,43 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                         xid=wid if sys.platform.startswith('linux') else None,
                         title_contains=title_contains,
                     )
-                    add_check(
-                        'visual_captures', scene_name,
-                        STATUS_PASS if ok else STATUS_UNAVAILABLE,
-                        f'{caption}: {detail}',
-                        file=f'screenshots/{scene_name}.png' if ok else '',
-                        caption=caption,
+                    if not ok and sys.platform.startswith('linux') and fs_allowed:
+                        ok_fs, detail_fs, method_fs = capture_fullscreen(out_png, capture_scope=capture_scope)
+                        if ok_fs:
+                            ok, detail, method = True, f'{detail_fs} (fallback after window capture: {detail})', method_fs
+                    add_capture(
+                        scene_name, caption, ok, detail,
+                        method=method,
+                        active_theme=active_theme or _cur_theme_label(),
+                        os_appearance=os_appearance or _cur_os_appearance(),
                         window=f'{target.winfo_width()}x{target.winfo_height()}',
+                        out_png_rel=f'screenshots/{scene_name}.png',
+                    )
+
+                def _capture_desktop_scene(scene_name, caption, active_theme=None, os_appearance=None):
+                    if not fs_allowed:
+                        add_capture(
+                            scene_name, caption, False, fs_reason,
+                            method='refused',
+                            active_theme=active_theme or _cur_theme_label(),
+                            os_appearance=os_appearance or _cur_os_appearance(),
+                        )
+                        return
+                    app.lift()
+                    app.focus_force()
+                    app.update_idletasks()
+                    app.update()
+                    _activate_process_frontmost(os.getpid(), minimize_others=fs_allowed, capture_scope=capture_scope)
+                    time.sleep(0.3)
+                    out_png = shots_dir / f'{scene_name}.png'
+                    ok, detail, method = capture_fullscreen(out_png, capture_scope=capture_scope)
+                    add_capture(
+                        scene_name, caption, ok, detail,
+                        method=method,
+                        active_theme=active_theme or _cur_theme_label(),
+                        os_appearance=os_appearance or _cur_os_appearance(),
+                        window=f'{app.winfo_width()}x{app.winfo_height()}',
+                        out_png_rel=f'screenshots/{scene_name}.png',
                     )
 
                 # 1. Light theme (1088x700 focused)
@@ -1138,16 +1503,62 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                 app.apply_theme()
                 app.lift()
                 app.focus_force()
+                add_check(
+                    'widget_assertions', 'Light theme activates epub-light ttk theme',
+                    STATUS_PASS if style.theme_use() == 'epub-light' else STATUS_FAIL,
+                    f'ttk.theme_use()={style.theme_use()}',
+                )
                 _capture_scene('main_light_1088x700', 'Main window — Light theme (1088x700, focused)',
                                title_contains=app_info.APP_NAME)
+                if fs_allowed:
+                    _capture_desktop_scene('desktop_main_light', 'Full desktop — Light theme (with system menu bar)')
+
+                def _scroll_to_genre_controls():
+                    sf_basic = app._scroll_frames[0]
+                    app.genre_sel.reflow_bars()
+                    app.update_idletasks()
+                    total_h = max(1, int(sf_basic.inner.winfo_reqheight()))
+                    target_y = max(0, int(app.genre_sel.winfo_y()) - 6)
+                    sf_basic.canvas.yview_moveto(min(1.0, target_y / total_h))
+                    app.update_idletasks()
+                    app.update()
+
+                # 1b. Genre controls scrolled into view (Light)
+                try:
+                    _scroll_to_genre_controls()
+                    _capture_scene('genres_light', 'Genre controls — Light theme (selected, unselected, suggested)',
+                                   title_contains=app_info.APP_NAME)
+                except Exception as exc:
+                    add_capture('genres_light', 'Genre controls — Light theme', False, f'{type(exc).__name__}: {exc}', method='unavailable')
 
                 # 2. Dark theme (1088x700 focused)
+                try:
+                    app._scroll_frames[0].canvas.yview_moveto(0.0)
+                except Exception:
+                    pass
                 app.settings['theme'] = 'dark'
                 app.apply_theme()
                 app.lift()
                 app.focus_force()
+                add_check(
+                    'widget_assertions', 'Dark theme activates epub-dark ttk theme',
+                    STATUS_PASS if style.theme_use() == 'epub-dark' else STATUS_FAIL,
+                    f'ttk.theme_use()={style.theme_use()}',
+                )
                 _capture_scene('main_dark_1088x700', 'Main window — Dark theme (1088x700, focused)',
                                title_contains=app_info.APP_NAME)
+                if fs_allowed:
+                    _capture_desktop_scene('desktop_main_dark', 'Full desktop — Dark theme (with system menu bar)')
+
+                # 2b. Genre controls scrolled into view (Dark)
+                try:
+                    _scroll_to_genre_controls()
+                    _capture_scene('genres_dark', 'Genre controls — Dark theme (selected, unselected, suggested)',
+                                   title_contains=app_info.APP_NAME)
+                    app._scroll_frames[0].canvas.yview_moveto(0.0)
+                except Exception as exc:
+                    add_capture('genres_dark', 'Genre controls — Dark theme', False, f'{type(exc).__name__}: {exc}', method='unavailable')
+
                 dark_ttk_ok = bool(app.genre_sel._buttons) and all(isinstance(b, ttk.Button) for b in app.genre_sel._buttons)
                 add_check(
                     'widget_assertions', 'Dark theme genre chips use styled ttk.Button',
@@ -1173,34 +1584,142 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                 resolved = app._resolved_theme()
                 _capture_scene('main_system_1088x700', f'Main window — System theme (resolved={resolved}, 1088x700)',
                                title_contains=app_info.APP_NAME)
+                if fs_allowed:
+                    _capture_desktop_scene('desktop_main_system', f'Full desktop — System theme (resolved={resolved})')
 
                 # 5. Cross-appearance scenarios (macOS OS appearance toggle)
                 if sys.platform == 'darwin' and orig_mac_appearance in ('light', 'dark'):
                     ok_d, msg_d = set_macos_appearance(True)
                     if ok_d:
                         app.settings['theme'] = 'light'
-                        app.apply_theme()
+                        app.apply_theme(force_reapply=True)
                         _capture_scene('main_light_under_dark_os', 'Light app theme under Dark macOS appearance',
-                                       title_contains=app_info.APP_NAME)
+                                       title_contains=app_info.APP_NAME, os_appearance='dark')
+                        if fs_allowed:
+                            _capture_desktop_scene('desktop_light_under_dark_os', 'Full desktop — Light app under Dark macOS',
+                                                   os_appearance='dark')
                     else:
-                        add_check('visual_captures', 'main_light_under_dark_os', STATUS_UNAVAILABLE,
-                                  f'Could not enable macOS Dark Mode: {msg_d}', caption='Light app theme under Dark OS')
+                        add_capture('main_light_under_dark_os', 'Light app theme under Dark OS', False,
+                                    f'Could not enable macOS Dark Mode: {msg_d}', method='unavailable', os_appearance='unknown')
 
                     ok_l, msg_l = set_macos_appearance(False)
                     if ok_l:
                         app.settings['theme'] = 'dark'
-                        app.apply_theme()
+                        app.apply_theme(force_reapply=True)
                         _capture_scene('main_dark_under_light_os', 'Dark app theme under Light macOS appearance',
-                                       title_contains=app_info.APP_NAME)
+                                       title_contains=app_info.APP_NAME, os_appearance='light')
+                        if fs_allowed:
+                            _capture_desktop_scene('desktop_dark_under_light_os', 'Full desktop — Dark app under Light macOS',
+                                                   os_appearance='light')
                     else:
-                        add_check('visual_captures', 'main_dark_under_light_os', STATUS_UNAVAILABLE,
-                                  f'Could not enable macOS Light Mode: {msg_l}', caption='Dark app theme under Light OS')
+                        add_capture('main_dark_under_light_os', 'Dark app theme under Light OS', False,
+                                    f'Could not enable macOS Light Mode: {msg_l}', method='unavailable', os_appearance='unknown')
                 else:
                     reason = 'OS appearance toggle only applicable on macOS' if sys.platform != 'darwin' else 'Current macOS appearance unavailable'
-                    add_check('visual_captures', 'main_light_under_dark_os', STATUS_UNAVAILABLE, reason,
-                              caption='Light app theme under Dark OS')
-                    add_check('visual_captures', 'main_dark_under_light_os', STATUS_UNAVAILABLE, reason,
-                              caption='Dark app theme under Light OS')
+                    add_capture('main_light_under_dark_os', 'Light app theme under Dark OS', False, reason, method='unavailable')
+                    add_capture('main_dark_under_light_os', 'Dark app theme under Light OS', False, reason, method='unavailable')
+
+                # 5b. Representative opened menus (File, Metadata, Document, Batch, Help)
+                app.settings['theme'] = 'dark'
+                app.apply_theme(force_reapply=True)
+                app.lift()
+                app.focus_force()
+                app.update_idletasks()
+                app.update()
+                if not fs_allowed:
+                    for mname in REPRESENTATIVE_MENUS:
+                        add_capture(
+                            f'menu_{mname.lower()}', f'Opened menu — {mname}',
+                            False, fs_reason, method='refused',
+                        )
+                elif sys.platform == 'darwin':
+                    ok_mb, mb_items, mb_detail = _query_macos_menu_bar_items(os.getpid())
+                    add_check(
+                        'widget_assertions', 'macOS native menu bar accessible via System Events',
+                        STATUS_PASS if (ok_mb and all(m in mb_items for m in REPRESENTATIVE_MENUS)) else STATUS_UNAVAILABLE,
+                        f'items={mb_items} ({mb_detail})',
+                    )
+                    if not ok_mb:
+                        for mname in REPRESENTATIVE_MENUS:
+                            add_capture(
+                                f'menu_{mname.lower()}', f'Opened native menu — {mname}',
+                                False, f'System Events unavailable: {mb_detail}', method='unavailable',
+                            )
+                    else:
+                        for mname in REPRESENTATIVE_MENUS:
+                            ok_open, open_detail = _open_macos_menu(os.getpid(), mname)
+                            if ok_open:
+                                out_png = shots_dir / f'menu_{mname.lower()}.png'
+                                ok_cap, cap_detail, cap_method = capture_fullscreen(out_png, capture_scope=capture_scope)
+                                _dismiss_macos_menu()
+                                add_capture(
+                                    f'menu_{mname.lower()}', f'Opened native menu — {mname}',
+                                    ok_cap, cap_detail, method=cap_method,
+                                    out_png_rel=f'screenshots/menu_{mname.lower()}.png',
+                                )
+                            else:
+                                add_capture(
+                                    f'menu_{mname.lower()}', f'Opened native menu — {mname}',
+                                    False, open_detail, method='unavailable',
+                                )
+                elif sys.platform == 'win32':
+                    _activate_process_frontmost(os.getpid(), minimize_others=fs_allowed, capture_scope=capture_scope)
+                    spec_idx = {lbl: i for i, (lbl, _k, _m) in enumerate(getattr(app, '_top_menu_specs', ()))}
+                    open_fn = getattr(app, '_open_themed_menu', None)
+                    close_fn = getattr(app, '_close_themed_menu', None)
+                    for mname in REPRESENTATIVE_MENUS:
+                        idx = spec_idx.get(mname)
+                        if idx is None or open_fn is None:
+                            add_capture(f'menu_{mname.lower()}', f'Opened menu — {mname}', False, 'themed menu hook unavailable', method='unavailable')
+                            continue
+                        try:
+                            open_fn(idx)
+                            app.update_idletasks()
+                            app.update()
+                            time.sleep(0.25)
+                            out_png = shots_dir / f'menu_{mname.lower()}.png'
+                            ok_cap, cap_detail, cap_method = capture_fullscreen(out_png, capture_scope=capture_scope)
+                            add_capture(
+                                f'menu_{mname.lower()}', f'Opened menu — {mname}',
+                                ok_cap, cap_detail, method=cap_method,
+                                out_png_rel=f'screenshots/menu_{mname.lower()}.png',
+                            )
+                        finally:
+                            if close_fn is not None:
+                                try:
+                                    close_fn()
+                                    app.update()
+                                except Exception:
+                                    pass
+                else:
+                    # Linux (Xvfb + openbox): post the real tk.Menu widget at the top menu bar position.
+                    specs = {lbl: (i, m) for i, (lbl, _k, m) in enumerate(getattr(app, '_top_menu_specs', ()))}
+                    for mname in REPRESENTATIVE_MENUS:
+                        entry = specs.get(mname)
+                        if entry is None:
+                            add_capture(f'menu_{mname.lower()}', f'Opened menu — {mname}', False, 'menu object missing', method='unavailable')
+                            continue
+                        idx, menu_obj = entry
+                        try:
+                            px = max(0, int(app.winfo_rootx()) + idx * 58)
+                            py = max(0, int(app.winfo_rooty()) + 2)
+                            menu_obj.post(px, py)
+                            app.update_idletasks()
+                            app.update()
+                            time.sleep(0.25)
+                            out_png = shots_dir / f'menu_{mname.lower()}.png'
+                            ok_cap, cap_detail, cap_method = capture_fullscreen(out_png, capture_scope=capture_scope)
+                            add_capture(
+                                f'menu_{mname.lower()}', f'Opened menu — {mname}',
+                                ok_cap, cap_detail, method=cap_method,
+                                out_png_rel=f'screenshots/menu_{mname.lower()}.png',
+                            )
+                        finally:
+                            try:
+                                menu_obj.unpost()
+                                app.update()
+                            except Exception:
+                                pass
 
                 # 6. Cover Browser dialog — strictly deterministic offline synthetic candidates (W4)
                 app.settings['theme'] = 'dark'
@@ -1331,7 +1850,72 @@ def run_source_verification(out_dir: Path, *, run_https_check: bool = True, prov
                     '0 external network attempts' if not blocked_net_calls else f'blocked: {blocked_net_calls[:5]}',
                 )
 
-            # 8. Optional explicit HTTPS TLS verification (strictly separate from offline synthetic scenes)
+            # 8. Fresh first-launch subprocess captures (mirrors frozen startup without post-hoc apply_theme())
+            for st_theme in ('light', 'dark'):
+                tcfg = tmp / f'startup_cfg_{st_theme}'
+                tcfg.mkdir(parents=True, exist_ok=True)
+                (tcfg / 'settings.json').write_text(
+                    json.dumps({'setup_wizard_seen': True, 'geometry': '1088x700+40+40', 'theme': st_theme}),
+                    encoding='utf-8',
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, str(ROOT / 'main.py'), '--config-dir', str(tcfg), str(ep)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    time.sleep(3.2)
+                    if proc.poll() is not None:
+                        add_capture(
+                            f'startup_main_{st_theme}',
+                            f'Fresh first-launch subprocess — {st_theme.title()} theme',
+                            False, f'subprocess exited prematurely (rc={proc.returncode})',
+                            method='unavailable', active_theme=st_theme,
+                        )
+                    else:
+                        out_w = shots_dir / f'startup_main_{st_theme}.png'
+                        w_method = _window_method_for_platform()
+                        ok_w, det_w = capture_specific_window(out_w, pid=proc.pid)
+                        if not ok_w and sys.platform.startswith('linux') and fs_allowed:
+                            ok_fb, det_fb, m_fb = capture_fullscreen(out_w, capture_scope=capture_scope)
+                            if ok_fb:
+                                ok_w, det_w, w_method = True, f'{det_fb} (fallback after window capture: {det_w})', m_fb
+                        add_capture(
+                            f'startup_main_{st_theme}',
+                            f'Fresh first-launch subprocess — {st_theme.title()} theme',
+                            ok_w, det_w, method=w_method,
+                            active_theme=f'{st_theme} (fresh launch)',
+                            out_png_rel=f'screenshots/startup_main_{st_theme}.png',
+                        )
+                        if fs_allowed:
+                            _activate_process_frontmost(proc.pid, minimize_others=fs_allowed, capture_scope=capture_scope)
+                            out_d = shots_dir / f'startup_desktop_{st_theme}.png'
+                            ok_d, det_d, m_d = capture_fullscreen(out_d, capture_scope=capture_scope)
+                            add_capture(
+                                f'startup_desktop_{st_theme}',
+                                f'Fresh first-launch full desktop — {st_theme.title()} theme',
+                                ok_d, det_d, method=m_d,
+                                active_theme=f'{st_theme} (fresh launch)',
+                                out_png_rel=f'screenshots/startup_desktop_{st_theme}.png',
+                            )
+                        st_log = tcfg / 'logs' / 'app.log'
+                        st_txt = st_log.read_text('utf-8', errors='replace') if st_log.is_file() else ''
+                        expected_marker = f'ttk=epub-{st_theme}'
+                        add_check(
+                            'widget_assertions', f'Fresh launch logs active ttk theme ({st_theme})',
+                            STATUS_PASS if expected_marker in st_txt else STATUS_FAIL,
+                            next((ln for ln in st_txt.splitlines() if 'Active theme:' in ln), 'missing Active theme log line'),
+                        )
+                finally:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+
+            # 9. Optional explicit HTTPS TLS verification (strictly separate from offline synthetic scenes)
             if run_https_check:
                 hres = net_tls.verify_public_https_endpoint()
                 add_check(
@@ -1370,11 +1954,14 @@ def run_frozen_verification(
     run_https_check: bool = True,
     provenance: dict | None = None,
     require_native_truststore: bool = True,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
 ) -> dict:
     shots_dir = out_dir / 'screenshots'
     shots_dir.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix='epub_mm_vis_frz_'))
-    env_info = _collect_env_info()
+    orig_mac_appearance = get_macos_appearance()
+    fs_allowed, fs_reason = is_fullscreen_capture_authorized(capture_scope)
+    env_info = _collect_env_info(capture_scope=capture_scope, os_appearance=orig_mac_appearance)
     prov = dict(provenance or {})
     prov.setdefault('verifier_sha', _current_verifier_sha())
     if archive is not None and Path(archive).is_file():
@@ -1397,6 +1984,18 @@ def run_frozen_verification(
         entry = {'name': name, 'status': status, 'detail': sanitize_public_text(detail, extra_paths=[('<TEMP>', tmp)])}
         entry.update(extra)
         results[bucket].append(entry)
+
+    def add_capture(scene_name, caption, status, detail, *, method, active_theme='', os_appearance='', out_png_rel=''):
+        ok = (status == STATUS_PASS)
+        add_check(
+            'visual_captures', scene_name, status, detail,
+            file=out_png_rel if ok else '',
+            caption=caption,
+            capture_method=method,
+            active_theme=active_theme or env_info.get('active_theme', 'unknown'),
+            os_appearance=os_appearance or env_info.get('os_appearance', 'unknown'),
+            visual_review=VISUAL_REVIEW_REQUIRED if ok else VISUAL_REVIEW_NOT_CAPTURED,
+        )
 
     try:
         exe = executable
@@ -1478,6 +2077,10 @@ def run_frozen_verification(
                     env_info['tcl_tk'] = ln.split('Tcl/Tk:', 1)[1].strip()
                 if 'Tk scaling:' in ln:
                     env_info['tk_scaling'] = ln.split('Tk scaling:', 1)[1].strip()
+                if ln.startswith('Display:'):
+                    env_info['screen'] = ln.split('Display:', 1)[1].split('|', 1)[0].strip()
+                if ln.startswith('Theme:'):
+                    env_info['active_theme'] = ln.split('Theme:', 1)[1].strip()
         else:
             add_check('frozen_checks', 'Frozen diagnostics output', STATUS_FAIL, 'diagnostics file was not created')
 
@@ -1527,8 +2130,8 @@ def run_frozen_verification(
             f'bytes={len(log_raw.encode("utf-8"))}',
         )
 
-        # 5. Live frozen window captures (Light & Dark themes)
-        for theme_name in ('light', 'dark'):
+        # 5. Live frozen captures (Light, Dark, System themes)
+        for theme_name in ('light', 'dark', 'system'):
             tcfg = tmp / f'cfg_{theme_name}'
             tcfg.mkdir(parents=True, exist_ok=True)
             (tcfg / 'settings.json').write_text(
@@ -1540,23 +2143,46 @@ def run_frozen_verification(
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             try:
-                time.sleep(3.0)
+                time.sleep(3.2)
                 if proc.poll() is not None:
-                    add_check(
-                        'visual_captures', f'frozen_main_{theme_name}', STATUS_FAIL,
+                    add_capture(
+                        f'frozen_main_{theme_name}',
+                        f'Frozen app — {theme_name.title()} theme',
+                        STATUS_FAIL,
                         f'Frozen app exited prematurely (rc={proc.returncode})',
-                        caption=f'Frozen app — {theme_name.title()} theme',
+                        method='unavailable',
+                        active_theme=f'{theme_name} (pref={theme_name})',
                     )
                 else:
                     out_png = shots_dir / f'frozen_main_{theme_name}.png'
+                    w_method = _window_method_for_platform()
                     ok, detail = capture_specific_window(out_png, pid=proc.pid)
-                    add_check(
-                        'visual_captures', f'frozen_main_{theme_name}',
+                    if not ok and sys.platform.startswith('linux') and fs_allowed:
+                        ok_fb, det_fb, m_fb = capture_fullscreen(out_png, capture_scope=capture_scope)
+                        if ok_fb:
+                            ok, detail, w_method = True, f'{det_fb} (fallback after window capture: {detail})', m_fb
+                    add_capture(
+                        f'frozen_main_{theme_name}',
+                        f'Frozen app — {theme_name.title()} theme (1088x700)',
                         STATUS_PASS if ok else STATUS_UNAVAILABLE,
                         f'Frozen app ({theme_name}): {detail}',
-                        file=f'screenshots/frozen_main_{theme_name}.png' if ok else '',
-                        caption=f'Frozen app — {theme_name.title()} theme (1088x700)',
+                        method=w_method,
+                        active_theme=f'{theme_name} (pref={theme_name})',
+                        out_png_rel=f'screenshots/frozen_main_{theme_name}.png',
                     )
+                    if fs_allowed:
+                        _activate_process_frontmost(proc.pid, minimize_others=fs_allowed, capture_scope=capture_scope)
+                        out_desk = shots_dir / f'frozen_desktop_{theme_name}.png'
+                        ok_d, det_d, m_d = capture_fullscreen(out_desk, capture_scope=capture_scope)
+                        add_capture(
+                            f'frozen_desktop_{theme_name}',
+                            f'Frozen app full desktop — {theme_name.title()} theme',
+                            STATUS_PASS if ok_d else STATUS_UNAVAILABLE,
+                            f'Frozen desktop ({theme_name}): {det_d}',
+                            method=m_d,
+                            active_theme=f'{theme_name} (pref={theme_name})',
+                            out_png_rel=f'screenshots/frozen_desktop_{theme_name}.png',
+                        )
             finally:
                 try:
                     proc.terminate()
@@ -1576,7 +2202,12 @@ def run_frozen_verification(
 # Environment & Report Rendering (JSON, Markdown, HTML)
 # ---------------------------------------------------------------------------
 
-def _collect_env_info() -> dict:
+def _collect_env_info(
+    *,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+    os_appearance: str | None = None,
+) -> dict:
+    fs_allowed, fs_reason = is_fullscreen_capture_authorized(capture_scope)
     return {
         'os': f'{platform.system()} {platform.release()}',
         'arch': platform.machine() or 'unknown',
@@ -1585,6 +2216,11 @@ def _collect_env_info() -> dict:
         'tcl_tk': 'unknown',
         'tk_scaling': 'unknown',
         'screen': 'unknown',
+        'os_appearance': os_appearance or 'default',
+        'active_theme': 'unknown',
+        'capture_scope': capture_scope,
+        'fullscreen_authorized': fs_allowed,
+        'fullscreen_auth_detail': fs_reason,
     }
 
 
@@ -1631,6 +2267,7 @@ def render_reports(results: dict, out_dir: Path) -> None:
         f'- **Generated:** {results.get("generated_at", "")}',
         *prov_lines,
         f'- **Python:** {env.get("python", "unknown")} | **Tcl/Tk:** {env.get("tcl_tk", "unknown")} | **Tk scaling:** {env.get("tk_scaling", "unknown")} | **Screen:** {env.get("screen", "unknown")}',
+        f'- **Theme:** {env.get("active_theme", "unknown")} | **OS appearance:** {env.get("os_appearance", "unknown")} | **Capture scope:** `{env.get("capture_scope", CAPTURE_SCOPE_WINDOW_ONLY)}` (full-screen authorized: `{env.get("fullscreen_authorized", False)}`)',
         f'- **Counts:** **{counts[STATUS_PASS]} passed** · **{counts[STATUS_FAIL]} failed** · **{counts[STATUS_UNAVAILABLE]} unavailable**',
         '',
     ]
@@ -1644,17 +2281,28 @@ def render_reports(results: dict, out_dir: Path) -> None:
         items = results.get(key) or []
         if not items:
             continue
-        lines.extend([f'## {title}', '', '| Check | Status | Detail |', '|---|---|---|'])
-        for it in items:
-            detail_cell = str(it.get('detail', '')).replace('|', '\\|')
-            lines.append(f'| `{it["name"]}` | **{it["status"]}** | {detail_cell} |')
+        if key == 'visual_captures':
+            lines.extend([f'## {title}', '', '| Check | Capture Status | Visual Review | Capture Method | Theme / OS | Detail |', '|---|---|---|---|---|---|'])
+            for it in items:
+                detail_cell = str(it.get('detail', '')).replace('|', '\\|')
+                method_cell = str(it.get('capture_method', 'unknown')).replace('|', '\\|')
+                theme_os = f'{it.get("active_theme", "unknown")} / {it.get("os_appearance", "unknown")}'.replace('|', '\\|')
+                vrev = str(it.get('visual_review', VISUAL_REVIEW_REQUIRED if it.get('status') == STATUS_PASS else VISUAL_REVIEW_NOT_CAPTURED))
+                lines.append(f'| `{it["name"]}` | **{it["status"]}** | `{vrev}` | `{method_cell}` | {theme_os} | {detail_cell} |')
+        else:
+            lines.extend([f'## {title}', '', '| Check | Status | Detail |', '|---|---|---|'])
+            for it in items:
+                detail_cell = str(it.get('detail', '')).replace('|', '\\|')
+                lines.append(f'| `{it["name"]}` | **{it["status"]}** | {detail_cell} |')
         lines.append('')
 
     lines.extend([
         '## Acceptance Boundaries',
         '',
+        '- **Successful image capture is distinct from visual correctness:** `PASSED` on a screenshot check means a non-blank image was captured; every captured PNG is marked `HUMAN_REVIEW_REQUIRED` until visually inspected.',
         '- **Automated widget assertions** verify programmatic properties, styles, diagnostics, and wrapping math only.',
         '- **Actual rendered screenshots** are validated non-blank PNGs captured on the runner; `UNAVAILABLE` captures are **never** counted as passing visual tests.',
+        '- **Full-screen capture policy:** Disabled by default locally and on self-hosted runners; permitted only with explicit CLI `--capture-scope window-and-fullscreen`, workflow opt-in env marker `EPUB_MM_ALLOW_FULLSCREEN_CAPTURE=1`, and `RUNNER_ENVIRONMENT=github-hosted`.',
         '- **Frozen application verification** tests the packaged executable without rebuilding it.',
         '- **Native interactive desktop testing** (especially macOS Retina / OS Dark Mode / VoiceOver / manual mouse & trackpad workflows) is **not** replaced by automated runner captures.',
         '- All uploaded logs, diagnostics, and fixtures use synthetic data only with local paths and secrets redacted.',
@@ -1669,9 +2317,12 @@ def render_reports(results: dict, out_dir: Path) -> None:
             cap = html.escape(it.get('caption') or it['name'])
             fn = html.escape(it['file'])
             det = html.escape(it.get('detail', ''))
+            mth = html.escape(str(it.get('capture_method', 'unknown')))
+            vrev = html.escape(str(it.get('visual_review', VISUAL_REVIEW_REQUIRED)))
             cards.append(
                 f'<figure style="margin:12px 0;padding:10px;border:1px solid #d0d7de;border-radius:6px">'
-                f'<figcaption style="font-weight:600;margin-bottom:6px">{cap} <span style="font-weight:400;color:#57606a">({det})</span></figcaption>'
+                f'<figcaption style="font-weight:600;margin-bottom:6px">{cap} '
+                f'<span style="font-weight:400;color:#57606a">[{mth} &middot; {vrev}] ({det})</span></figcaption>'
                 f'<img src="{fn}" alt="{cap}" style="max-width:100%;height:auto;border:1px solid #ccc"/></figure>'
             )
     rows_html = []
@@ -1679,14 +2330,28 @@ def render_reports(results: dict, out_dir: Path) -> None:
         items = results.get(key) or []
         if not items:
             continue
-        rows_html.append(f'<h2>{html.escape(title)}</h2><table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>')
-        for it in items:
-            color = {'PASSED': '#1a7f37', 'FAILED': '#cf222e', 'UNAVAILABLE': '#9a6700'}.get(it['status'], '#57606a')
-            rows_html.append(
-                f'<tr><td><code>{html.escape(it["name"])}</code></td>'
-                f'<td style="color:{color};font-weight:600">{html.escape(it["status"])}</td>'
-                f'<td>{html.escape(str(it.get("detail", "")))}</td></tr>'
-            )
+        if key == 'visual_captures':
+            rows_html.append(f'<h2>{html.escape(title)}</h2><table><thead><tr><th>Check</th><th>Capture Status</th><th>Visual Review</th><th>Method</th><th>Theme / OS</th><th>Detail</th></tr></thead><tbody>')
+            for it in items:
+                color = {'PASSED': '#1a7f37', 'FAILED': '#cf222e', 'UNAVAILABLE': '#9a6700'}.get(it['status'], '#57606a')
+                vrev = str(it.get('visual_review', VISUAL_REVIEW_REQUIRED if it.get('status') == STATUS_PASS else VISUAL_REVIEW_NOT_CAPTURED))
+                rows_html.append(
+                    f'<tr><td><code>{html.escape(it["name"])}</code></td>'
+                    f'<td style="color:{color};font-weight:600">{html.escape(it["status"])}</td>'
+                    f'<td><code>{html.escape(vrev)}</code></td>'
+                    f'<td><code>{html.escape(str(it.get("capture_method", "unknown")))}</code></td>'
+                    f'<td>{html.escape(str(it.get("active_theme", "unknown")))} / {html.escape(str(it.get("os_appearance", "unknown")))}</td>'
+                    f'<td>{html.escape(str(it.get("detail", "")))}</td></tr>'
+                )
+        else:
+            rows_html.append(f'<h2>{html.escape(title)}</h2><table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>')
+            for it in items:
+                color = {'PASSED': '#1a7f37', 'FAILED': '#cf222e', 'UNAVAILABLE': '#9a6700'}.get(it['status'], '#57606a')
+                rows_html.append(
+                    f'<tr><td><code>{html.escape(it["name"])}</code></td>'
+                    f'<td style="color:{color};font-weight:600">{html.escape(it["status"])}</td>'
+                    f'<td>{html.escape(str(it.get("detail", "")))}</td></tr>'
+                )
         rows_html.append('</tbody></table>')
 
     prov_html = ''
@@ -1733,6 +2398,12 @@ def main(argv=None) -> int:
     ap.add_argument('--provenance-json', default=None, help='Optional producer-verified provenance.json to embed in reports.')
     ap.add_argument('--run-https-check', action='store_true', default=False, help='Perform explicit credential-free HTTPS TLS check.')
     ap.add_argument('--require-screenshots', action='store_true', default=False, help='Fail if zero validated screenshots were captured.')
+    ap.add_argument(
+        '--capture-scope',
+        choices=(CAPTURE_SCOPE_WINDOW_ONLY, CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN),
+        default=CAPTURE_SCOPE_WINDOW_ONLY,
+        help='Screenshot capture scope (window-only by default; full-screen additionally requires isolated GitHub-hosted runner + workflow env opt-in).',
+    )
     args = ap.parse_args(argv)
 
     prov = None
@@ -1743,7 +2414,12 @@ def main(argv=None) -> int:
 
     out_dir = Path(args.output_dir).resolve()
     if args.mode == 'source':
-        results = run_source_verification(out_dir, run_https_check=args.run_https_check, provenance=prov)
+        results = run_source_verification(
+            out_dir,
+            run_https_check=args.run_https_check,
+            provenance=prov,
+            capture_scope=args.capture_scope,
+        )
     else:
         results = run_frozen_verification(
             out_dir,
@@ -1752,6 +2428,7 @@ def main(argv=None) -> int:
             checksums=Path(args.checksums) if args.checksums else None,
             run_https_check=args.run_https_check,
             provenance=prov,
+            capture_scope=args.capture_scope,
         )
 
     render_reports(results, out_dir)

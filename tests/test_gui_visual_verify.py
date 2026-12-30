@@ -481,6 +481,159 @@ def test_w2_community_workflow_gates_and_w1_visual_workflow_provenance():
     assert 'verify_staged_release_artifacts' in vw
     assert '--provenance-json' in vw
     assert 'expected_head_sha' in vw
+    # Revised screenshot capture policy invariants
+    assert 'capture_scope:' in vw
+    assert '--capture-scope' in vw
+    assert 'EPUB_MM_ALLOW_FULLSCREEN_CAPTURE=1' in vw
+    assert 'openbox' in vw
+
+
+def test_fullscreen_capture_authorization_matrix(tmp_path):
+    hosted_env = {
+        'GITHUB_ACTIONS': 'true',
+        'RUNNER_ENVIRONMENT': 'github-hosted',
+        gvv.ALLOW_FULLSCREEN_ENV: '1',
+    }
+    # 1. Default window-only refused even on github-hosted runner with workflow opt-in
+    ok, _ = gvv.is_fullscreen_capture_authorized(gvv.CAPTURE_SCOPE_WINDOW_ONLY, env=hosted_env)
+    assert ok is False
+
+    # 2. Local machine refused even when CLI explicitly passes window-and-fullscreen
+    ok, _ = gvv.is_fullscreen_capture_authorized(gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN, env={})
+    assert ok is False
+
+    # 3. Self-hosted runner refused even with all other flags set
+    ok, _ = gvv.is_fullscreen_capture_authorized(
+        gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN,
+        env={
+            'GITHUB_ACTIONS': 'true',
+            'RUNNER_ENVIRONMENT': 'self-hosted',
+            gvv.ALLOW_FULLSCREEN_ENV: '1',
+        },
+    )
+    assert ok is False
+
+    # 4. GITHUB_ACTIONS=true alone (without explicit workflow opt-in) MUST be refused
+    ok, _ = gvv.is_fullscreen_capture_authorized(
+        gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN,
+        env={'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'},
+    )
+    assert ok is False
+
+    # 5. Full valid combination (explicit CLI + github-hosted + explicit workflow env) authorized
+    ok, reason = gvv.is_fullscreen_capture_authorized(gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN, env=hosted_env)
+    assert ok is True
+    assert 'github-hosted' in reason
+
+    # 6. capture_fullscreen refuses and writes nothing without authorization
+    out = tmp_path / 'refused_fullscreen.png'
+    ok_fs, _det, method = gvv.capture_fullscreen(
+        out,
+        capture_scope=gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN,
+        env={'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted'},
+    )
+    assert ok_fs is False
+    assert method == 'refused'
+    assert not out.exists()
+
+
+def test_render_reports_tracks_capture_method_and_visual_review_status(tmp_path):
+    results = {
+        'mode': 'frozen',
+        'generated_at': '2026-12-30T20:00:00Z',
+        'environment': {
+            'os': 'macOS 15.8', 'arch': 'arm64', 'python': '3.13.17',
+            'tcl_tk': '8.6.18 / 8.6.18', 'tk_scaling': '1.00', 'screen': '1440x900',
+            'os_appearance': 'light', 'active_theme': 'dark (pref=dark, ttk=epub-dark, parent=clam)',
+            'capture_scope': gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN,
+            'fullscreen_authorized': True,
+        },
+        'widget_assertions': [],
+        'frozen_checks': [],
+        'https_checks': [],
+        'visual_captures': [
+            {
+                'name': 'frozen_desktop_dark',
+                'status': gvv.STATUS_PASS,
+                'detail': '1440x900 PNG',
+                'file': 'screenshots/frozen_desktop_dark.png',
+                'caption': 'Frozen desktop — Dark',
+                'capture_method': 'full-screen-macos',
+                'active_theme': 'dark (pref=dark)',
+                'os_appearance': 'light',
+                'visual_review': gvv.VISUAL_REVIEW_REQUIRED,
+            },
+            {
+                'name': 'menu_file',
+                'status': gvv.STATUS_UNAVAILABLE,
+                'detail': 'assistive denied',
+                'file': '',
+                'caption': 'Opened menu — File',
+                'capture_method': 'unavailable',
+                'active_theme': 'dark',
+                'os_appearance': 'light',
+                'visual_review': gvv.VISUAL_REVIEW_NOT_CAPTURED,
+            },
+        ],
+    }
+    gvv.render_reports(results, tmp_path)
+    md = (tmp_path / 'report.md').read_text('utf-8')
+    assert 'Capture Method' in md
+    assert 'Visual Review' in md
+    assert 'full-screen-macos' in md
+    assert gvv.VISUAL_REVIEW_REQUIRED in md
+    assert gvv.VISUAL_REVIEW_NOT_CAPTURED in md
+    assert 'distinct from visual correctness' in md.lower()
+    html_txt = (tmp_path / 'report.html').read_text('utf-8')
+    assert 'full-screen-macos' in html_txt
+    assert gvv.VISUAL_REVIEW_REQUIRED in html_txt
+    assert '8.6.18 / 8.6.18' in html_txt
+
+
+def test_minimize_other_win32_windows_requires_authorization_and_skips_shell():
+    class _FakeUser32:
+        def __init__(self):
+            self.windows = {
+                10: (1000, 'TkTopLevel', True),        # keep_pid -> must NOT minimize
+                20: (2000, 'ConsoleWindowClass', True),  # runner console -> MUST minimize
+                30: (3000, 'Shell_TrayWnd', True),     # taskbar -> must NOT minimize
+                40: (4000, 'Progman', True),           # desktop -> must NOT minimize
+                50: (5000, 'CASCADIA_HOSTING_WINDOW_CLASS', True),  # Windows Terminal -> MUST minimize
+                60: (6000, 'Notepad', False),          # invisible -> skip
+            }
+            self.minimized = []
+
+        def list_windows(self):
+            return list(self.windows.keys())
+
+        def IsWindowVisible(self, hwnd):
+            return self.windows[hwnd][2]
+
+        def get_window_pid(self, hwnd):
+            return self.windows[hwnd][0]
+
+        def get_window_class(self, hwnd):
+            return self.windows[hwnd][1]
+
+        def ShowWindow(self, hwnd, cmd):
+            self.minimized.append((hwnd, cmd))
+
+    fake = _FakeUser32()
+    # Refused locally / without authorization
+    assert gvv._minimize_other_win32_windows(1000, capture_scope=gvv.CAPTURE_SCOPE_WINDOW_ONLY, env={}, user32_mod=fake) == 0
+    assert fake.minimized == []
+
+    # Authorized on isolated GitHub-hosted runner
+    hosted_env = {
+        'GITHUB_ACTIONS': 'true',
+        'RUNNER_ENVIRONMENT': 'github-hosted',
+        gvv.ALLOW_FULLSCREEN_ENV: '1',
+    }
+    count = gvv._minimize_other_win32_windows(
+        1000, capture_scope=gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN, env=hosted_env, user32_mod=fake,
+    )
+    assert count == 2
+    assert fake.minimized == [(20, 6), (50, 6)]
 
 
 def test_w4_source_cover_browser_uses_deterministic_discover_fn():

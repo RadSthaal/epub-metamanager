@@ -1260,12 +1260,27 @@ class App(tk.Tk):
         self.sort_col = self.settings.get('sort_col')
         self.sort_rev = bool(self.settings.get('sort_rev', False))
         self._dup_cache = set()
+        self._theme_logged_once = False
+        self._mac_post_map_theme_synced = False
+        self._mac_appearance_after = None
+        self._bootstrap_ttk_theme()
         self.build_menus()
         self.build()
         self._bind_shortcuts()
         self._update_empty_overlay()
         attach_scoped_wheel(self)
         self.apply_theme()
+        if sys.platform == 'darwin':
+            def _on_mac_appearance(_ev=None):
+                if getattr(self, '_mac_appearance_after', None) is not None or not self._ui_alive():
+                    return
+                def _reapply():
+                    self._mac_appearance_after = None
+                    if self._ui_alive():
+                        self.apply_theme(force_reapply=True)
+                self._mac_appearance_after = self.after_idle(_reapply)
+            self.bind('<<LightAqua>>', _on_mac_appearance, add='+')
+            self.bind('<<DarkAqua>>', _on_mac_appearance, add='+')
         self._load_icon()
         self.deiconify()
         if self.settings.get('window_maximized'):
@@ -1286,6 +1301,9 @@ class App(tk.Tk):
             if sys.platform == 'win32':
                 self._sync_win32_icons(self)
                 _apply_windows_dark_titlebar(self, self._resolved_theme() == 'dark')
+            elif sys.platform == 'darwin' and not getattr(self, '_mac_post_map_theme_synced', False):
+                self._mac_post_map_theme_synced = True
+                self.after_idle(lambda: self.apply_theme(force_reapply=True) if self._ui_alive() else None)
             if not self._layout_initialized:
                 self._restore_layout_prefs()
 
@@ -1503,16 +1521,59 @@ class App(tk.Tk):
             return pref
         return detect_system_theme()
 
-    def apply_theme(self):
+    def _activate_ttk_theme(self, style, theme_name, *, force_reapply=False):
+        try:
+            current = style.theme_use()
+        except tk.TclError as exc:
+            _LOG.warning('Could not query active ttk theme before switching to %s: %s', theme_name, exc)
+            current = ''
+        need_bounce = bool(force_reapply) or (sys.platform == 'darwin' and current == theme_name)
+        if need_bounce and 'clam' in style.theme_names():
+            try:
+                style.theme_use('clam')
+            except tk.TclError as exc:
+                _LOG.warning('Could not transition ttk theme via clam before %s: %s', theme_name, exc)
+        try:
+            style.theme_use(theme_name)
+        except tk.TclError as exc:
+            _LOG.warning('Could not activate ttk theme %s (%s); falling back to clam', theme_name, exc)
+            try:
+                style.theme_use('clam')
+            except tk.TclError as fallback_exc:
+                _LOG.warning('Fallback ttk theme clam also failed: %s', fallback_exc)
+        try:
+            return style.theme_use()
+        except tk.TclError:
+            return ''
+
+    def _bootstrap_ttk_theme(self):
+        """Activate app ttk theme before any widget is constructed so macOS widgets never start under aqua."""
         mode = self._resolved_theme()
         pal = THEMES[mode]
         self._palette = pal
         style = ensure_app_themes(self)
         theme_name = 'epub-dark' if mode == 'dark' else 'epub-light'
+        self._activate_ttk_theme(style, theme_name, force_reapply=False)
         try:
-            style.theme_use(theme_name)
-        except tk.TclError:
-            pass
+            metrics = compute_treeview_metrics(self, 'Treeview')
+            _configure_theme_styles(style, pal, metrics)
+        except tk.TclError as exc:
+            _LOG.warning('Could not pre-configure ttk theme styles for %s: %s', theme_name, exc)
+
+    def apply_theme(self, *, force_reapply=False):
+        mode = self._resolved_theme()
+        pal = THEMES[mode]
+        self._palette = pal
+        style = ensure_app_themes(self)
+        theme_name = 'epub-dark' if mode == 'dark' else 'epub-light'
+        active_ttk = self._activate_ttk_theme(style, theme_name, force_reapply=force_reapply)
+        parent = _THEME_PARENTS.get(active_ttk, _THEME_PARENTS.get(theme_name, 'unknown'))
+        pref = self.settings.get('theme', 'system')
+        if not getattr(self, '_theme_logged_once', False):
+            self._theme_logged_once = True
+            _LOG.info('Active theme: mode=%s pref=%s ttk=%s parent=%s', mode, pref, active_ttk or 'unknown', parent)
+        else:
+            _LOG.debug('Active theme: mode=%s pref=%s ttk=%s parent=%s', mode, pref, active_ttk or 'unknown', parent)
         metrics = compute_treeview_metrics(self, 'Treeview')
         _configure_theme_styles(style, pal, metrics)
         # Ensure Combobox dropdown listboxes inherit light/dark theme colors
@@ -1666,6 +1727,7 @@ class App(tk.Tk):
             ('File', 'f', m_file), ('Edit', 'e', m_edit), ('Metadata', 'm', m_meta),
             ('Document', 'd', m_doc), ('Batch', 'b', m_batch), ('View', 'v', m_view), ('Help', 'h', m_help),
         ]
+        self._top_menu_specs = list(top_menus)
         self._menu_widgets = [m for _, _, m in top_menus] + [self.recent_menu]
         self._refresh_recent_menu()
         self._menubar_open_idx = None
