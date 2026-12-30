@@ -952,7 +952,83 @@ def capture_fullscreen(
     return ok, detail, method
 
 
-def _activate_process_frontmost(pid: int) -> tuple[bool, str]:
+_WIN32_SHELL_CLASSES = frozenset({
+    'Shell_TrayWnd', 'Shell_SecondaryTrayWnd', 'Progman', 'WorkerW',
+})
+
+
+def _minimize_other_win32_windows(
+    keep_pid: int,
+    *,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+    env: Mapping[str, str] | None = None,
+    user32_mod=None,
+) -> int:
+    """Minimize unrelated top-level windows on an isolated GitHub-hosted Windows runner.
+
+    Refuses to run unless full-screen capture is explicitly authorized so local desktops
+    and self-hosted runners are never disturbed.
+    """
+    allowed, _reason = is_fullscreen_capture_authorized(capture_scope, env=env)
+    if not allowed:
+        return 0
+    if user32_mod is None and sys.platform != 'win32':
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = user32_mod if user32_mod is not None else ctypes.windll.user32
+        minimized = []
+        SW_MINIMIZE = 6
+
+        if user32_mod is not None:
+            def _visit(hwnd):
+                if not user32.IsWindowVisible(hwnd):
+                    return
+                wpid = user32.get_window_pid(hwnd)
+                if wpid == keep_pid:
+                    return
+                cls = user32.get_window_class(hwnd)
+                if cls in _WIN32_SHELL_CLASSES:
+                    return
+                user32.ShowWindow(hwnd, SW_MINIMIZE)
+                minimized.append(hwnd)
+
+            for hwnd in user32.list_windows():
+                _visit(hwnd)
+            return len(minimized)
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            wpid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == keep_pid:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
+            if cls_buf.value in _WIN32_SHELL_CLASSES:
+                return True
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
+            minimized.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if minimized:
+            time.sleep(0.2)
+        return len(minimized)
+    except Exception:
+        return 0
+
+
+def _activate_process_frontmost(
+    pid: int,
+    *,
+    minimize_others: bool = False,
+    capture_scope: str = CAPTURE_SCOPE_WINDOW_ONLY,
+) -> tuple[bool, str]:
     """Best-effort activation of target app process prior to authorized full-screen capture."""
     if sys.platform == 'darwin':
         script = (
@@ -968,6 +1044,8 @@ def _activate_process_frontmost(pid: int) -> tuple[bool, str]:
         except Exception as exc:
             return False, f'{type(exc).__name__}: {exc}'
     if sys.platform == 'win32':
+        if minimize_others:
+            _minimize_other_win32_windows(pid, capture_scope=capture_scope)
         ok, _bbox, detail = _focus_and_locate_process_window(pid)
         return ok, detail
     if shutil.which('xdotool'):
@@ -1407,7 +1485,7 @@ def run_source_verification(
                     app.focus_force()
                     app.update_idletasks()
                     app.update()
-                    _activate_process_frontmost(os.getpid())
+                    _activate_process_frontmost(os.getpid(), minimize_others=fs_allowed, capture_scope=capture_scope)
                     time.sleep(0.3)
                     out_png = shots_dir / f'{scene_name}.png'
                     ok, detail, method = capture_fullscreen(out_png, capture_scope=capture_scope)
@@ -1585,6 +1663,7 @@ def run_source_verification(
                                     False, open_detail, method='unavailable',
                                 )
                 elif sys.platform == 'win32':
+                    _activate_process_frontmost(os.getpid(), minimize_others=fs_allowed, capture_scope=capture_scope)
                     spec_idx = {lbl: i for i, (lbl, _k, _m) in enumerate(getattr(app, '_top_menu_specs', ()))}
                     open_fn = getattr(app, '_open_themed_menu', None)
                     close_fn = getattr(app, '_close_themed_menu', None)
@@ -1808,7 +1887,7 @@ def run_source_verification(
                             out_png_rel=f'screenshots/startup_main_{st_theme}.png',
                         )
                         if fs_allowed:
-                            _activate_process_frontmost(proc.pid)
+                            _activate_process_frontmost(proc.pid, minimize_others=fs_allowed, capture_scope=capture_scope)
                             out_d = shots_dir / f'startup_desktop_{st_theme}.png'
                             ok_d, det_d, m_d = capture_fullscreen(out_d, capture_scope=capture_scope)
                             add_capture(
@@ -2092,7 +2171,7 @@ def run_frozen_verification(
                         out_png_rel=f'screenshots/frozen_main_{theme_name}.png',
                     )
                     if fs_allowed:
-                        _activate_process_frontmost(proc.pid)
+                        _activate_process_frontmost(proc.pid, minimize_others=fs_allowed, capture_scope=capture_scope)
                         out_desk = shots_dir / f'frozen_desktop_{theme_name}.png'
                         ok_d, det_d, m_d = capture_fullscreen(out_desk, capture_scope=capture_scope)
                         add_capture(

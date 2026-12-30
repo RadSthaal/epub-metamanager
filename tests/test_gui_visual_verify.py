@@ -590,6 +590,52 @@ def test_render_reports_tracks_capture_method_and_visual_review_status(tmp_path)
     assert '8.6.18 / 8.6.18' in html_txt
 
 
+def test_minimize_other_win32_windows_requires_authorization_and_skips_shell():
+    class _FakeUser32:
+        def __init__(self):
+            self.windows = {
+                10: (1000, 'TkTopLevel', True),        # keep_pid -> must NOT minimize
+                20: (2000, 'ConsoleWindowClass', True),  # runner console -> MUST minimize
+                30: (3000, 'Shell_TrayWnd', True),     # taskbar -> must NOT minimize
+                40: (4000, 'Progman', True),           # desktop -> must NOT minimize
+                50: (5000, 'CASCADIA_HOSTING_WINDOW_CLASS', True),  # Windows Terminal -> MUST minimize
+                60: (6000, 'Notepad', False),          # invisible -> skip
+            }
+            self.minimized = []
+
+        def list_windows(self):
+            return list(self.windows.keys())
+
+        def IsWindowVisible(self, hwnd):
+            return self.windows[hwnd][2]
+
+        def get_window_pid(self, hwnd):
+            return self.windows[hwnd][0]
+
+        def get_window_class(self, hwnd):
+            return self.windows[hwnd][1]
+
+        def ShowWindow(self, hwnd, cmd):
+            self.minimized.append((hwnd, cmd))
+
+    fake = _FakeUser32()
+    # Refused locally / without authorization
+    assert gvv._minimize_other_win32_windows(1000, capture_scope=gvv.CAPTURE_SCOPE_WINDOW_ONLY, env={}, user32_mod=fake) == 0
+    assert fake.minimized == []
+
+    # Authorized on isolated GitHub-hosted runner
+    hosted_env = {
+        'GITHUB_ACTIONS': 'true',
+        'RUNNER_ENVIRONMENT': 'github-hosted',
+        gvv.ALLOW_FULLSCREEN_ENV: '1',
+    }
+    count = gvv._minimize_other_win32_windows(
+        1000, capture_scope=gvv.CAPTURE_SCOPE_WINDOW_AND_FULLSCREEN, env=hosted_env, user32_mod=fake,
+    )
+    assert count == 2
+    assert fake.minimized == [(20, 6), (50, 6)]
+
+
 def test_w4_source_cover_browser_uses_deterministic_discover_fn():
     import inspect
     body = inspect.getsource(gvv.run_source_verification)
