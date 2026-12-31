@@ -1,11 +1,13 @@
 # Roadmap
 
-This document outlines completed milestones, the published `v1.0.0-rc.1` release candidate, and potential future directions for **EPUB MetaManager**. Planned items are candidate directions under consideration, not existing functionality or guaranteed delivery commitments. EPUB MetaManager preserves its lightweight, offline-first, direct-file editing identity and will not introduce a mandatory library database.
+This document outlines completed milestones, the published `v1.0.0-rc.2` release candidate, and potential future directions for **EPUB MetaManager**. Planned items are candidate directions under consideration, not existing functionality or guaranteed delivery commitments. EPUB MetaManager preserves its lightweight, offline-first, direct-file editing identity and will not introduce a mandatory library database.
 
 ---
 
 ## Completed Milestones
 
+- **macOS TLS, Theme & Layout Fixes ([`v1.0.0-rc.2`](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.2), published public release candidate `2026-12-31`):**
+  - Targeted bugfix release addressing Issues [#11](https://github.com/RadSthaal/epub-metamanager/issues/11) and [#12](https://github.com/RadSthaal/epub-metamanager/issues/12) (PRs `#14` and `#15`, commit `875f5198101ca04260ae8b735c9e9be1e4622f6e`): shared OS-native TLS via `truststore` (`0.10.5`) with controlled `certifi` (`2026.11.20`) fallback, distinct TLS/Apple `SecTrust` error classification, `--verify-https` diagnostics, redacted `app.log` startup logging, macOS `clam`-derived `epub-light`/`epub-dark` pre-construction theme bootstrap with native menu bar preservation, WCAG AA `ttk.Button` genre chips, Cover Browser and compact toolbar layout fixes, and automated cross-platform GUI & visual verification workflows.
 - **Integrated Document Workspace ([`v1.0.0-rc.1`](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.1), published public release candidate `2026-12-26`):**
   - **Shared Archive Service:** Consolidated resource budgets, archive path-safety rules, signature validation, and lossless CBZ/CBT conversion (`archive_service/`), plus read-only optional OS `libarchive` support for CB7/CBR and compressed FictionBook containers (`FB2.BZ2`, `FB2.XZ`) (documented in [docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md](docs/LIBARCHIVE_DISTRIBUTION_ASSESSMENT.md); no third-party GPL/LGPL binaries bundled).
   - **Shared Document Foundation:** Revision-pinned `ArchiveSession`, read-only `document_protection.py` (distinguishing `none`, `drm`, `unknown_encryption`, `font_obfuscation`, `password_pdf`, `signed_pdf`, `encrypted_archive`, and `inconclusive`), and GUI-independent `operations.py` registry.
@@ -24,7 +26,7 @@ This document outlines completed milestones, the published `v1.0.0-rc.1` release
 
 ---
 
-## Potential Future Directions (Post-`v1.0.0-rc.1`, Not Yet Implemented)
+## Potential Future Directions (Post-`v1.0.0-rc.2`, Not Yet Implemented)
 
 ### 0. Planned `v1.1` Technical Debt & Architecture Consolidation *(Deferred)*
 - **Module & helper consolidation:** Incrementally consolidate overlapping helper code and remove confirmed obsolete scripts or unused paths identified during post-integration reviews, preserving the lightweight, offline-first modular monolith architecture.

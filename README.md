@@ -11,25 +11,25 @@
 
 <p align="center">
   <a href="https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml"><img src="https://github.com/RadSthaal/epub-metamanager/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.1"><img src="https://img.shields.io/badge/release-v1.0.0--rc.1%20(Release%20Candidate)-orange.svg" alt="Release: v1.0.0-rc.1 (Release Candidate)"></a>
+  <a href="https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.2"><img src="https://img.shields.io/badge/release-v1.0.0--rc.2%20(Release%20Candidate)-orange.svg" alt="Release: v1.0.0-rc.2 (Release Candidate)"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
 ---
 
-## Download (`v1.0.0-rc.1` — Release Candidate)
+## Download (`v1.0.0-rc.2` — Release Candidate)
 
-> **Release Candidate Prerelease:** `v1.0.0-rc.1` (published `2026-12-26`) is a **Release Candidate**, not a final stable release. Please keep independent backups of important libraries before testing batch or content-editing workflows.
+> **Release Candidate Prerelease:** `v1.0.0-rc.2` (published `2026-12-31`) is a targeted **Release Candidate** bugfix update addressing macOS compatibility reports in [#11](https://github.com/RadSthaal/epub-metamanager/issues/11) and [#12](https://github.com/RadSthaal/epub-metamanager/issues/12) — it is not a final stable release. Please keep independent backups of important libraries before testing batch or content-editing workflows.
 
-Standalone portable archives are available directly on the [v1.0.0-rc.1 GitHub Release page](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.1) — no Python installation required:
+Standalone portable archives are available directly on the [v1.0.0-rc.2 GitHub Release page](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.2) — no Python installation required:
 
 | Platform | Package | Direct Download | Checksum |
 |---|---|---|---|
-| **Windows (x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-rc.1-Windows-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-Windows-x64.zip) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-Windows-x64.zip.sha256) |
-| **Linux (x64)** *(Ubuntu 22.04 baseline)* | Portable `.tar.gz` | [EPUB-MetaManager-1.0.0-rc.1-Linux-x64.tar.gz](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-Linux-x64.tar.gz) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-Linux-x64.tar.gz.sha256) |
-| **macOS (Apple Silicon, arm64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-rc.1-macOS-arm64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-macOS-arm64.zip) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-macOS-arm64.zip.sha256) |
-| **macOS (Intel, x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-rc.1-macOS-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-macOS-x64.zip) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/EPUB-MetaManager-1.0.0-rc.1-macOS-x64.zip.sha256) |
-| **All checksums** | Combined SHA-256 | [SHA256SUMS.txt](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/SHA256SUMS.txt) | — |
+| **Windows (x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-rc.2-Windows-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-Windows-x64.zip) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-Windows-x64.zip.sha256) |
+| **Linux (x64)** *(Ubuntu 22.04 baseline)* | Portable `.tar.gz` | [EPUB-MetaManager-1.0.0-rc.2-Linux-x64.tar.gz](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-Linux-x64.tar.gz) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-Linux-x64.tar.gz.sha256) |
+| **macOS (Apple Silicon, arm64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-rc.2-macOS-arm64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-macOS-arm64.zip) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-macOS-arm64.zip.sha256) |
+| **macOS (Intel, x64)** | Portable `.zip` | [EPUB-MetaManager-1.0.0-rc.2-macOS-x64.zip](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-macOS-x64.zip) | [`.sha256`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/EPUB-MetaManager-1.0.0-rc.2-macOS-x64.zip.sha256) |
+| **All checksums** | Combined SHA-256 | [SHA256SUMS.txt](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/SHA256SUMS.txt) | — |
 
 - **Extract the complete archive first:** Unpack the entire `.zip` or `.tar.gz` archive into a folder before launching **EPUB MetaManager** so the executable can find its accompanying runtime files.
 - **Optional verification files:** `SHA256SUMS.txt`, per-archive `.sha256` sidecars, and CycloneDX SBOM files (`sbom-*.cdx.json`) on the release page are optional verification resources — they are not required to run the application.
@@ -49,9 +49,15 @@ Standalone portable archives are available directly on the [v1.0.0-rc.1 GitHub R
 
 ---
 
-## What's New in `v1.0.0-rc.1`
+## What's New in `v1.0.0-rc.2`
 
-`v1.0.0-rc.1` brings the **Integrated Document Workspace** on top of `v1.0.0-beta.5`:
+`v1.0.0-rc.2` is a targeted stabilization update addressing macOS compatibility reports ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11), [#12](https://github.com/RadSthaal/epub-metamanager/issues/12)) with no new application features:
+
+- **Packaged macOS HTTPS / TLS Certificate Verification ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11)):** Routes metadata providers, cover downloads, and manual update checks through a shared HTTPS configuration backed by native operating-system certificate trust via `truststore` (`0.10.5`), with a bundled `certifi` (`2026.11.20`) fallback when native trust cannot initialize. Preserves explicit `SSL_CERT_FILE` / `SSL_CERT_DIR` overrides without weakening chain or hostname verification, rejects unexpected HTTPS-to-HTTP downgrades, and adds `--verify-https` diagnostics.
+- **Provider Error Diagnostics & Startup Logging ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11)):** Classifies TLS failures distinctly from connectivity errors (including Apple `SecTrust` codes `-67602`, `-67609`, `-67818`, and `-67843`), fixes packaged `Pillow` version reporting, guards macOS `/usr/bin/java` launcher stubs, and writes redacted startup, theme, dependency, and TLS backend diagnostics to `app.log`.
+- **macOS Theme, Contrast & Layout Fixes ([#12](https://github.com/RadSthaal/epub-metamanager/issues/12)):** Bootstraps `clam`-derived `epub-light` / `epub-dark` ttk themes before widget construction (with post-map Darwin resync and coalesced `<<LightAqua>>` / `<<DarkAqua>>` bindings) so source and packaged macOS builds render consistent Light and Dark themes while keeping the native macOS system menu bar intact. Switches genre chips on `clam`-backed themes to WCAG AA styled `ttk.Button` controls, updates Cover Browser buttons, improves Author Sort and responsive toolbar wrapping at compact widths, and adds automated cross-platform GUI & visual verification workflows.
+
+### Baseline Capabilities from `v1.0.0-rc.1` (Integrated Document Workspace)
 
 - **Offline Document Preview & Unicode Content Search:** Non-executing preview for EPUB, comic archives, FB2, and PDF (summary card and notice), chapter-title fallbacks, Unicode search across chapters, and direct jump-to-edit actions.
 - **EPUB Appearance Editor:** `Preview Only`, `Reader Controlled`, `Adaptive Theme`, and `Forced Theme` modes with live offline Before/After chapter preview, contrast details, and reversible recovery records.
@@ -183,22 +189,22 @@ See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for feasibility notes on ad
 
 ## Security & Verification
 
-All `v1.0.0-rc.1` distribution packages were built natively on GitHub Actions from commit `894da4ee07a5e2929d25bb25d0799205dcdb62fc` (official workflow run [`51807926492`](https://github.com/RadSthaal/epub-metamanager/actions/runs/51807926492)).
+All `v1.0.0-rc.2` distribution packages were built natively on GitHub Actions from commit `875f5198101ca04260ae8b735c9e9be1e4622f6e` (official workflow run [`52848489458`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52848489458)).
 
-- **SHA-256 Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.1/SHA256SUMS.txt) or each archive's `.sha256` sidecar file.
+- **SHA-256 Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/RadSthaal/epub-metamanager/releases/download/v1.0.0-rc.2/SHA256SUMS.txt) or each archive's `.sha256` sidecar file.
 - **GitHub Artifact Attestations:** All four distribution archives and `SHA256SUMS.txt` carry signed SLSA build provenance attestations (`gh attestation verify <file> --repo RadSthaal/epub-metamanager`).
 - **Platform-Specific SBOMs:** CycloneDX 1.5 SBOMs (`sbom-Windows-x64.cdx.json`, `sbom-Linux-x64.cdx.json` / `sbom.cdx.json`, `sbom-macOS-arm64.cdx.json`, `sbom-macOS-x64.cdx.json`) are attached to the release as optional supply-chain verification resources.
-- **Static Analysis (CodeQL):** `0` open alerts across Python and GitHub Actions.
-- **Automated VirusTotal Verification:** Official release artifacts are verified via [`.github/workflows/virustotal-release-verify.yml`](.github/workflows/virustotal-release-verify.yml) (`tools/virustotal_release_scan.py`). For `v1.0.0-rc.1` (run [`51990368603`](https://github.com/RadSthaal/epub-metamanager/actions/runs/51990368603)), **8/8** scans completed: **7/8** reported **zero detections** (all four distribution archives plus the Linux x64, macOS arm64, and macOS x64 executables), and the standalone Windows executable (`EPUB MetaManager.exe`) reported **`2/67`** unresolved heuristic detections (`APEX: Malicious`, `Microsoft: Program:Win32/Wacapew.C!ml`) — **not** vendor-confirmed false positives pending vendor review. Local Microsoft Defender scans of the official Windows archive and extracted executable reported **no threats**. Zero detections does not guarantee absolute security. See [RELEASE_SECURITY.md](RELEASE_SECURITY.md) for full links, timestamps, hashes, and sandbox limitations.
-- **Upstream Pillow `13.0.0` Advisory (`CVE-2026-137940` / `GHSA-rr9w-vmjp-9cg9`):** Medium-severity integer divide/modulo issue inside `PIL.ImageMath` with no patched PyPI release yet (upstream fix targeted for Pillow `13.1.0`). Static dependency inspection and runtime testing found no use of the affected `PIL.ImageMath` functionality in the tested application workflows, including image optimization. Dependabot tracking remains open, and CI applies a temporary scoped `--ignore-vuln CVE-2026-137940` `pip-audit` exception. See [SECURITY.md](SECURITY.md) for details.
-- **Automated & Compatibility Testing:** Verified across `750 passed, 8 skipped` on Windows 11 (`Python 3.13.17`), `745 passed, 13 skipped` on Ubuntu WSL2/Xvfb (`Python 3.14.4`), the 6-job GitHub Actions CI matrix, and multi-format / W3C EPUBCheck `v5.4.0` disposable-copy compatibility suites. See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md).
+- **Static Analysis (CodeQL):** [Run `52845309672`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52845309672) — `0` open alerts across Python and GitHub Actions.
+- **Automated VirusTotal Verification:** Official release artifacts are verified via [`.github/workflows/virustotal-release-verify.yml`](.github/workflows/virustotal-release-verify.yml) (`tools/virustotal_release_scan.py`). For `v1.0.0-rc.2` (run [`52850528883`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52850528883), `2026-12-30 22:34:32 UTC`), **8/8** scans completed: **5/8** reported **zero detections** (all four distribution archives plus the macOS arm64 executable), and **3/8** standalone executables reported unresolved heuristic/ML detections — Windows `EPUB MetaManager.exe` (`2/62`: `APEX: Malicious`, `Microsoft: Trojan:Win32/Wacatac.B!ml`), Linux `EPUB MetaManager` (`1/65`: `Microsoft: Trojan:Script/Wacatac.C!ml`), and macOS x64 `EPUB MetaManager` (`1/60`: `Microsoft: Trojan:Script/Wacatac.C!ml`). These remain **unresolved suspected false positives** (**not** vendor-confirmed false positives). On `2026-12-31`, local Microsoft Defender scans (`MpCmdRun.exe`, `EngineVersion 1.1.26110.12`, `AVSignatureVersion 1.469.44.0`) of the official Windows archive, extracted `EPUB MetaManager.exe`, and complete extracted Windows distribution directory reported **0 threats**. Zero detections does not guarantee absolute security. See [RELEASE_SECURITY.md](RELEASE_SECURITY.md) for full links, timestamps, hashes, behavioral summaries, and historical `v1.0.0-rc.1` / `v1.0.0-beta.2` records.
+- **Upstream Pillow `13.0.0` Advisory (`CVE-2026-137940` / `GHSA-rr9w-vmjp-9cg9`):** Re-verified on `2026-12-31`: `13.0.0` remains the latest Pillow release on PyPI with no patched upstream release yet. This medium-severity integer divide/modulo issue resides inside `PIL.ImageMath`, which is not called by EPUB MetaManager or its supported document-processing workflows. Dependabot tracking remains open, and CI applies a temporary scoped `--ignore-vuln CVE-2026-137940` `pip-audit` exception. See [SECURITY.md](SECURITY.md) for details.
+- **Automated & Visual Verification:** CI matrix [run `52845310715`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52845310715) (`6/6` passed: `803 passed, 13 skipped` on Windows Python 3.11/3.13; `802 passed, 14 skipped` on Ubuntu/macOS Python 3.11/3.13 + `53 passed, 1 skipped` libarchive checks on Ubuntu 22.04); automated GUI & visual verification passed on both source ([run `52833455304`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52833455304)) and all four packaged frozen binaries ([run `52850528908`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52850528908): `15 passed, 0 failed, 0 unavailable` per platform). Native interactive testing on physical macOS hardware remains ongoing. See [QUALITY_ASSURANCE.md](QUALITY_ASSURANCE.md).
 
 ---
 
 ## Installation & Running
 
 ### Prebuilt Standalone Packages (Portable Archives)
-Download the archive for your platform from the [`v1.0.0-rc.1` release](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.1), optionally verify its checksum and attestation, **extract the complete archive**, and run:
+Download the archive for your platform from the [`v1.0.0-rc.2` release](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.2), optionally verify its checksum and attestation, **extract the complete archive**, and run:
 
 - **Windows (x64, `.zip`):** Extract the entire ZIP and run `EPUB MetaManager.exe`. *(Unsigned build: Windows SmartScreen may show an unrecognized-publisher prompt on first launch; verify the download checksum and attestation before running.)*
 - **Linux (x64, `.tar.gz`):** Extract the entire archive and run `./EPUB MetaManager`. Built on Ubuntu 22.04 (`GLIBC <= 2.35`) and uses the target system `libstdc++.so.6`. *(Optional local AppImage script in `packaging/build_linux.sh`.)*
@@ -259,9 +265,9 @@ pip-audit --ignore-vuln CVE-2026-137940
 
 ## Feedback & Bug Reports
 
-Real-world testing of **`v1.0.0-rc.1`** directly helps prepare the stable `v1.0.0` release. If you encounter a bug or have feedback, please open an issue on [GitHub Issues](https://github.com/RadSthaal/epub-metamanager/issues).
+Real-world testing of **`v1.0.0-rc.2`** directly helps prepare the stable `v1.0.0` release. If you encounter a bug or have feedback, please open an issue on [GitHub Issues](https://github.com/RadSthaal/epub-metamanager/issues).
 
-Please include your **operating system**, **application version** (`v1.0.0-rc.1`), and **steps to reproduce** the issue. Do **not** upload private or copyrighted books or documents. For security vulnerabilities, please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+Please include your **operating system**, **application version** (`v1.0.0-rc.2`), and **steps to reproduce** the issue. Do **not** upload private or copyrighted books or documents. For security vulnerabilities, please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ---
 
@@ -281,7 +287,7 @@ Please include your **operating system**, **application version** (`v1.0.0-rc.1`
 - [PRIVACY.md](PRIVACY.md) — Offline/online data flows, credential security, and local file locations
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Modular monolith architecture and verification boundaries
 - [docs/TRANSACTIONS.md](docs/TRANSACTIONS.md) — Shared single-file transaction and persistence contract
-- [ROADMAP.md](ROADMAP.md) — Completed milestones (`v1.0.0-rc.1`) and future post-RC1 directions (including deferred `v1.1` consolidation)
+- [ROADMAP.md](ROADMAP.md) — Completed milestones (`v1.0.0-rc.2`) and future post-RC2 directions (including deferred `v1.1` consolidation)
 - [CHANGELOG.md](CHANGELOG.md) — Complete version history
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Dependency license inventory and CycloneDX SBOM reference
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines

@@ -6,7 +6,51 @@ This document records build provenance, SHA-256 checksums, dependency audit stat
 
 ---
 
-## `v1.0.0-rc.1` (Published Public Release Candidate — `2026-12-26`)
+## `v1.0.0-rc.2` (Published Public Release Candidate — `2026-12-31`)
+
+### 1. Build Provenance, Attestations & Static Analysis
+
+- **Release:** [`v1.0.0-rc.2`](https://github.com/RadSthaal/epub-metamanager/releases/tag/v1.0.0-rc.2) (`isPrerelease: true`, published `2026-12-31T08:24:55Z`)
+- **Source commit:** `875f5198101ca04260ae8b735c9e9be1e4622f6e` (annotated tag `v1.0.0-rc.2`, object `5cd79999dd4e5ea326d90a977bbd815c69f5e9fe`)
+- **Official build workflow:** [GitHub Actions Release Build #52848489458](https://github.com/RadSthaal/epub-metamanager/actions/runs/52848489458) (built natively on `windows-latest`, `ubuntu-22.04`, `macos-15`, and `macos-15-intel`)
+- **Packaging tool:** PyInstaller `6.22.3` (`--onedir` mode, official upstream bootloaders) with Python `3.13` and pinned constraints (`requirements-constraints.txt`)
+- **GitHub Artifact Attestations:** Signed SLSA build provenance attestations cryptographically verified for all four distribution archives and `SHA256SUMS.txt` (`gh attestation verify <file> --repo RadSthaal/epub-metamanager`, invocation `runs/52848489458/attempts/2`)
+- **Platform-specific SBOMs (CycloneDX 1.5):** `sbom-Windows-x64.cdx.json`, `sbom-Linux-x64.cdx.json` (also published as `sbom.cdx.json`), `sbom-macOS-arm64.cdx.json`, `sbom-macOS-x64.cdx.json` (integrity-bound through the attested `SHA256SUMS.txt`)
+- **Static analysis (CodeQL):** [Run #52845309672](https://github.com/RadSthaal/epub-metamanager/actions/runs/52845309672) — `0` open alerts across Python and GitHub Actions
+- **Known upstream dependency advisory:** Pillow `13.0.0` `CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`, medium severity, integer divide/modulo in `PIL.ImageMath`; re-verified `2026-12-31`: `13.0.0` remains the latest PyPI release with no patched version available). Static dependency inspection and runtime testing found no use of the affected `PIL.ImageMath` functionality in tested application workflows, including image optimization. See [SECURITY.md](SECURITY.md) for details.
+
+### 2. VirusTotal Verification Results (All Eight Official `v1.0.0-rc.2` Artifacts)
+
+Verified automatically via [`.github/workflows/virustotal-release-verify.yml`](.github/workflows/virustotal-release-verify.yml) ([GitHub Actions run #52850528883](https://github.com/RadSthaal/epub-metamanager/actions/runs/52850528883), `2026-12-30 22:34:32 UTC`, `82` API requests):
+
+- **Summary:** **8/8** completed (**5** zero detections, **3** flagged — unresolved), **0** pending, **0** unavailable.
+
+| # | Artifact | Platform / Arch | Size (bytes) | SHA-256 | Detections | Classification | Analysis Date (UTC) | VirusTotal Report |
+|---|---|---|---:|---|---|---|---|---|
+| 1 | `EPUB-MetaManager-1.0.0-rc.2-Windows-x64.zip` | Windows x64 (archive) | 33,587,094 | `16885e4cc872878fe524956565eefa3b34a4d630bd42030cbb7b5d99c5c519fb` | **0/66** | Zero detections reported | `2026-12-30 22:13:29` | [Report](https://www.virustotal.com/gui/file/16885e4cc872878fe524956565eefa3b34a4d630bd42030cbb7b5d99c5c519fb/detection) |
+| 2 | `EPUB MetaManager.exe` | Windows x64 (executable) | 8,588,802 | `2e6288622847f663eadbb70559604750913be70bf7fc575af9a07c2203881f2d` | **2/62** (`APEX: Malicious`; `Microsoft: Trojan:Win32/Wacatac.B!ml`) | Suspected false positive (unresolved) | `2026-12-30 22:15:52` | [Report](https://www.virustotal.com/gui/file/2e6288622847f663eadbb70559604750913be70bf7fc575af9a07c2203881f2d/detection) |
+| 3 | `EPUB-MetaManager-1.0.0-rc.2-Linux-x64.tar.gz` | Linux x64 (archive) | 65,765,935 | `f852d96aad66c28bcfac9936934be38b38e6ac224b2381726e669ffa6d7d414c` | **0/62** | Zero detections reported | `2026-12-30 22:20:10` | [Report](https://www.virustotal.com/gui/file/f852d96aad66c28bcfac9936934be38b38e6ac224b2381726e669ffa6d7d414c/detection) |
+| 4 | `EPUB MetaManager` | Linux x64 (executable) | 8,012,304 | `4fc5c321f05213503a8386b63b5e4f02d2a1e8ba301e7a73cf701c6ad2decdcd` | **1/65** (`Microsoft: Trojan:Script/Wacatac.C!ml`) | Suspected false positive (unresolved) | `2026-12-30 22:22:33` | [Report](https://www.virustotal.com/gui/file/4fc5c321f05213503a8386b63b5e4f02d2a1e8ba301e7a73cf701c6ad2decdcd/detection) |
+| 5 | `EPUB-MetaManager-1.0.0-rc.2-macOS-arm64.zip` | macOS arm64 (archive) | 31,538,945 | `ae1928abd887ecbfa68eaaa38180f76edbbb2173583466cc2431dd37fae1ae43` | **0/64** | Zero detections reported | `2026-12-30 22:24:14` | [Report](https://www.virustotal.com/gui/file/ae1928abd887ecbfa68eaaa38180f76edbbb2173583466cc2431dd37fae1ae43/detection) |
+| 6 | `EPUB MetaManager` | macOS arm64 (executable) | 8,145,456 | `de2b063bde96242405a3bbd01f5a61316a5b4992a8cdf79d7760d4d98a40dacf` | **0/63** | Zero detections reported | `2026-12-30 22:26:49` | [Report](https://www.virustotal.com/gui/file/de2b063bde96242405a3bbd01f5a61316a5b4992a8cdf79d7760d4d98a40dacf/detection) |
+| 7 | `EPUB-MetaManager-1.0.0-rc.2-macOS-x64.zip` | macOS x64 (archive) | 30,632,032 | `402312f72dc5256352937af3974efc9e3c1d4cfe5e2b3d1347981a11a0c5f8eb` | **0/67** | Zero detections reported | `2026-12-30 22:28:46` | [Report](https://www.virustotal.com/gui/file/402312f72dc5256352937af3974efc9e3c1d4cfe5e2b3d1347981a11a0c5f8eb/detection) |
+| 8 | `EPUB MetaManager` | macOS x64 (executable) | 8,104,176 | `913f3452aae934d14eebb255f10f34b780c355f7b1606b318f8cbe4bfa30a1d0` | **1/60** (`Microsoft: Trojan:Script/Wacatac.C!ml`) | Suspected false positive (unresolved) | `2026-12-30 22:30:48` | [Report](https://www.virustotal.com/gui/file/913f3452aae934d14eebb255f10f34b780c355f7b1606b318f8cbe4bfa30a1d0/detection) |
+
+- **Flagged executables (`3/8` — unresolved, not vendor-confirmed):**
+  - Windows x64 `EPUB MetaManager.exe` (`2/62`): `APEX: Malicious` and `Microsoft: Trojan:Win32/Wacatac.B!ml`. Behavioral summary verdicts: none recorded (`0` IP traffic, `0` DNS lookups, `0` HTTP conversations, `0` files written/dropped, `0` registry keys set; `1` process created, `11` registry keys opened).
+  - Linux x64 `EPUB MetaManager` (`1/65`): `Microsoft: Trojan:Script/Wacatac.C!ml`. Behavioral summary: none recorded.
+  - macOS x64 `EPUB MetaManager` (`1/60`): `Microsoft: Trojan:Script/Wacatac.C!ml`. Behavioral summary: none recorded.
+- **Local Microsoft Defender scan (`2026-12-31`, Windows x64):** Scanned via `C:\Program Files\Windows Defender\MpCmdRun.exe` (`EngineVersion 1.1.26110.12`, `AVSignatureVersion 1.469.44.0`, `-Scan -ScanType 3 -DisableRemediation`, no exclusions modified):
+  - `EPUB-MetaManager-1.0.0-rc.2-Windows-x64.zip` (`16885e4cc872878fe524956565eefa3b34a4d630bd42030cbb7b5d99c5c519fb`): **0 threats reported** (`exit 0`).
+  - Extracted `EPUB MetaManager.exe` (`2e6288622847f663eadbb70559604750913be70bf7fc575af9a07c2203881f2d`): **0 threats reported** (`exit 0`).
+  - Complete extracted Windows distribution directory (`EPUB-MetaManager-1.0.0-rc.2-Windows-x64`, including `_internal\`): **0 threats reported** (`exit 0`).
+  - *Qualification:* A clean local Defender scan does not override or resolve the VirusTotal cloud/ML detections (`APEX` and Microsoft `Wacatac.*!ml`), which remain unresolved suspected false positives pending manual/vendor review.
+- **Comparison with `v1.0.0-rc.1`:** All four distribution archives and the macOS arm64 executable remained at zero detections. Windows x64 executable remained at 2 heuristic verdicts (`APEX: Malicious`; `Microsoft: Trojan:Win32/Wacatac.B!ml` vs. `Program:Win32/Wacapew.C!ml` in RC1); Linux x64 and macOS x64 executables each moved from `0` detections in RC1 to `1` Microsoft ML detection (`Trojan:Script/Wacatac.C!ml`), matching the same pattern previously observed in `v1.0.0-beta.2`.
+- **Archive & sandbox limitations:** Multi-file release archives (29–63 MB) exceed VirusTotal's automatic unpacking threshold (~3 MB), so archive scans do not replace scanning the extracted executable. Standalone PyInstaller `--onedir` executables cannot load sibling `_internal/` runtime files in isolated sandboxes, limiting dynamic sandbox coverage.
+
+---
+
+## Historical Record: `v1.0.0-rc.1` (`2026-12-26`)
 
 ### 1. Build Provenance, Attestations & Static Analysis
 
