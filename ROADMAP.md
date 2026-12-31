@@ -30,7 +30,8 @@ This document outlines completed milestones, the published `v1.0.0-rc.2` release
 
 ### 0. Planned `v1.1` Technical Debt & Architecture Consolidation *(Deferred)*
 - **Module & helper consolidation:** Incrementally consolidate overlapping helper code and remove confirmed obsolete scripts or unused paths identified during post-integration reviews, preserving the lightweight, offline-first modular monolith architecture.
-- **Documentation & screenshot refresh:** Recapture synthetic RC1/v1.0 workspace screenshots (7-menu bar, Document Preview, Appearance Editor, Advanced Content Editor, Repair/Optimize, and Batch Processing Profiles) and keep user guides aligned with current menus.
+- **Test-architecture review (real-`App` GUI integration coverage):** Evaluate where existing dialog tests rely on mocked or list-backed application stubs rather than the real `gui.App` data model (`books` dict + `book_order` + `scope_books()`), informed by the `v1.0.0-rc.2` book-selection defects tracked in [#16](https://github.com/RadSthaal/epub-metamanager/issues/16).
+- **Documentation & screenshot maintenance:** Official frozen cross-platform and source-mode workspace dialog screenshots for `v1.0.0-rc.2` are now published in `README.md` (with the Batch Processing Profiles screenshot pending `v1.0.0-rc.3`). Keep user guides and screenshots aligned as future dialogs evolve.
 - **Dependency advisory cleanup:** Remove the temporary scoped `CVE-2026-137940` `pip-audit` CI exception once an official patched Pillow release (targeted for `13.1.0`) is published on PyPI.
 
 ### 1. EPUB Authoring & Navigation

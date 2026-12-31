@@ -51,11 +51,17 @@ Standalone portable archives are available directly on the [v1.0.0-rc.2 GitHub R
 
 ## What's New in `v1.0.0-rc.2`
 
-`v1.0.0-rc.2` is a targeted stabilization update addressing macOS compatibility reports ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11), [#12](https://github.com/RadSthaal/epub-metamanager/issues/12)) with no new application features:
+`v1.0.0-rc.2` is a targeted bugfix update addressing two macOS reports ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11), [#12](https://github.com/RadSthaal/epub-metamanager/issues/12)) with no new application features:
 
-- **Packaged macOS HTTPS / TLS Certificate Verification ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11)):** Routes metadata providers, cover downloads, and manual update checks through a shared HTTPS configuration backed by native operating-system certificate trust via `truststore` (`0.10.5`), with a bundled `certifi` (`2026.11.20`) fallback when native trust cannot initialize. Preserves explicit `SSL_CERT_FILE` / `SSL_CERT_DIR` overrides without weakening chain or hostname verification, rejects unexpected HTTPS-to-HTTP downgrades, and adds `--verify-https` diagnostics.
-- **Provider Error Diagnostics & Startup Logging ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11)):** Classifies TLS failures distinctly from connectivity errors (including Apple `SecTrust` codes `-67602`, `-67609`, `-67818`, and `-67843`), fixes packaged `Pillow` version reporting, guards macOS `/usr/bin/java` launcher stubs, and writes redacted startup, theme, dependency, and TLS backend diagnostics to `app.log`.
-- **macOS Theme, Contrast & Layout Fixes ([#12](https://github.com/RadSthaal/epub-metamanager/issues/12)):** Bootstraps `clam`-derived `epub-light` / `epub-dark` ttk themes before widget construction (with post-map Darwin resync and coalesced `<<LightAqua>>` / `<<DarkAqua>>` bindings) so source and packaged macOS builds render consistent Light and Dark themes while keeping the native macOS system menu bar intact. Switches genre chips on `clam`-backed themes to WCAG AA styled `ttk.Button` controls, updates Cover Browser buttons, improves Author Sort and responsive toolbar wrapping at compact widths, and adds automated cross-platform GUI & visual verification workflows.
+- **More reliable HTTPS lookups on packaged macOS builds ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11)):** Uses your operating system's certificate trust store (via `truststore`) with a controlled `certifi` fallback when native trust cannot initialize, while preserving explicit `SSL_CERT_FILE` / `SSL_CERT_DIR` overrides and full certificate verification.
+- **Clearer error messages and diagnostics ([#11](https://github.com/RadSthaal/epub-metamanager/issues/11)):** Separates TLS certificate errors from general network issues, corrects packaged Pillow version and macOS Java stub detection, and writes redacted startup diagnostics to `app.log`.
+- **Consistent Light and Dark Mode on macOS ([#12](https://github.com/RadSthaal/epub-metamanager/issues/12)):** Uses the `clam`-backed Light and Dark themes consistently on both source and packaged macOS builds while keeping the native macOS system menu bar intact.
+- **More readable buttons and flexible layouts ([#12](https://github.com/RadSthaal/epub-metamanager/issues/12)):** Improves genre button contrast in Light and Dark themes, updates Cover Browser buttons, and wraps toolbars and compact editor rows more cleanly at narrower window sizes.
+- **Automated cross-platform visual checks:** Adds automated GUI checks and actual screenshot capture across Windows, Linux, and macOS (source and packaged builds).
+
+*Hardware confirmation note:* On `2026-12-31`, the original reporter confirmed that both [#11](https://github.com/RadSthaal/epub-metamanager/issues/11) and [#12](https://github.com/RadSthaal/epub-metamanager/issues/12) are resolved on **physical Apple Silicon hardware** (both issues are now closed). Physical **Intel macOS** hardware has not yet been tested interactively; Intel verification currently comes from automated CI and packaged screenshot checks.
+
+> **Known Issue in `v1.0.0-rc.2` ([#16](https://github.com/RadSthaal/epub-metamanager/issues/16)):** Clicking **Dry Run (Preview)** or **Run Profile** inside **Batch → Batch Processing Profiles…** fails before execution with a file-not-found error (`'0'`) due to a GUI target-selection bug (the underlying batch processing engine is unaffected, and no document modification or corruption occurs). The `Selected` scope in **Document → Validate Documents…** and **Metadata → Normalize Metadata…** also falls back to the single current book instead of all selected books. Fixes are planned for `v1.0.0-rc.3`, together with a Pillow security update if an official patched version is available by then. The Batch Processing Profiles screenshot is omitted below until corrected.
 
 ### Baseline Capabilities from `v1.0.0-rc.1` (Integrated Document Workspace)
 
@@ -159,31 +165,39 @@ See [docs/FORMAT_ROADMAP.md](docs/FORMAT_ROADMAP.md) for feasibility notes on ad
 
 ## Screenshots
 
-> *Note on screenshot currency:* All screenshots below use synthetic placeholder books and covers. The main-window captures (`main_light.png`, `main_dark.png`) and several dialog screenshots come from earlier `beta.3`–`beta.5` builds before the consolidated 7-menu bar in `v1.0.0-rc.1`; refreshed RC1 captures (including Document Preview, Appearance Editor, Advanced Content Editor, Repair/Optimize, and Batch Processing Profiles) are planned.
+All screenshots below use synthetic placeholder books and covers generated solely for testing and documentation.
 
-| Light Mode *(pre-RC1 menu layout)* | Dark Mode *(pre-RC1 menu layout)* |
-|---|---|
-| ![Main Window — Light Mode](assets/screenshots/main_light.png) | ![Main Window — Dark Mode](assets/screenshots/main_dark.png) |
+### Official Packaged `v1.0.0-rc.2` Builds (Cross-Platform)
 
-| Safe Filename Rename Preview (Multi-Format) | Batch Edit Rules |
-|---|---|
-| ![Rename Preview](assets/screenshots/rename_preview.png) | ![Batch Edit](assets/screenshots/batch_edit.png) |
+Window captures taken directly from the official frozen `v1.0.0-rc.2` release packages during automated verification (build `52848489458`, visual verification run [`52850528908`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52850528908)):
 
-| Content Cleanup Before/After Preview | Metadata Change Review (with Cover Comparison) |
+| Windows x64 — Light Mode | Windows x64 — Dark Mode |
 |---|---|
-| ![Content Cleanup Preview](assets/screenshots/cleanup_preview.png) | ![Metadata Change Review](assets/screenshots/review_changes.png) |
+| ![Windows x64 Light Mode (frozen v1.0.0-rc.2)](assets/screenshots/windows_light.png) | ![Windows x64 Dark Mode (frozen v1.0.0-rc.2)](assets/screenshots/windows_dark.png) |
 
-| Validate Documents (Native & EPUBCheck) | Normalize Metadata (Staged Preview) |
+| macOS (Apple Silicon) — Light Mode | macOS (Intel x64) — Dark Mode |
 |---|---|
-| ![Validate Documents](assets/screenshots/validate_documents.png) | ![Normalize Metadata](assets/screenshots/normalize_metadata.png) |
+| ![macOS Apple Silicon Light Mode (frozen v1.0.0-rc.2)](assets/screenshots/macos_light.png) | ![macOS Intel Dark Mode (frozen v1.0.0-rc.2)](assets/screenshots/macos_dark.png) |
 
-| Collection Consistency Analysis (Review Only) | Optional Local EPUBCheck Validation |
+| Linux (Ubuntu 22.04) — Light Mode | Linux (Ubuntu 22.04) — Dark Mode |
 |---|---|
-| ![Collection Consistency Analysis](assets/screenshots/collection_consistency.png) | ![EPUBCheck Validation](assets/screenshots/epubcheck_dialog.png) |
+| ![Linux Ubuntu 22.04 Light Mode (frozen v1.0.0-rc.2)](assets/screenshots/linux_light.png) | ![Linux Ubuntu 22.04 Dark Mode (frozen v1.0.0-rc.2)](assets/screenshots/linux_dark.png) |
 
-| Settings (Dark Mode) | |
+### Workspace & Dialog Tools (`v1.0.0-rc.2` Source Mode, Windows)
+
+The dialog captures below were taken running `v1.0.0-rc.2` from source on Windows (Cover Browser from automated run [`52833455304`](https://github.com/RadSthaal/epub-metamanager/actions/runs/52833455304)). The **Batch Processing Profiles** screenshot is omitted pending the `v1.0.0-rc.3` fix for the known GUI target-selection issue noted above.
+
+| Document Preview (EPUB) | Appearance Editor (Before / After) |
 |---|---|
-| ![Settings Dialog](assets/screenshots/settings_dark.png) | |
+| ![Document Preview (RC2 source mode)](assets/screenshots/document_preview.png) | ![Appearance Editor (RC2 source mode)](assets/screenshots/appearance_editor.png) |
+
+| Advanced Content Editor (Find & Replace) | Validate Documents (Native Audit) |
+|---|---|
+| ![Advanced Content Editor (RC2 source mode)](assets/screenshots/content_editor.png) | ![Validate Documents (RC2 source mode)](assets/screenshots/validate_documents.png) |
+
+| Cover Browser (Dark Mode) | |
+|---|---|
+| ![Cover Browser (RC2 source mode)](assets/screenshots/cover_browser.png) | |
 
 ---
 
@@ -263,11 +277,12 @@ pip-audit --ignore-vuln CVE-2026-137940
 
 ---
 
-## Feedback & Bug Reports
+## Community, Feedback & Bug Reports
 
-Real-world testing of **`v1.0.0-rc.2`** directly helps prepare the stable `v1.0.0` release. If you encounter a bug or have feedback, please open an issue on [GitHub Issues](https://github.com/RadSthaal/epub-metamanager/issues).
+EPUB MetaManager is a free, open-source hobby project, and feedback from real-world use helps shape it toward a stable `v1.0.0` release.
 
-Please include your **operating system**, **application version** (`v1.0.0-rc.2`), and **steps to reproduce** the issue. Do **not** upload private or copyrighted books or documents. For security vulnerabilities, please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+- **Questions, ideas & general feedback:** Drop by [GitHub Discussions](https://github.com/RadSthaal/epub-metamanager/discussions) to ask a question, share suggestions, talk through workflows, or let me know how testing goes on your system (especially Linux desktops and Intel Macs).
+- **Bugs & issues:** Please open a report on [GitHub Issues](https://github.com/RadSthaal/epub-metamanager/issues) with your **operating system**, **application version** (`v1.0.0-rc.2`), and **steps to reproduce** the issue. Do **not** upload private or copyrighted books or documents. For security vulnerabilities, please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ---
 
