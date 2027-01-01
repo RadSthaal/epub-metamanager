@@ -29,7 +29,7 @@ cffi==2.1.1
 charset-normalizer==3.5.3
 cyclonedx-python-lib==11.14.0
 defusedxml==0.7.1
-filelock==4.5.3
+filelock==4.7.0
 idna==3.22
 iniconfig==2.3.1
 license-expression==30.4.4
