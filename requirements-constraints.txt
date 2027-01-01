@@ -52,7 +52,7 @@ rich==15.0.0
 sortedcontainers==2.4.0
 tomli==2.5.0
 tomli_w==1.2.0
-urllib3==2.8.0
+urllib3==2.8.1
 
 # Platform-specific transitive dependencies (Windows)
 colorama==0.4.6; sys_platform == "win32"
